@@ -1250,6 +1250,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
     sn.glimmerLayerKvLen = glimmerLayerKvLen_;
     sn.hasKv = doKv;
     sn.logits = lastLogits_;
+    sn.valid = true;
     return;
   }
   if (slot >= snapshots_.size())
@@ -1456,12 +1457,78 @@ struct KvSnapHeader {
   uint32_t hiddenCount; // 0 if no MTP lastHidden, else hidden_size
 };
 constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
+constexpr char kGlimmerSnapMagic[8] = {'S', 'H', 'F', 'T', 'G', 'L', 'K', '1'};
+struct GlimmerSnapHeader {
+  char magic[8];
+  uint64_t modelSize;
+  uint64_t swaBytes;
+  uint64_t fullBytes;
+  uint64_t dflashBytes;
+  uint32_t pos;
+  uint32_t nLayers;
+  uint32_t logitsCount;
+  uint32_t kvLenCount;
+};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
       snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
     return false;
+  if (isGlimmer_) {
+    auto &sn = snapshots_[slot];
+    const auto &c = ck_.config();
+    const uint32_t nFullSlices = glimmerFullLayers_ * 2u * c.kvHeads;
+    const uint64_t swaBytes = kv_.buffer ? kv_.size : 0ull;
+    const uint64_t fullBytes = uint64_t(nFullSlices) * uint64_t(sn.pos) * c.headDim * 2ull;
+    const uint64_t dfBytes = (glimmerDflash_ && sn.dflashKv.buffer) ? glimmerDflash_->kv_buf().size : 0ull;
+    if ((swaBytes > 0 && (sn.kv.size() < 1 || sn.kv[0].size < swaBytes)) ||
+        (fullBytes > 0 && (sn.kv.size() < 2 || sn.kv[1].size < fullBytes)) ||
+        (dfBytes > 0 && sn.dflashKv.size < dfBytes))
+      return false;
+    std::error_code ec;
+    if (path.has_parent_path())
+      std::filesystem::create_directories(path.parent_path(), ec);
+    auto tmp = path;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    GlimmerSnapHeader hdr{};
+    std::memcpy(hdr.magic, kGlimmerSnapMagic, sizeof(hdr.magic));
+    hdr.modelSize = ck_.file_size();
+    hdr.swaBytes = swaBytes;
+    hdr.fullBytes = fullBytes;
+    hdr.dflashBytes = dfBytes;
+    hdr.pos = sn.pos;
+    hdr.nLayers = c.layers;
+    hdr.logitsCount = uint32_t(sn.logits.size());
+    hdr.kvLenCount = uint32_t(sn.glimmerLayerKvLen.size());
+    out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    constexpr std::size_t kChunk = 16u << 20;
+    std::vector<char> buf(kChunk);
+    auto write_buf = [&](const vk::Buffer &src, uint64_t total) -> bool {
+      for (uint64_t off = 0; off < total; off += kChunk) {
+        std::size_t n = std::size_t(std::min<uint64_t>(kChunk, total - off));
+        gpu_.download(src, off, buf.data(), n);
+        out.write(buf.data(), std::streamsize(n));
+        if (!out) return false;
+      }
+      return true;
+    };
+    bool ok = (swaBytes == 0 || write_buf(sn.kv[0], swaBytes)) &&
+              (fullBytes == 0 || write_buf(sn.kv[1], fullBytes)) &&
+              (dfBytes == 0 || write_buf(sn.dflashKv, dfBytes));
+    if (ok && hdr.logitsCount > 0)
+      out.write(reinterpret_cast<const char *>(sn.logits.data()), std::streamsize(uint64_t(hdr.logitsCount) * 4ull));
+    if (ok && hdr.kvLenCount > 0)
+      out.write(reinterpret_cast<const char *>(sn.glimmerLayerKvLen.data()), std::streamsize(uint64_t(hdr.kvLenCount) * 4ull));
+    ok = ok && bool(out);
+    out.close();
+    if (!ok) { std::filesystem::remove(tmp, ec); return false; }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return false; }
+    return true;
+  }
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
   const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * kvElemBytes_;
@@ -1558,6 +1625,66 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return false;
+  if (isGlimmer_) {
+    GlimmerSnapHeader hdr{};
+    in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (!in || std::memcmp(hdr.magic, kGlimmerSnapMagic, sizeof(hdr.magic)) != 0)
+      return false;
+    const auto &c = ck_.config();
+    const uint32_t nFullSlices = glimmerFullLayers_ * 2u * c.kvHeads;
+    const uint64_t needSwa = kv_.buffer ? kv_.size : 0ull;
+    const uint64_t needFull = uint64_t(nFullSlices) * uint64_t(hdr.pos) * c.headDim * 2ull;
+    const uint64_t needDf = glimmerDflash_ ? glimmerDflash_->kv_buf().size : 0ull;
+    if (hdr.modelSize != ck_.file_size() || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
+        hdr.nLayers != c.layers || hdr.swaBytes != needSwa || hdr.fullBytes != needFull ||
+        (hdr.dflashBytes != 0 && hdr.dflashBytes != needDf) ||
+        (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab) ||
+        (hdr.kvLenCount != 0 && hdr.kvLenCount != c.layers))
+      return false;
+    std::error_code ec;
+    uint64_t expectedSize = sizeof(hdr) + hdr.swaBytes + hdr.fullBytes + hdr.dflashBytes +
+                            uint64_t(hdr.logitsCount) * 4ull + uint64_t(hdr.kvLenCount) * 4ull;
+    if (std::filesystem::file_size(path, ec) != expectedSize || ec)
+      return false;
+    if (slot >= snapshots_.size()) snapshots_.resize(slot + 1);
+    auto &sn = snapshots_[slot];
+    sn.valid = false;
+    if (sn.kv.size() < 2) sn.kv.resize(2);
+    if (needSwa > 0 && sn.kv[0].size < needSwa) { gpu_.free(sn.kv[0]); sn.kv[0] = gpu_.alloc(needSwa, "glimmer snap swa"); }
+    if (needFull > 0 && sn.kv[1].size < needFull) { gpu_.free(sn.kv[1]); sn.kv[1] = gpu_.alloc(needFull, "glimmer snap full"); }
+    if (hdr.dflashBytes > 0 && sn.dflashKv.size < hdr.dflashBytes) { gpu_.free(sn.dflashKv); sn.dflashKv = gpu_.alloc(hdr.dflashBytes, "glimmer snap dflash"); }
+    constexpr std::size_t kChunk = 16u << 20;
+    std::vector<char> buf(kChunk);
+    auto read_buf = [&](const vk::Buffer &dst, uint64_t total) -> bool {
+      for (uint64_t off = 0; off < total; off += kChunk) {
+        std::size_t n = std::size_t(std::min<uint64_t>(kChunk, total - off));
+        in.read(buf.data(), std::streamsize(n));
+        if (!in) return false;
+        gpu_.upload(dst, off, buf.data(), n);
+      }
+      return true;
+    };
+    if ((needSwa > 0 && !read_buf(sn.kv[0], needSwa)) ||
+        (needFull > 0 && !read_buf(sn.kv[1], needFull)) ||
+        (hdr.dflashBytes > 0 && !read_buf(sn.dflashKv, hdr.dflashBytes)))
+      return false;
+    sn.logits.resize(hdr.logitsCount);
+    if (hdr.logitsCount > 0) {
+      in.read(reinterpret_cast<char *>(sn.logits.data()), std::streamsize(uint64_t(hdr.logitsCount) * 4ull));
+      if (!in) return false;
+    }
+    if (hdr.kvLenCount > 0) {
+      sn.glimmerLayerKvLen.resize(hdr.kvLenCount);
+      in.read(reinterpret_cast<char *>(sn.glimmerLayerKvLen.data()), std::streamsize(uint64_t(hdr.kvLenCount) * 4ull));
+      if (!in) return false;
+    } else {
+      sn.glimmerLayerKvLen.assign(c.layers, hdr.pos);
+    }
+    sn.pos = hdr.pos;
+    sn.hasKv = true;
+    sn.valid = true;
+    return true;
+  }
   KvSnapHeader hdr{};
   in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
   if (!in || std::memcmp(hdr.magic, kKvSnapMagic, sizeof(hdr.magic)) != 0)

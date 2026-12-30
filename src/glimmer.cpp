@@ -671,9 +671,11 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       static constexpr uint32_t kTapLayers[5] = {1u, 13u, 25u, 37u, 49u};
       for (uint32_t ti = 0; ti < 5u; ++ti) {
         if (L == kTapLayers[ti]) {
-          if (tapTailN > 0u && T >= tapTailN) {
-            uint64_t srcOff = off_["x"] + uint64_t(T - tapTailN) * H * 4ull;
-            gpu_.copy(scratch_, srcOff, glimmerTaps_, uint64_t(ti) * tapTailN * H * 4ull, uint64_t(tapTailN) * H * 4ull);
+          if (tapTailN > 0u) {
+            uint32_t nCopy = std::min(T, tapTailN);
+            uint64_t srcOff = off_["x"] + uint64_t(T - nCopy) * H * 4ull;
+            uint64_t dstOff = (uint64_t(ti) * tapTailN + uint64_t(tapTailN - nCopy)) * H * 4ull;
+            gpu_.copy(scratch_, srcOff, glimmerTaps_, dstOff, uint64_t(nCopy) * H * 4ull);
           } else {
             gpu_.copy(scratch_, off_["x"], glimmerTaps_, uint64_t(ti) * T * H * 4ull, uint64_t(T) * H * 4ull);
           }

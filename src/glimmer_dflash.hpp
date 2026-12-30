@@ -103,6 +103,8 @@ private:
   const uint16_t *selPred_ = nullptr;
   const uint16_t *selSucc_ = nullptr;
   uint32_t selRank_ = 0;
+  bool pp16_ = false;
+  bool maskRowsReady_ = false;
 };
 
 } // namespace eng

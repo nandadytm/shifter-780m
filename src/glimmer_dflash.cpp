@@ -331,6 +331,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
   kv_ = gpu_.alloc(uint64_t(kLayers) * layerKvBytes, "dflash_kv");
   gpu_.fill_zero(kv_);
+  if (const char *ep = std::getenv("ENGINE_GLIMMER_PP16"); ep && ep[0] == '1') pp16_ = true;
 
   constexpr uint32_t kAppChunk = 64u;
   uint64_t cur = 0;
@@ -405,7 +406,7 @@ void GlimmerDFlash::gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uin
                  m.k, m.n, aStrideB, outStride, outColOff, T};
     gpu_.dispatch(pipe_.at(pfxb + bs), bp, m.n / 128u, 1u, 1u);
   } else if (T >= 4u && T <= 16u && pipe_.count((outFp16 ? "gemm16pp_h_" : "gemm16pp_") + bs) &&
-             (std::getenv("ENGINE_GLIMMER_PP16") && std::getenv("ENGINE_GLIMMER_PP16")[0] == '1')) {
+             pp16_) {
     Gemm16PPPush gp{m.core, recAddr, m.svh, outAddr,
                     m.k, m.n, T, aStrideB, outStride, outColOff};
     gpu_.dispatch(pipe_.at((outFp16 ? "gemm16pp_h_" : "gemm16pp_") + bs), gp, m.n / 128u, 1u, 1u);
@@ -476,13 +477,23 @@ void GlimmerDFlash::append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint3
                                 uint32_t nRows, uint32_t pos0) {
   if (nRows == 0u) return;
   uint32_t done = 0u;
-  while (done < nRows) {
-    uint32_t ch = std::min<uint32_t>(64u, nRows - done);
-    prepare_append_taps(ch);
+  // Batch all full 64-row chunks into ONE submit_wait (cuts 32 stalls -> 1 on 2048-tok prefill tail!)
+  if (nRows >= 64u) {
+    prepare_append_taps(64u);
     gpu_.begin();
-    record_append_taps(tapsAddr, srcStrideRows, srcRowOff + done, ch, pos0 + done);
+    while (nRows - done >= 64u) {
+      if (done > 0u) gpu_.barrier();
+      record_append_taps(tapsAddr, srcStrideRows, srcRowOff + done, 64u, pos0 + done);
+      done += 64u;
+    }
     gpu_.submit_wait();
-    done += ch;
+  }
+  if (done < nRows) {
+    uint32_t rem = nRows - done;
+    prepare_append_taps(rem);
+    gpu_.begin();
+    record_append_taps(tapsAddr, srcStrideRows, srcRowOff + done, rem, pos0 + done);
+    gpu_.submit_wait();
   }
 }
 
@@ -496,9 +507,12 @@ void GlimmerDFlash::run_draft_gpu(uint32_t anchorTok, uint32_t pos, uint32_t K,
 
   float *embDst = reinterpret_cast<float *>(io_.map);
   targetCk_.embed_exl3(anchorTok, embDst);
-  targetCk_.embed_exl3(kMaskTok, embDst + kH);
-  for (uint32_t r = 2u; r < kM; ++r) {
-    std::memcpy(embDst + uint64_t(r) * kH, embDst + kH, kH * sizeof(float));
+  if (!maskRowsReady_) {
+    targetCk_.embed_exl3(kMaskTok, embDst + kH);
+    for (uint32_t r = 2u; r < kM; ++r) {
+      std::memcpy(embDst + uint64_t(r) * kH, embDst + kH, kH * sizeof(float));
+    }
+    maskRowsReady_ = true;
   }
 
   uint32_t mVal = kM, zero = 0u;
