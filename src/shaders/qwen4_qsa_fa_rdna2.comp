@@ -28,7 +28,8 @@ layout(constant_id = 0) const uint OUT_FP16 = 1;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, unionBuf, unionCnt, gate, out_;
-  uint nh, nkv, pos0, capacity, bt, gateStride, maxUnion;
+  uint nh, nkv, pos0, capacity, bt, gateStride, maxUnion, ptPad;
+  uint64_t pageTable;
 } p;
 
 struct H8 { f16vec4 a, b; };

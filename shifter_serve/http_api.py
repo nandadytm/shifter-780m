@@ -417,6 +417,9 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self, body):
         m = self.model
         ephemeral = is_ephemeral_request(body)
+        if getattr(m, "multi_slot", None) is not None:
+            self._chat_locked(body, ephemeral, None)
+            return
         serial = m.engine.begin_fg_wait() if not ephemeral else None
         try:
             # Only with --preempt does a newer request stop this one; otherwise

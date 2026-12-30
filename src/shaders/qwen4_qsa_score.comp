@@ -9,6 +9,7 @@ layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P {
   uint64_t iqr, pooledK, scores;
   uint pos0, scoreStride;
+  uint64_t pageTable;
 } p;
 
 void main() {
@@ -19,7 +20,7 @@ void main() {
   if (pool >= realPools) return;
 
   // Each lane holds 4 consecutive FP16 values of pooledK[pool] (128 / 32 = 4)
-  uvec2 pk2 = V2U(p.pooledK + uint64_t(pool) * 256u).v[lane];
+  uvec2 pk2 = V2U(p.pooledK + uint64_t(kv_phys_pool(pool, p.pageTable)) * 256u).v[lane];
   vec4 kv = vec4(unpackHalf2x16(pk2.x), unpackHalf2x16(pk2.y));
 
   uint64_t qBase = p.iqr + uint64_t(t) * 4u * 256u;

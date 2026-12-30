@@ -29,6 +29,7 @@ layout(push_constant, scalar) uniform P {
   uint nh, nkv, pos0, capacity, T, gateStride;
   uint64_t part;
   uint kbPer, pad_;
+  uint64_t pageTable;
 } p;
 
 struct H8 { f16vec4 a, b; };

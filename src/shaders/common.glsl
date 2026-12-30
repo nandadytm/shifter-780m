@@ -113,3 +113,21 @@ uvec2 kv_ld4(uint64_t row, uint i4, uint fmt) {
   if (fmt == 1u) return kvq8_ld4(row, i4);
   return V2U(row + uint64_t(i4) * 8u).v[0];
 }
+
+// Software paged KV mapping (block = 512 tokens = 128 QSA 4-token pools).
+// pageTable == 0 selects legacy contiguous addressing (zero overhead).
+const uint KV_PAGE_SIZE  = 512u;
+const uint KV_PAGE_SHIFT = 9u;
+const uint KV_PAGE_MASK  = 511u;
+const uint KV_POOL_SIZE  = 128u;
+const uint KV_POOL_SHIFT = 7u;
+const uint KV_POOL_MASK  = 127u;
+
+uint kv_phys_pos(uint pos, uint64_t pageTable) {
+  if (pageTable == 0ul) return pos;
+  return (U32(pageTable).v[pos >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) | (pos & KV_PAGE_MASK);
+}
+uint kv_phys_pool(uint pool, uint64_t pageTable) {
+  if (pageTable == 0ul) return pool;
+  return (U32(pageTable).v[pool >> KV_POOL_SHIFT] << KV_POOL_SHIFT) | (pool & KV_POOL_MASK);
+}

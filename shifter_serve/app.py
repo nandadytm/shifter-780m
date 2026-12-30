@@ -119,6 +119,10 @@ def main():
                     help="Serve the llama.cpp-compatible GET /slots monitoring endpoint (default: on)")
     ap.add_argument("--slot-save-path", default="",
                     help="Directory for POST /slots save/restore state files (empty: slot actions disabled)")
+    ap.add_argument("--num-slots", type=int, default=1,
+                    help="Concurrent paged KV slots (1 = legacy sequential; 2 = true 2-slot continuous batching)")
+    ap.add_argument("--prefill-chunk", type=int, default=512,
+                    help="Tokens per interleaved prefill slice in --num-slots 2 mode (default: 512)")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")

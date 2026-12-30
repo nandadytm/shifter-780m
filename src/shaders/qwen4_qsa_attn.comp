@@ -23,7 +23,8 @@ const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
-  uint nh, nkv, pos0, capacity, chunks, topK, gateStride;
+  uint nh, nkv, pos0, capacity, chunks, topK, gateStride, ptPad;
+  uint64_t pageTable;
 } p;
 
 shared float16_t sK[4][256];
@@ -65,7 +66,7 @@ void main() {
     barrier();
 
     for (uint bi = 0u; bi < bCnt; ++bi) {
-      uint cell0 = sPools[bi] * 4u;
+      uint cell0 = kv_phys_pool(sPools[bi], p.pageTable) * 4u;
       // All 256 threads cooperatively load 4 cells x 256 halfs (4 halfs/thread)
       uint cIdx = tid >> 6;          // 0..3
       uint d4 = (tid & 63u) << 2;    // 0, 4, ..., 252
@@ -105,7 +106,7 @@ void main() {
     uint cIdx = tid >> 6;
     uint d4 = (tid & 63u) << 2;
     if (cIdx < tail) {
-      uint64_t cellOff = uint64_t(cell0 + cIdx) * KVROW;
+      uint64_t cellOff = uint64_t(kv_phys_pos(cell0 + cIdx, p.pageTable)) * KVROW;
       uvec2 kp = kv_ld4(kBase + cellOff, tid & 63u, KVFMT);
       uvec2 vp = kv_ld4(vBase + cellOff, tid & 63u, KVFMT);
       vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);

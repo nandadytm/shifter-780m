@@ -21,8 +21,8 @@ struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t pageTable = 0; };
+struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; uint32_t ptPad = 0; uint64_t pageTable = 0; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
@@ -289,6 +289,14 @@ Model::~Model() {
   gpu_.free(qsaRawK_);
   gpu_.free(qsaPooledK_);
   gpu_.free(specPleNorm_);
+  for (size_t s = 0; s < multiSlots_.size(); ++s) {
+    gpu_.free(multiSlots_[s].pageTableBuf);
+    if (s > 0) {
+      gpu_.free(multiSlots_[s].state);
+      gpu_.free(multiSlots_[s].specState);
+    }
+  }
+  multiSlots_.clear();
   gpu_.free(ropePosBuf_);
 }
 
@@ -1865,6 +1873,50 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
   std::memcpy(logits.data(), static_cast<const char *>(io_.map) + logitsOff, uint64_t(c.vocab) * 4);
   lastLogits_ = logits;
   return logits;
+}
+
+uint32_t Model::slot_pos(uint32_t slot) const {
+  if (opt_.numSlots <= 1) return slot == 0 ? pos_ : 0u;
+  if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
+  return multiSlots_[slot].pos;
+}
+
+uint32_t Model::slot_pages_used(uint32_t slot) const {
+  if (slot >= multiSlots_.size()) return 0u;
+  return uint32_t(multiSlots_[slot].pages.size());
+}
+
+void Model::multi_slot_reset(uint32_t slot) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_reset requires Qwen4 --slots >= 2");
+  if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
+  auto &ms = multiSlots_[slot];
+  qwen4_release_slot_pages(slot, 0u);
+  ms.pos = 0u;
+  ms.pleTokenRing[0] = -1;
+  ms.pleTokenRing[1] = -1;
+  ms.lastLogits.clear();
+  vk::Buffer &st = (slot == 0) ? state_ : ms.state;
+  gpu_.fill_zero(st);
+}
+
+void Model::multi_slot_trim(uint32_t slot, uint32_t newPos) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_trim requires Qwen4 --slots >= 2");
+  if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
+  auto &ms = multiSlots_[slot];
+  if (newPos > ms.pos) throw sq::Error("multi_slot_trim past current pos");
+  qwen4_release_slot_pages(slot, newPos);
+  ms.pos = newPos;
+}
+
+void Model::multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_prefill requires Qwen4 --slots >= 2");
+  qwen4_multi_slot_prefill(slot, ids);
+}
+
+void Model::multi_slot_step(const std::vector<MultiSlotReq> &reqs,
+                            std::vector<std::vector<float>> &outLogits) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_step requires Qwen4 --slots >= 2");
+  qwen4_multi_slot_step(reqs, outLogits);
 }
 
 } // namespace eng

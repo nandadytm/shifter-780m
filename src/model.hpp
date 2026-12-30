@@ -26,6 +26,7 @@ namespace eng {
 
 struct Options {
   uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
+  uint32_t numSlots = 1;      // 1 = legacy single-slot; 2 = dual-slot dynamic paged KV pool
   bool verbose = false;
   std::string device;
   bool timing = false; // per-stage GPU timestamps
@@ -144,6 +145,36 @@ public:
   // Debug: one projection (A8 quant + GEMV) of weight `name`, expert slice
   // `expert` (its input-scale segment), on an FP32 input.
   std::vector<float> probe(const std::string &name, uint32_t expert, const std::vector<float> &input);
+  // Dynamic multi-slot software paged KV pool (Qwen4, Options::numSlots == 2).
+  // One shared KV/QSA pool of Options::capacity tokens sliced into 512-token pages.
+  static constexpr uint32_t KvPageSize = 512u;
+  static constexpr uint32_t KvPageShift = 9u;
+  static constexpr uint32_t MaxMultiSlots = 2u;
+  struct MultiSlotReq {
+    uint32_t slot = 0;
+    uint32_t pos0 = 0;
+    std::vector<uint32_t> tokens;
+    bool wantLogits = false;
+  };
+  struct MultiSlotSeg {
+    uint32_t slot = 0;
+    uint32_t tokOff = 0;
+    uint32_t T = 0;
+    uint32_t pos0 = 0;
+    uint64_t stateIn = 0;
+    uint64_t stateOut = 0;
+    uint64_t pageTable = 0;
+  };
+  uint32_t num_slots() const { return opt_.numSlots; }
+  uint32_t slot_pos(uint32_t slot) const;
+  uint32_t slot_pages_used(uint32_t slot) const;
+  uint32_t kv_pages_total() const { return kvTotalPages_; }
+  uint32_t kv_pages_free() const { return uint32_t(kvFreePages_.size()); }
+  void multi_slot_reset(uint32_t slot);
+  void multi_slot_trim(uint32_t slot, uint32_t newPos);
+  void multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
+  void multi_slot_step(const std::vector<MultiSlotReq> &reqs,
+                       std::vector<std::vector<float>> &outLogits);
   // Feed one token at position(); returns the logits (vocab floats). With
   // stopAfter >= 0, returns the residual stream after that layer instead
   // (debug), and the position still advances.
@@ -267,6 +298,16 @@ private:
                          bool normDone, uint64_t nextNormW);
   void qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
                           bool normDone, uint64_t nextNormW);
+  void qwen4_init_multi_slots();
+  void qwen4_ensure_slot_pages(uint32_t slot, uint32_t needPositions);
+  void qwen4_release_slot_pages(uint32_t slot, uint32_t keepPositions);
+  void qwen4_record_qsa_multi(const std::string &p, uint32_t attnIdx,
+                              const std::vector<MultiSlotSeg> &segs, uint32_t Tn);
+  void qwen4_layer_multi(uint32_t i, const std::vector<MultiSlotSeg> &segs, uint32_t Tn,
+                         uint32_t gdnIdx, uint32_t attnIdx, bool normDone, uint64_t nextNormW);
+  void qwen4_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
+  void qwen4_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
+                             std::vector<std::vector<float>> &outLogits);
   void qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool batchMode, bool verifyMode,
                   bool a8Ready = true);
   void qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_t mtpPos0,
@@ -369,6 +410,19 @@ private:
   bool mropeActive_ = false;
   int32_t ropeDelta_ = 0;
   std::vector<std::array<uint32_t, 4>> ropeCoords_;
+  struct SlotCtx {
+    vk::Buffer state;        // GDN + PLE ring (only owned when slot >= 1)
+    vk::Buffer specState;    // ping-pong scratch state (only owned when slot >= 1)
+    vk::Buffer pageTableBuf; // GPU array of physical page IDs (totalPages * 4 B)
+    std::vector<uint32_t> pages;
+    int32_t pleTokenRing[2] = {-1, -1};
+    uint32_t pos = 0;
+    std::vector<float> lastLogits;
+  };
+  uint32_t kvTotalPages_ = 0;
+  std::vector<uint32_t> kvFreePages_;
+  std::vector<SlotCtx> multiSlots_;
+  uint64_t activePageTable_ = 0;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
   bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)

@@ -13,6 +13,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t ropePosBuf;
   int ropeOffset;
   uint ropeBufBase;
+  uint64_t pageTable;
 } p;
 
 shared float red[4];
@@ -27,7 +28,8 @@ void main() {
 
   if (h == 4u) {
     float v = X.v[512u + d];
-    F16(p.rawK + uint64_t(pos) * 128u * 2u).v[d] = float16_t(v);
+    uint ppos = kv_phys_pos(pos, p.pageTable);
+    F16(p.rawK + uint64_t(ppos) * 128u * 2u).v[d] = float16_t(v);
     return;
   }
 

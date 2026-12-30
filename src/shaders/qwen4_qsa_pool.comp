@@ -15,6 +15,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t ropePosBuf;
   int ropeOffset;
   uint ropeBufBase;
+  uint64_t pageTable;
 } p;
 
 shared float red[4];
@@ -25,10 +26,12 @@ void main() {
   uint firstPos = id * 4u;
   uint d = gl_LocalInvocationID.x;
 
-  float m = 0.25 * (float(F16(p.rawK + uint64_t(firstPos + 0u) * 256u).v[d]) +
-                    float(F16(p.rawK + uint64_t(firstPos + 1u) * 256u).v[d]) +
-                    float(F16(p.rawK + uint64_t(firstPos + 2u) * 256u).v[d]) +
-                    float(F16(p.rawK + uint64_t(firstPos + 3u) * 256u).v[d]));
+  uint physPool = kv_phys_pool(id, p.pageTable);
+  uint physFirst = physPool * 4u;
+  float m = 0.25 * (float(F16(p.rawK + uint64_t(physFirst + 0u) * 256u).v[d]) +
+                    float(F16(p.rawK + uint64_t(physFirst + 1u) * 256u).v[d]) +
+                    float(F16(p.rawK + uint64_t(physFirst + 2u) * 256u).v[d]) +
+                    float(F16(p.rawK + uint64_t(physFirst + 3u) * 256u).v[d]));
   float s = subgroupAdd(m * m);
   if (subgroupElect()) red[gl_SubgroupID] = s;
   barrier();
@@ -47,5 +50,5 @@ void main() {
     a = (d < half_) ? (vals[d] * c - vals[d + half_] * sn)
                     : (vals[d] * c + vals[d - half_] * sn);
   }
-  F16(p.pooledK + uint64_t(id) * 256u).v[d] = float16_t(a);
+  F16(p.pooledK + uint64_t(physPool) * 256u).v[d] = float16_t(a);
 }

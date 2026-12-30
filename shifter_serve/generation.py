@@ -168,7 +168,17 @@ class Model:
                              kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             num_slots=getattr(args, "num_slots", 1))
+        self.multi_slot = None
+        if getattr(args, "num_slots", 1) > 1:
+            from .multislot import MultiSlotScheduler
+            self.multi_slot = MultiSlotScheduler(
+                self.engine,
+                num_slots=int(args.num_slots),
+                prefill_chunk=int(getattr(args, "prefill_chunk", 512)),
+                eos_ids=self.eos,
+            )
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         # Counters of the most recently completed run (written at the end of
         # run(), read by GET /slots); None until the first request completes.
@@ -922,6 +932,22 @@ class Model:
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)
+        if self.multi_slot is not None:
+            sampling = {
+                "temperature": float(body.get("temperature", DEFAULT_SAMPLING["temperature"])),
+                "top_p": float(body.get("top_p", DEFAULT_SAMPLING["top_p"])),
+                "top_k": int(body.get("top_k", DEFAULT_SAMPLING["top_k"])),
+                "min_p": float(body.get("min_p", 0.0)),
+                "presence_penalty": float(body.get("presence_penalty", 0.0)),
+                "repetition_penalty": float(body.get("repetition_penalty", 1.0)),
+                "seed": body.get("seed"),
+            }
+            def _dec(toks):
+                return self.tok.decode(toks, skip_special_tokens=skip_special_tokens)
+            yield from self.multi_slot.run_tokens(
+                prompt_ids, _dec, max_tokens, sampling,
+                on_progress=on_progress, stats_out=stats_out)
+            return
         limitless = not (body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS)
         stops = body.get("stop") or []
         if isinstance(stops, str):
@@ -1096,6 +1122,8 @@ class Model:
             yield "", finish
 
     def slots_payload(self):
+        if self.multi_slot is not None:
+            return self.multi_slot.status()["slots"]
         """Build the GET /slots response body: a one-element array.
 
         llama.cpp returns one slot object per parallel sampling slot; shifter

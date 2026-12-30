@@ -27,7 +27,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 }
 
 int main(int argc, char **argv) try {
-  bool checkDecode = false, checkMtp = false, checkVerify = false;
+  bool checkDecode = false, checkMtp = false, checkVerify = false, check2Slot = false;
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
   bool serve = false, prefillMode = false;
@@ -85,6 +85,8 @@ int main(int argc, char **argv) try {
     else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
+    else if (a == "--num-slots") o.numSlots = uint32_t(std::stoul(next()));
+    else if (a == "--check-2slot") { check2Slot = true; if (o.numSlots < 2) o.numSlots = 2; }
     else throw std::runtime_error("unknown argument " + a);
   }
   if (!layersIn.empty()) {
@@ -205,6 +207,97 @@ int main(int argc, char **argv) try {
     if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
     eng::Model sm(model, spv, o);
     return eng::serve_stdio(sm);
+  }
+  if (check2Slot) {
+    if (model.empty()) throw std::runtime_error("--check-2slot requires --model");
+    if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
+    eng::Model mm(model, spv, o);
+    auto argmax = [](const std::vector<float> &v) -> uint32_t {
+      return uint32_t(std::max_element(v.begin(), v.end()) - v.begin());
+    };
+    auto kl_div = [](const std::vector<float> &ref, const std::vector<float> &got) -> double {
+      auto lsm = [](const std::vector<float> &x) {
+        double mx = *std::max_element(x.begin(), x.end()), s = 0;
+        for (float v : x) s += std::exp(double(v) - mx);
+        std::vector<double> r(x.size());
+        for (size_t i = 0; i < x.size(); ++i) r[i] = double(x[i]) - mx - std::log(s);
+        return r;
+      };
+      auto lr = lsm(ref), lg = lsm(got);
+      double kl = 0;
+      for (size_t i = 0; i < lr.size(); ++i) kl += std::exp(lr[i]) * (lr[i] - lg[i]);
+      return kl;
+    };
+    auto make_seq = [](uint32_t n, uint32_t base) {
+      std::vector<uint32_t> s;
+      s.reserve(n);
+      for (uint32_t i = 0; i < n; ++i) s.push_back(100u + ((base * 37u + i * 13u) % 2000u));
+      return s;
+    };
+    auto run_case = [&](const char *name, uint32_t len0, uint32_t len1, uint32_t steps) {
+      auto p0 = make_seq(len0, 3u), p1 = make_seq(len1, 11u);
+      // Golden single-slot references (using slot 0 alone)
+      auto golden = [&](const std::vector<uint32_t> &pr, uint32_t st) {
+        mm.multi_slot_reset(0);
+        mm.multi_slot_prefill(0, std::vector<uint32_t>(pr.begin(), pr.end() - 1));
+        std::vector<std::vector<float>> outLg;
+        std::vector<uint32_t> toks;
+        std::vector<float> lg0;
+        uint32_t cur = pr.back();
+        for (uint32_t k = 0; k < st; ++k) {
+          eng::Model::MultiSlotReq rq{0u, uint32_t(pr.size() - 1 + k), {cur}, true};
+          mm.multi_slot_step({rq}, outLg);
+          if (k == 0) lg0 = outLg[0];
+          uint32_t nxt = argmax(outLg[0]);
+          toks.push_back(nxt);
+          cur = nxt;
+        }
+        return std::make_tuple(toks, outLg[0], lg0);
+      };
+      auto g0 = golden(p0, steps);
+      auto g1 = golden(p1, steps);
+
+      // Concurrent 2-slot run (allocate slot 1 first if testing non-contiguous page order!)
+      mm.multi_slot_reset(0);
+      mm.multi_slot_reset(1);
+      mm.multi_slot_prefill(1, std::vector<uint32_t>(p1.begin(), p1.end() - 1));
+      mm.multi_slot_prefill(0, std::vector<uint32_t>(p0.begin(), p0.end() - 1));
+      uint32_t cur0 = p0.back(), cur1 = p1.back();
+      std::vector<uint32_t> m0, m1;
+      std::vector<std::vector<float>> outLg;
+      auto t0 = std::chrono::steady_clock::now();
+      for (uint32_t k = 0; k < steps; ++k) {
+        eng::Model::MultiSlotReq r0{0u, mm.slot_pos(0), {cur0}, true};
+        eng::Model::MultiSlotReq r1{1u, mm.slot_pos(1), {cur1}, true};
+        mm.multi_slot_step({r0, r1}, outLg);
+        cur0 = argmax(outLg[0]); cur1 = argmax(outLg[1]);
+        m0.push_back(cur0); m1.push_back(cur1);
+        if (k == 0) {
+          double kl00 = kl_div(std::get<2>(g0), outLg[0]);
+          double kl10 = kl_div(std::get<2>(g1), outLg[1]);
+          std::fprintf(stderr, "  step 0: s0 got=%u ref=%u KL=%.2e | s1 got=%u ref=%u KL=%.2e\n", cur0, std::get<0>(g0)[0], kl00, cur1, std::get<0>(g1)[0], kl10);
+        } else {
+          std::fprintf(stderr, "  step %u: s0 got=%u ref=%u | s1 got=%u ref=%u\n", k, cur0, std::get<0>(g0)[k], cur1, std::get<0>(g1)[k]);
+        }
+      }
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      double kl0 = kl_div(std::get<1>(g0), outLg[0]);
+      double kl1 = kl_div(std::get<1>(g1), outLg[1]);
+      int match0 = 0, match1 = 0;
+      for (uint32_t k = 0; k < steps; ++k) {
+        if (m0[k] == std::get<0>(g0)[k]) ++match0;
+        if (m1[k] == std::get<0>(g1)[k]) ++match1;
+      }
+      std::printf("[check-2slot] %-18s len=(%u,%u) steps=%u | %.1f ms/step (%.1f agg tok/s) | s0=%d/%u KL=%.2e | s1=%d/%u KL=%.2e | pages=%u+%u/%u free=%u\n",
+                  name, len0, len1, steps, ms / steps, (2.0 * steps) / (ms / 1000.0),
+                  match0, steps, kl0, match1, steps, kl1,
+                  mm.slot_pages_used(0), mm.slot_pages_used(1), mm.kv_pages_total(), mm.kv_pages_free());
+      std::fflush(stdout);
+    };
+    run_case("dense-short", 12, 25, 8);
+    run_case("page-boundary", 509, 510, 8);
+    if (o.capacity >= 4096) run_case("mixed-qsa+dense", 2060, 20, 8);
+    return 0;
   }
   if (model.empty() || ids.empty())
     throw std::runtime_error("usage: engine --model M.gguf --ids a,b,c [--gen N]");

@@ -140,10 +140,19 @@ int serve_stdio(Model &m) {
       grammar->force(st, tok);
     return st;
   };
+  struct SlotSamp {
+    std::mt19937_64 rng{0x5eed};
+    SampleParams sp;
+    std::unordered_set<uint32_t> seen;
+  };
+  std::vector<SlotSamp> slotSamps(std::max<uint32_t>(1u, m.num_slots()));
+  for (uint32_t si = 0; si < slotSamps.size(); ++si) slotSamps[si].rng.seed(0x5eed + si * 1009u);
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
+         {"num_slots", m.num_slots()}, {"kv_pages_total", m.kv_pages_total()},
+         {"kv_pages_free", m.kv_pages_free()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"multi_slot", m.num_slots() > 1}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -152,8 +161,83 @@ int serve_stdio(Model &m) {
       std::string op = r.value("op", "");
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
+               {"num_slots", m.num_slots()}, {"kv_pages_total", m.kv_pages_total()},
+               {"kv_pages_free", m.kv_pages_free()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()},
+               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"multi_slot", m.num_slots() > 1}}}});
+      } else if (op == "slot_status") {
+        json arr = json::array();
+        for (uint32_t si = 0; si < m.num_slots(); ++si)
+          arr.push_back({{"slot", si}, {"pos", m.slot_pos(si)}, {"pages", m.slot_pages_used(si)}});
+        reply({{"ok", true}, {"slots", arr}, {"pages_total", m.kv_pages_total()},
+               {"pages_free", m.kv_pages_free()}});
+      } else if (op == "slot_reset") {
+        uint32_t sl = r.value("slot", 0u);
+        m.multi_slot_reset(sl);
+        if (sl < slotSamps.size()) slotSamps[sl].seen.clear();
+        reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
+               {"pages_free", m.kv_pages_free()}});
+      } else if (op == "slot_trim") {
+        uint32_t sl = r.value("slot", 0u);
+        uint32_t np = r.value("pos", 0u);
+        m.multi_slot_trim(sl, np);
+        reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
+               {"pages_free", m.kv_pages_free()}});
+      } else if (op == "slot_begin") {
+        uint32_t sl = r.value("slot", 0u);
+        if (sl >= slotSamps.size()) throw std::runtime_error("invalid slot");
+        auto &ss = slotSamps[sl];
+        ss.sp = SampleParams{};
+        ss.sp.temperature = r.value("temperature", 0.0f);
+        ss.sp.topK = r.value("top_k", 0u);
+        ss.sp.topP = r.value("top_p", 1.0f);
+        ss.sp.minP = r.value("min_p", 0.0f);
+        ss.sp.presence = r.value("presence_penalty", 0.0f);
+        ss.sp.repetition = r.value("repetition_penalty", 1.0f);
+        if (!(ss.sp.repetition > 0.0f)) throw std::runtime_error("repetition_penalty must be > 0");
+        if (r.contains("seed") && !r["seed"].is_null()) ss.rng.seed(r["seed"].get<uint64_t>());
+        ss.seen.clear();
+        reply({{"ok", true}, {"slot", sl}});
+      } else if (op == "slot_feed") {
+        uint32_t sl = r.value("slot", 0u);
+        auto ids = r["ids"].get<std::vector<uint32_t>>();
+        auto t0 = std::chrono::steady_clock::now();
+        m.multi_slot_prefill(sl, ids);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
+               {"pages", m.slot_pages_used(sl)}, {"pages_free", m.kv_pages_free()},
+               {"prefill_ms", ms}});
+      } else if (op == "slot_step") {
+        const auto &jreqs = r.at("reqs");
+        std::vector<Model::MultiSlotReq> reqs;
+        reqs.reserve(jreqs.size());
+        for (const auto &jr : jreqs) {
+          Model::MultiSlotReq rq;
+          rq.slot = jr.value("slot", 0u);
+          rq.pos0 = jr.contains("pos") ? jr["pos"].get<uint32_t>() : m.slot_pos(rq.slot);
+          rq.tokens = jr.at("tokens").get<std::vector<uint32_t>>();
+          rq.wantLogits = jr.value("want_logits", true);
+          reqs.push_back(std::move(rq));
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<float>> outLg;
+        m.multi_slot_step(reqs, outLg);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        json res = json::array();
+        for (size_t i = 0; i < reqs.size(); ++i) {
+          uint32_t sl = reqs[i].slot;
+          json item = {{"slot", sl}, {"pos", m.slot_pos(sl)}, {"pages", m.slot_pages_used(sl)}};
+          if (reqs[i].wantLogits && !outLg[i].empty()) {
+            auto &ss = slotSamps[sl];
+            uint32_t tok = sample(outLg[i], ss.sp, ss.rng, ss.seen, nullptr);
+            ss.seen.insert(tok);
+            item["tok"] = tok;
+          }
+          res.push_back(std::move(item));
+        }
+        reply({{"ok", true}, {"results", res}, {"ms", ms},
+               {"pages_free", m.kv_pages_free()}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();

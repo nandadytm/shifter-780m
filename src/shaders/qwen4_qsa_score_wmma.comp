@@ -12,6 +12,7 @@ layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P {
   uint64_t iqr, pooledK, scores;
   uint pos0, scoreStride, bt, maxRealPools;
+  uint64_t pageTable;
 } p;
 
 const uint RS = 17; // 16 uvec4 (128 halfs) + 1 padding uvec4 -> conflict-free LDS
@@ -36,7 +37,7 @@ void main() {
   [[unroll]] for (uint u = 0u; u < 8u; ++u) {
     uint lr = u * 8u + kr;
     uint gp = p0 + min(lr, rowsP - 1u);
-    sK[lr * RS + kc] = PK.v[gp * 16u + kc];
+    sK[lr * RS + kc] = PK.v[kv_phys_pool(gp, p.pageTable) * 16u + kc];
   }
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sumAcc =

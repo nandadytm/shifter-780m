@@ -41,6 +41,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t ropePosBuf;
   int ropeOffset;
   uint ropeBufBase;
+  uint64_t pageTable;
 } p;
 shared float red[8];
 shared float vals[256];
@@ -49,9 +50,10 @@ void main() {
   uint pos = p.pos0 + t;
   F32 x = F32(p.x + uint64_t(t) * p.xStride * 4);
   uint qOff = 0, kOff = p.nh * 256, vOff = kOff + p.nkv * 256 + p.nh * 256;
+  uint ppos = kv_phys_pos(pos, p.pageTable);
   if (h >= p.nh + p.nkv) {
     uint vh = h - p.nh - p.nkv;
-    kv_store(p.vcache + (uint64_t(vh) * p.capacity + pos) * KVROW, d, x.v[vOff + vh * 256 + d]);
+    kv_store(p.vcache + (uint64_t(vh) * p.capacity + ppos) * KVROW, d, x.v[vOff + vh * 256 + d]);
     return;
   }
   bool isQ = h < p.nh;
@@ -78,5 +80,5 @@ void main() {
     F32(p.q + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = a;
     if (p.qh != 0) F16(p.qh + (uint64_t(t) * p.nh * 256 + h * 256 + d) * 2).v[0] = float16_t(a);
   }
-  else kv_store(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * KVROW, d, a);
+  else kv_store(p.kcache + (uint64_t(h - p.nh) * p.capacity + ppos) * KVROW, d, a);
 }

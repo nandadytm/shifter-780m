@@ -1,0 +1,322 @@
+"""True 2-slot continuous batching scheduler with shared dynamic 512K KV pool.
+
+Enabled when serve.py is launched with --num-slots 2. Owns the worker subprocess
+I/O lock exclusively on one scheduler thread, interleaves chunked prefills
+(default 512 tokens/chunk so a 4K prefill never stalls the other decoding slot),
+and steps both active slots together via {"op": "slot_step"}.
+"""
+from __future__ import annotations
+
+import collections
+import queue
+import threading
+import time
+
+
+class _SlotJob:
+    def __init__(self, ids, max_tokens, stop_ids, sampling, eos_ids, on_progress=None):
+        self.ids = list(ids)
+        self.max_tokens = int(max_tokens)
+        self.stop_ids = set(stop_ids)
+        self.eos_ids = set(eos_ids)
+        self.sampling = dict(sampling)
+        self.on_progress = on_progress
+        self.q: queue.Queue = queue.Queue()
+        self.cancelled = False
+        self.slot = None
+        self.prompt_len = len(self.ids)
+        self.prefill_idx = 0
+        self.pending_tok = None
+        self.generated = 0
+        self.t_enqueue = time.monotonic()
+        self.t_prefill_start = None
+        self.t_prefill_end = None
+        self.t_decode_start = None
+        self.t_end = None
+        self.finish = "stop"
+        self.error = None
+        self.task_id = 0
+
+
+class MultiSlotScheduler:
+    """Thread-safe 2-slot scheduler driving Engine's slot_* stdio ops."""
+
+    def __init__(self, engine, num_slots: int = 2, prefill_chunk: int = 512, eos_ids=()):
+        self.engine = engine
+        self.num_slots = max(2, int(num_slots))
+        self.prefill_chunk = max(64, int(prefill_chunk))
+        self.eos_ids = set(eos_ids)
+        self._cv = threading.Condition()
+        self._pending: collections.deque[_SlotJob] = collections.deque()
+        self._slots: list[_SlotJob | None] = [None] * self.num_slots
+        self._last_prefill_slot = -1
+        self._task_seq = 0
+        self._stop = False
+        self._pages_total = int(engine.capacity // 512)
+        self._pages_free = self._pages_total
+        self._thread = threading.Thread(target=self._loop, name="multislot-sched", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+
+    def status(self):
+        with self._cv:
+            out = []
+            for s in range(self.num_slots):
+                j = self._slots[s]
+                out.append({
+                    "id": s,
+                    "is_processing": j is not None,
+                    "id_task": j.task_id if j is not None else -1,
+                    "n_ctx": self.engine.capacity,
+                    "n_prompt_tokens": j.prompt_len if j is not None else 0,
+                    "n_prompt_tokens_processed": j.prefill_idx if j is not None else 0,
+                    "next_token": [{"n_decoded": j.generated if j is not None else 0,
+                                    "has_next_token": j is not None}],
+                })
+            return {
+                "slots": out,
+                "pages_total": self._pages_total,
+                "pages_free": self._pages_free,
+                "queue_len": len(self._pending),
+            }
+
+    def any_busy(self):
+        with self._cv:
+            return bool(self._pending) or any(j is not None for j in self._slots)
+
+    def _finish_job(self, s: int, j: _SlotJob, finish: str | None = None, error: Exception | None = None):
+        if finish is not None:
+            j.finish = finish
+        if error is not None:
+            j.error = error
+        j.t_end = time.monotonic()
+        try:
+            with self.engine.lock:
+                res = self.engine.call(op="slot_reset", slot=s)
+                if "pages_free" in res:
+                    self._pages_free = int(res["pages_free"])
+        except Exception:
+            pass
+        with self._cv:
+            if self._slots[s] is j:
+                self._slots[s] = None
+        if j.error is not None:
+            j.q.put(("error", j.error))
+        else:
+            j.q.put(("done", j.finish))
+
+    def _loop(self):
+        while True:
+            with self._cv:
+                while (not self._stop
+                       and not self._pending
+                       and not any(j is not None for j in self._slots)):
+                    self._cv.wait(timeout=0.5)
+                if self._stop:
+                    return
+
+                # 1. Admit queued jobs into free slots
+                for s in range(self.num_slots):
+                    if self._slots[s] is None and self._pending:
+                        j = self._pending.popleft()
+                        if j.cancelled:
+                            j.q.put(("done", "stop"))
+                            continue
+                        self._task_seq += 1
+                        j.task_id = self._task_seq
+                        j.slot = s
+                        self._slots[s] = j
+
+                # 2. Drop cancelled active jobs before launching GPU work
+                cancelled = [(s, self._slots[s]) for s in range(self.num_slots)
+                             if self._slots[s] is not None and self._slots[s].cancelled]
+                active_prefill = [s for s in range(self.num_slots)
+                                  if self._slots[s] is not None and not self._slots[s].cancelled
+                                  and self._slots[s].prefill_idx < self._slots[s].prompt_len - 1]
+                active_decode = [s for s in range(self.num_slots)
+                                 if self._slots[s] is not None and not self._slots[s].cancelled
+                                 and self._slots[s].prefill_idx >= self._slots[s].prompt_len - 1]
+
+            for s, j in cancelled:
+                self._finish_job(s, j, finish="stop")
+
+            # 3. Initialize newly admitted jobs (reset + begin)
+            for s in list(active_prefill) + list(active_decode):
+                j = self._slots[s]
+                if j is None or j.t_prefill_start is not None:
+                    continue
+                if j.prompt_len > self.engine.capacity:
+                    self._finish_job(s, j, error=ValueError(
+                        f"prompt length ({j.prompt_len}) exceeds capacity ({self.engine.capacity})"))
+                    continue
+                try:
+                    j.t_prefill_start = time.monotonic()
+                    with self.engine.lock:
+                        r = self.engine.call(op="slot_reset", slot=s)
+                        if "pages_free" in r:
+                            self._pages_free = int(r["pages_free"])
+                        if "pages_total" in r:
+                            self._pages_total = int(r["pages_total"])
+                        self.engine.call(
+                            op="slot_begin",
+                            slot=s,
+                            temperature=float(j.sampling.get("temperature", 0.0)),
+                            top_k=int(j.sampling.get("top_k", 0)),
+                            top_p=float(j.sampling.get("top_p", 1.0)),
+                            min_p=float(j.sampling.get("min_p", 0.0)),
+                            presence_penalty=float(j.sampling.get("presence_penalty", 0.0)),
+                            repetition_penalty=float(j.sampling.get("repetition_penalty", 1.0)),
+                            seed=j.sampling.get("seed"),
+                        )
+                    # If prompt length is 1, ready immediately for decode
+                    if j.prompt_len <= 1:
+                        j.pending_tok = j.ids[0]
+                        j.t_prefill_end = time.monotonic()
+                except Exception as exc:
+                    self._finish_job(s, j, error=exc)
+
+            # Recompute after any init failures
+            with self._cv:
+                active_prefill = [s for s in range(self.num_slots)
+                                  if self._slots[s] is not None and not self._slots[s].cancelled
+                                  and self._slots[s].prefill_idx < self._slots[s].prompt_len - 1]
+                active_decode = [s for s in range(self.num_slots)
+                                 if self._slots[s] is not None and not self._slots[s].cancelled
+                                 and self._slots[s].prefill_idx >= self._slots[s].prompt_len - 1
+                                 and self._slots[s].pending_tok is not None]
+
+            # 4. Interleave ONE chunk of prefill (round-robin) so decoding slots stay responsive!
+            if active_prefill:
+                # Pick next slot round-robin after _last_prefill_slot
+                chosen = active_prefill[0]
+                for s in active_prefill:
+                    if s > self._last_prefill_slot:
+                        chosen = s
+                        break
+                self._last_prefill_slot = chosen
+                j = self._slots[chosen]
+                if j is not None and not j.cancelled:
+                    end = min(j.prompt_len - 1, j.prefill_idx + self.prefill_chunk)
+                    chunk = j.ids[j.prefill_idx:end]
+                    try:
+                        with self.engine.lock:
+                            res = self.engine.call(op="slot_feed", slot=chosen, ids=chunk)
+                        if "pages_free" in res:
+                            self._pages_free = int(res["pages_free"])
+                        j.prefill_idx = end
+                        if j.on_progress is not None:
+                            try:
+                                j.on_progress({
+                                    "processed": j.prefill_idx,
+                                    "total": j.prompt_len,
+                                })
+                            except Exception:
+                                pass
+                        if j.prefill_idx >= j.prompt_len - 1:
+                            j.pending_tok = j.ids[-1]
+                            j.t_prefill_end = time.monotonic()
+                            if chosen not in active_decode:
+                                active_decode.append(chosen)
+                    except Exception as exc:
+                        self._finish_job(chosen, j, error=exc)
+                        active_decode = [s for s in active_decode if s != chosen]
+
+            # 5. Concurrent batched decode step across all decoding slots (B=1 or B=2!)
+            active_decode = [s for s in active_decode
+                             if self._slots[s] is not None and not self._slots[s].cancelled
+                             and self._slots[s].pending_tok is not None]
+            if not active_decode:
+                continue
+
+            reqs = []
+            for s in active_decode:
+                j = self._slots[s]
+                if j.t_decode_start is None:
+                    j.t_decode_start = time.monotonic()
+                reqs.append({"slot": s, "tokens": [j.pending_tok], "want_logits": True})
+
+            try:
+                with self.engine.lock:
+                    res = self.engine.call(op="slot_step", reqs=reqs)
+                if "pages_free" in res:
+                    self._pages_free = int(res["pages_free"])
+            except Exception as exc:
+                for s in active_decode:
+                    j = self._slots[s]
+                    if j is not None:
+                        self._finish_job(s, j, error=exc)
+                continue
+
+            for item in res.get("results", []):
+                s = int(item["slot"])
+                j = self._slots[s]
+                if j is None or j.cancelled:
+                    continue
+                tok = int(item["tok"])
+                j.generated += 1
+                j.pending_tok = tok
+                if tok in j.eos_ids or tok in j.stop_ids:
+                    self._finish_job(s, j, finish="stop")
+                    continue
+                j.q.put(("tok", tok))
+                if j.max_tokens > 0 and j.generated >= j.max_tokens:
+                    self._finish_job(s, j, finish="length")
+
+    def run_tokens(self, ids, tok_decoder, max_tokens, sampling, stop_ids=(),
+                   on_progress=None, stats_out=None):
+        """Submit a request and yield (text_delta, finish_reason) concurrently."""
+        j = _SlotJob(ids, max_tokens, stop_ids, sampling, self.eos_ids, on_progress=on_progress)
+        with self._cv:
+            self._pending.append(j)
+            self._cv.notify_all()
+        emitted_ids = []
+        prev_text = ""
+        finish = "stop"
+        try:
+            while True:
+                kind, val = j.q.get()
+                if kind == "error":
+                    raise val
+                if kind == "done":
+                    finish = val
+                    break
+                emitted_ids.append(val)
+                full_text = tok_decoder(emitted_ids)
+                if len(full_text) >= len(prev_text):
+                    delta = full_text[len(prev_text):]
+                    prev_text = full_text
+                    if delta:
+                        yield delta, None
+                else:
+                    prev_text = full_text
+        finally:
+            if j.t_end is None:
+                j.cancelled = True
+        if stats_out is not None:
+            t_pf_s = max(0.0, (j.t_prefill_end or j.t_end or time.monotonic())
+                         - (j.t_prefill_start or j.t_enqueue))
+            t_dec_s = max(0.0, (j.t_end or time.monotonic())
+                          - (j.t_decode_start or j.t_end or time.monotonic()))
+            tok_s = (j.generated / t_dec_s) if t_dec_s > 0 else 0.0
+            stats_out.update({
+                "prompt_tokens": j.prompt_len,
+                "prefilled": max(0, j.prompt_len - 1),
+                "prefill_s": t_pf_s,
+                "cache": "miss",
+                "cached_tokens": 0,
+                "completion_tokens": j.generated,
+                "decode_s": t_dec_s,
+                "tok_s": tok_s,
+                "spec_str": "",
+                "spec_rounds": 0,
+                "spec_accepted": 0,
+                "spec_drafted": 0,
+                "effective_prompt_tokens": j.prompt_len,
+                "original_prompt_tokens": j.prompt_len,
+                "compaction": None,
+            })
+        yield "", finish

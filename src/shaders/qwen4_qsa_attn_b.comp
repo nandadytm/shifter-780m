@@ -10,8 +10,8 @@
 #include "common.glsl"
 layout(constant_id = 1) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
 const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
-#define KLD(r, c) kv_ld8(kvKB + uint64_t(r) * KVROW, (c), KVFMT)
-#define VLD(r, c) kv_ld8(kvVB + uint64_t(r) * KVROW, (c), KVFMT)
+#define KLD(r, c) kv_ld8(kvKB + uint64_t(kv_phys_pos((r), p.pageTable)) * KVROW, (c), KVFMT)
+#define VLD(r, c) kv_ld8(kvVB + uint64_t(kv_phys_pos((r), p.pageTable)) * KVROW, (c), KVFMT)
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -22,6 +22,7 @@ layout(constant_id = 0) const uint BT = 4;
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, unionBuf, unionCnt, part;
   uint nh, nkv, pos0, capacity, chunks, pad_;
+  uint64_t pageTable;
 } p;
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[]; };
 

@@ -15,7 +15,8 @@
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, part;
-  uint nh, nkv, n, capacity, chunks;
+  uint nh, nkv, n, capacity, chunks, ptPad;
+  uint64_t pageTable;
 } p;
 
 struct H8 { f16vec4 a, b; };
@@ -62,7 +63,7 @@ void main() {
     H8 k[4];
     [[unroll]] for (uint u = 0; u < 4u; ++u) {
       uint pos = pos0 + p0 + u;
-      if (pos < p.n) k[u] = h8_of(kv_ld8(kB + uint64_t(pos) * KVROW, lane, KVFMT));
+      if (pos < p.n) k[u] = h8_of(kv_ld8(kB + uint64_t(kv_phys_pos(pos, p.pageTable)) * KVROW, lane, KVFMT));
     }
     for (uint h = 0u; h < G; ++h) {
       float q0 = os[h][0u * 32u + lane], q1 = os[h][1u * 32u + lane];
@@ -111,7 +112,8 @@ void main() {
   barrier();
 
   uint count = min(CHUNK, p.n - chunk * CHUNK);
-  uint64_t vB = p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * KVROW;
+  uint64_t vB = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
+  uint vPosBase = chunk * CHUNK;
   F16V2 V = F16V2(vB);
   if (KVFMT != 0u) {
     // Quantized rows: each thread owns 4 dims over a quarter of the chunk's rows. The four
@@ -124,7 +126,7 @@ void main() {
     for (; j + 4 <= j1; j += 4) {
       vec4 v[4];
       [[unroll]] for (uint k = 0; k < 4; ++k) {
-        uint64_t row = vB + uint64_t(j + k) * KVROW;
+        uint64_t row = vB + uint64_t(kv_phys_pos(vPosBase + j + k, p.pageTable)) * KVROW;
         if (KVFMT == 1u)
           v[k] = unpackSnorm4x8(U32(row + dq * 4u).v[0]) *
                  float(F16(row + 256u + (dq >> 3u) * 2u).v[0]);
@@ -137,7 +139,7 @@ void main() {
         [[unroll]] for (uint k = 0; k < 4; ++k) o4[h] = fma(vec4(pr[h][j + k]), v[k], o4[h]);
     }
     for (; j < j1; ++j) {
-      uint64_t row = vB + uint64_t(j) * KVROW;
+      uint64_t row = vB + uint64_t(kv_phys_pos(vPosBase + j, p.pageTable)) * KVROW;
       vec4 v;
       if (KVFMT == 1u)
         v = unpackSnorm4x8(U32(row + dq * 4u).v[0]) *

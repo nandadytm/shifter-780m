@@ -56,10 +56,10 @@ struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, 
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
 struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate; uint32_t qkHeads, vHeads, T, C, gateStride; float eps; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t pageTable = 0; };
+struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; uint32_t ptPad = 0; uint64_t pageTable = 0; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
-struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; };
+struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; uint64_t pageTable = 0; };
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
@@ -94,16 +94,26 @@ struct HcCombinePush {
 struct PleGatePush { uint64_t key, res, val, normK, normQ, normC, gated, normOut; uint32_t H, hc; float eps; };
 struct PleConvPush { uint64_t norm, gated, res, w, ring, ringOut; uint32_t C, T; };
 struct Q4MtpPrepPush { uint64_t emb, hid, enorm, hnorm, out; uint32_t H, hc; float eps; };
-struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct QsaScorePush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride; };
-struct QsaScoreWmmaPush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride, bt, maxRealPools; };
+struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t pageTable = 0; };
+struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t pageTable = 0; };
+struct QsaScorePush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride; uint64_t pageTable = 0; };
+struct QsaScoreWmmaPush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride, bt, maxRealPools; uint64_t pageTable = 0; };
 struct QsaTopkPush { uint64_t scores, selPools; uint32_t pos0, scoreStride, topK; };
 struct QsaUnionPush { uint64_t selPools, unionBuf, unionCnt; uint32_t pos0, bt, topK, maxUnion; };
-struct QsaFaPush { uint64_t qh, kcache, vcache, unionBuf, unionCnt, gate, out; uint32_t nh, nkv, pos0, capacity, bt, gateStride, maxUnion; };
-struct QsaAttnBPush { uint64_t q, kcache, vcache, unionBuf, unionCnt, part; uint32_t nh, nkv, pos0, capacity, chunks, pad_; };
+struct QsaFaPush { uint64_t qh, kcache, vcache, unionBuf, unionCnt, gate, out; uint32_t nh, nkv, pos0, capacity, bt, gateStride, maxUnion; uint32_t ptPad = 0; uint64_t pageTable = 0; };
+struct QsaAttnBPush { uint64_t q, kcache, vcache, unionBuf, unionCnt, part; uint32_t nh, nkv, pos0, capacity, chunks, pad_; uint64_t pageTable = 0; };
 struct QsaMergePush { uint64_t part, gate, out, unionCnt; uint32_t chunks, gateStride, nh, pad_; };
-struct QsaAttnPush { uint64_t q, kcache, vcache, selPools, partOrOut, gate; uint32_t nh, nkv, pos0, capacity, chunks, topK, gateStride; };
+struct QsaAttnPush { uint64_t q, kcache, vcache, selPools, partOrOut, gate; uint32_t nh, nkv, pos0, capacity, chunks, topK, gateStride; uint32_t ptPad = 0; uint64_t pageTable = 0; };
+static_assert(offsetof(PrepPush, pageTable) == 104 && sizeof(PrepPush) == 112);
+static_assert(offsetof(AttnPush, pageTable) == 56 && sizeof(AttnPush) == 64);
+static_assert(offsetof(FaPush, pageTable) == 80 && sizeof(FaPush) == 88);
+static_assert(offsetof(QsaPrepPush, pageTable) == 72 && sizeof(QsaPrepPush) == 80);
+static_assert(offsetof(QsaPoolPush, pageTable) == 56 && sizeof(QsaPoolPush) == 64);
+static_assert(offsetof(QsaScorePush, pageTable) == 32 && sizeof(QsaScorePush) == 40);
+static_assert(offsetof(QsaScoreWmmaPush, pageTable) == 40 && sizeof(QsaScoreWmmaPush) == 48);
+static_assert(offsetof(QsaFaPush, pageTable) == 88 && sizeof(QsaFaPush) == 96);
+static_assert(offsetof(QsaAttnBPush, pageTable) == 72 && sizeof(QsaAttnBPush) == 80);
+static_assert(offsetof(QsaAttnPush, pageTable) == 80 && sizeof(QsaAttnPush) == 88);
 
 constexpr uint32_t Rec256 = 768;  // 512 header + 256 codes (compact HC low-rank A8)
 constexpr uint32_t Rec4k = 4608;
@@ -404,13 +414,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["attn_dec"] = mk("attn_dec", sizeof(AttnPush), {kq});
   pipe_["attn_merge"] = mk("attn_merge", sizeof(MergePush));
   if (hasCoop) {
-    pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u, kq});
-    pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u, kq});
-    pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u, kq});
+    pipe_["attn_fa"] = mk("attn_fa", sizeof(FaPush), {0u, 0u, kq});
+    pipe_["attn_fa_h"] = mk("attn_fa", sizeof(FaPush), {1u, 0u, kq});
+    pipe_["attn_fa_s"] = mk("attn_fa", sizeof(FaPush), {1u, 1u, kq});
   } else {
     // RDNA2 dense prefill attention: Wave32 FP32-FMA FlashAttention (no WMMA).
-    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", 80, {1u, 0u});
-    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", 80, {1u, 1u});
+    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", sizeof(FaPush), {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", sizeof(FaPush), {1u, 1u});
   }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
@@ -589,7 +599,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     qsaCommitted_ = opt_.capacity;
   }
 
-  if (mtpEnabled_) {
+  if (mtpEnabled_ || opt_.numSlots > 1) {
     uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
     specState_ = gpu_.alloc(state_.size, "spec state backup");
     specGdnQkv_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * C * 4, "spec gdn qkv");
@@ -597,8 +607,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     specHiddens_ = gpu_.alloc(uint64_t(MaxVerify) * HCD * 4, "spec hiddens");
     specPleNorm_ = gpu_.alloc(uint64_t(MaxVerify) * HCD * 4, "spec ple norm");
   }
+  if (opt_.numSlots > 1) qwen4_init_multi_slots();
 
-  uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
+  uint64_t logitsRegion = uint64_t((mtpEnabled_ || opt_.numSlots > 1) ? MaxVerify : 1u) * c.vocab * 4;
   ioLogitsOff_ = uint64_t(HCD) * 4 + 256;
   ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
   // Reserve 3 * chunk * H * 4 at ioEmbedOff_: [0..chunk) = token embeddings,
@@ -1297,10 +1308,10 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
   PrepPush pp{R("big"), addr(p + "attention.query_norm"), addr(p + "attention.key_norm"),
               R("q"), kc, vc, batchMode ? R("qh") : 0ull,
-              c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta, rpBuf, 0, 0u};
+              c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta, rpBuf, 0, 0u, activePageTable_};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
   QsaPrepPush qp{R("iqk"), addr(p + "indexer.q_norm"), R("iqr"), rawK,
-                 pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
+                 pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u, activePageTable_};
   gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, T);
   gpu_.barrier();
 
@@ -1309,7 +1320,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   const uint32_t newPools = (pos0 + T) >> 2;
   if (newPools > prevPools) {
     QsaPoolPush pl{rawK, addr(p + "indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
-                   rpBuf, 0, 0u};
+                   rpBuf, 0, 0u, activePageTable_};
     gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
     gpu_.barrier();
   }
@@ -1321,7 +1332,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
     if (maxPos <= QsaDenseLimit) {
       if (!verifyMode) {
         uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
-        AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, maxPos, opt_.capacity, chunks};
+        AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, maxPos, opt_.capacity, chunks, 0u, activePageTable_};
         gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
         gpu_.barrier();
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, maxPos, 0, c.heads, AttnChunk};
@@ -1329,7 +1340,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       } else {
         const uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
         if (gpu_.info().cooperativeMatrix) {
-          AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
+          AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks, 0u, activePageTable_};
           gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
         } else {
           // RDNA2: one attn_dec dispatch per verify token. chunksT <= chunks so
@@ -1339,7 +1350,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
             const uint32_t chunksT = (nt + AttnChunk - 1) / AttnChunk;
             AttnPush at{R("q") + uint64_t(t) * c.heads * 256u * 4u, kc, vc,
                         R("part") + uint64_t(t) * c.heads * chunks * 258u * 4u,
-                        c.heads, c.kvHeads, nt, opt_.capacity, chunks};
+                        c.heads, c.kvHeads, nt, opt_.capacity, chunks, 0u, activePageTable_};
             gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunksT);
           }
         }
@@ -1351,7 +1362,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       // Long context (pos + 1 > 2051): QSA score -> radix top-512 -> O(1) sparse attention!
       const uint32_t maxRealPools = (pos0 + T) >> 2;
       const uint32_t scoreStride = (opt_.capacity + 3u) / 4u;
-      QsaScorePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride};
+      QsaScorePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride, activePageTable_};
       gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, T);
       gpu_.barrier();
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), pos0, scoreStride, QsaTopPools};
@@ -1360,7 +1371,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       if (!verifyMode || !gpu_.info().cooperativeMatrix) {
         const uint32_t chunks = QsaTopPools / 32u; // 16 chunks of 32 pools (128 cells each)
         QsaAttnPush sa{R("q"), kc, vc, R("qsa_sel"), R("part"), gateBase,
-                       c.heads, c.kvHeads, pos0, opt_.capacity, chunks, QsaTopPools, QW};
+                       c.heads, c.kvHeads, pos0, opt_.capacity, chunks, QsaTopPools, QW, 0u, activePageTable_};
         gpu_.dispatch(pipe_["q4_qsa_attn_dec"], sa, c.kvHeads, chunks, T);
         gpu_.barrier();
         // Verify tokens are gated per row, so gateStride must be QW (not 0).
@@ -1374,7 +1385,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         gpu_.barrier();
         const uint32_t chunks = T * (QsaTopPools / 32u) + 1u;
         QsaAttnBPush sab{R("q"), kc, vc, R("qsa_union"), R("qsa_union_cnt"), R("part"),
-                         c.heads, c.kvHeads, pos0, opt_.capacity, chunks, 0u};
+                         c.heads, c.kvHeads, pos0, opt_.capacity, chunks, 0u, activePageTable_};
         gpu_.dispatch(pipe_.at("q4_qsa_attn_b" + std::to_string(T)), sab, c.kvHeads, chunks);
         gpu_.barrier();
         QsaMergePush mg{R("part"), gateBase, R("attn_o"), R("qsa_union_cnt"), chunks, QW, c.heads, 0u};
@@ -1402,14 +1413,14 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       uint32_t splits = fa_splits(denseT, pos0, kbPer);
       if (splits > 1) {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
+                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0, activePageTable_};
         gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
         gpu_.barrier();
         FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
         gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, denseT, c.heads);
       } else {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
+                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, 0ull, 0u, 0u, activePageTable_};
         gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
       }
       gpu_.barrier();
@@ -1418,14 +1429,14 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       uint32_t splits = fa_splits(denseT, pos0, kbPer);
       if (splits > 1) {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
+                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0, activePageTable_};
         gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
         gpu_.barrier();
         FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
         gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, denseT, c.heads);
       } else {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
+                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, 0ull, 0u, 0u, activePageTable_};
         gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
       }
       gpu_.barrier();
@@ -1450,15 +1461,15 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       if (gpu_.info().cooperativeMatrix) {
         if (bt >= 16u) {
           QsaScoreWmmaPush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"),
-                              bPos0, scoreStride, bt, maxRealPools};
+                              bPos0, scoreStride, bt, maxRealPools, activePageTable_};
           gpu_.dispatch(pipe_["q4_qsa_score_wmma"], sc, (maxRealPools + 63u) / 64u, (bt + 15u) / 16u);
         } else {
-          QsaScorePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride};
+          QsaScorePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride, activePageTable_};
           gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, bt);
         }
       } else {
         // RDNA2: always the non-WMMA pool scorer (grid y = token sub-batch).
-        QsaScorePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride};
+        QsaScorePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride, activePageTable_};
         gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, bt);
       }
       gpu_.barrier();
@@ -1473,7 +1484,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
                    R("qsa_union"), R("qsa_union_cnt"),
                    gateBase + uint64_t(t0) * QW * 4u,
                    R("attn_o") + uint64_t(t0) * c.heads * 256u * 2u,
-                   c.heads, c.kvHeads, bPos0, opt_.capacity, bt, QW, QsaMaxUnion};
+                   c.heads, c.kvHeads, bPos0, opt_.capacity, bt, QW, QsaMaxUnion, 0u, activePageTable_};
       gpu_.dispatch(pipe_["q4_qsa_fa_h"], qf, numTiles, c.kvHeads);
       gpu_.barrier();
       if (qsaSplit) {
@@ -2365,10 +2376,10 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
   PrepPush pp{R("big"), addr("mtp.layers.0.attention.query_norm"), addr("mtp.layers.0.attention.key_norm"),
               R("q"), kc, vc, 0ull, c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta,
-              rpBuf, 0, 0u};
+              rpBuf, 0, 0u, activePageTable_};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
   QsaPrepPush qp{R("iqk"), addr("mtp.layers.0.indexer.q_norm"), R("iqr"), rawK,
-                 mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
+                 mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u, activePageTable_};
   gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, T);
   gpu_.barrier();
 
@@ -2376,7 +2387,7 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   const uint32_t newPools = (mtpPos0 + T) >> 2;
   if (newPools > prevPools) {
     QsaPoolPush pl{rawK, addr("mtp.layers.0.indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
-                   rpBuf, 0, 0u};
+                   rpBuf, 0, 0u, activePageTable_};
     gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
     gpu_.barrier();
   }
@@ -3260,6 +3271,639 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
 std::vector<uint32_t> Model::qwen4_draft_block(uint32_t anchorTok, uint32_t K) {
   if (!qwen4Dflash_) return {};
   return qwen4Dflash_->draft_block(anchorTok, pos_, K);
+}
+
+
+// ---- Software Paged 2-Slot KV Pool + Continuous Batching (Phase 1) ----
+
+void Model::qwen4_init_multi_slots() {
+  if (opt_.numSlots > MaxMultiSlots)
+    throw sq::Error("numSlots > " + std::to_string(MaxMultiSlots) + " is not supported");
+  if (opt_.capacity == 0 || (opt_.capacity % KvPageSize) != 0)
+    throw sq::Error("multi-slot capacity must be a non-zero multiple of " + std::to_string(KvPageSize));
+  if (kv_.sparse || qsaRawK_.sparse)
+    throw sq::Error("multi-slot software paging expects eager physical KV pool (sparse=0)");
+  kvTotalPages_ = opt_.capacity / KvPageSize;
+  kvFreePages_.clear();
+  kvFreePages_.reserve(kvTotalPages_);
+  for (uint32_t i = kvTotalPages_; i > 0; --i) kvFreePages_.push_back(i - 1u);
+
+  multiSlots_.clear();
+  multiSlots_.resize(opt_.numSlots);
+  const uint64_t ptBytes = uint64_t(kvTotalPages_) * 4u;
+  for (uint32_t s = 0; s < opt_.numSlots; ++s) {
+    auto &ms = multiSlots_[s];
+    ms.pageTableBuf = gpu_.alloc(ptBytes, s == 0 ? "kv page table slot 0" : "kv page table slot 1");
+    gpu_.fill_zero(ms.pageTableBuf);
+    ms.pleTokenRing[0] = ple::missing_token;
+    ms.pleTokenRing[1] = ple::missing_token;
+    if (s > 0) {
+      ms.state = gpu_.alloc(state_.size, "qwen4 slot 1 state");
+      ms.specState = gpu_.alloc(state_.size, "qwen4 slot 1 spec state");
+      gpu_.fill_zero(ms.state);
+      gpu_.fill_zero(ms.specState);
+    }
+  }
+  if (opt_.verbose) {
+    std::fprintf(stderr,
+                 "qwen4 paged pool: %u slots, %u pages x %u tok (%u total pos), extra GDN %.1f MiB\n",
+                 opt_.numSlots, kvTotalPages_, KvPageSize, opt_.capacity,
+                 double((opt_.numSlots - 1u) * 2ull * state_.size) / 1048576.0);
+  }
+}
+
+void Model::qwen4_ensure_slot_pages(uint32_t slot, uint32_t needPositions) {
+  if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
+  auto &ms = multiSlots_[slot];
+  const uint32_t needPages = (needPositions + KvPageSize - 1u) / KvPageSize;
+  if (needPages > kvTotalPages_) throw sq::Error("slot context exceeds total KV pool capacity");
+  const size_t oldCnt = ms.pages.size();
+  if (needPages <= oldCnt) return;
+  const uint32_t add = needPages - uint32_t(oldCnt);
+  if (kvFreePages_.size() < add)
+    throw sq::Error("KV block pool exhausted: need " + std::to_string(add) +
+                    " more pages, free=" + std::to_string(kvFreePages_.size()));
+  for (uint32_t i = 0; i < add; ++i) {
+    ms.pages.push_back(kvFreePages_.back());
+    kvFreePages_.pop_back();
+  }
+  gpu_.upload(ms.pageTableBuf, uint64_t(oldCnt) * 4u, ms.pages.data() + oldCnt, uint64_t(add) * 4u);
+}
+
+void Model::qwen4_release_slot_pages(uint32_t slot, uint32_t keepPositions) {
+  if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
+  auto &ms = multiSlots_[slot];
+  const size_t keepPages = (size_t(keepPositions) + KvPageSize - 1u) / KvPageSize;
+  while (ms.pages.size() > keepPages) {
+    kvFreePages_.push_back(ms.pages.back());
+    ms.pages.pop_back();
+  }
+}
+
+void Model::qwen4_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids) {
+  if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
+  if (ids.empty()) return;
+  auto &ms = multiSlots_[slot];
+  qwen4_ensure_slot_pages(slot, ms.pos + uint32_t(ids.size()));
+
+  const uint32_t savedPos = pos_;
+  const int32_t savedRing[2] = {pleTokenRing_[0], pleTokenRing_[1]};
+  const uint64_t savedPt = activePageTable_;
+  if (slot > 0) std::swap(state_, ms.state);
+  pos_ = ms.pos;
+  pleTokenRing_[0] = ms.pleTokenRing[0];
+  pleTokenRing_[1] = ms.pleTokenRing[1];
+  activePageTable_ = ms.pageTableBuf.address;
+
+  struct Guard {
+    Model *m;
+    uint32_t slot, savedPos;
+    int32_t savedRing[2];
+    uint64_t savedPt;
+    bool ok = false;
+    ~Guard() {
+      auto &s = m->multiSlots_[slot];
+      if (ok) {
+        s.pos = m->pos_;
+        s.pleTokenRing[0] = m->pleTokenRing_[0];
+        s.pleTokenRing[1] = m->pleTokenRing_[1];
+      }
+      if (slot > 0) std::swap(m->state_, s.state);
+      m->pos_ = savedPos;
+      m->pleTokenRing_[0] = savedRing[0];
+      m->pleTokenRing_[1] = savedRing[1];
+      m->activePageTable_ = savedPt;
+    }
+  } g{this, slot, savedPos, {savedRing[0], savedRing[1]}, savedPt, false};
+
+  qwen4_prefill(ids, nullptr);
+  g.ok = true;
+}
+
+void Model::qwen4_record_qsa_multi(const std::string &p, uint32_t attnIdx,
+                                   const std::vector<MultiSlotSeg> &segs, uint32_t Tn) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint64_t BA = batch_.address;
+  auto R = [&](const char *n) { return BA + boff_.at(n); };
+
+  const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
+  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
+  const uint64_t kc = kv_layer_address(attnIdx), vc = kc + kvBytes;
+  const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
+  const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
+  const uint32_t scoreStride = (opt_.capacity + 3u) / 4u;
+
+  Bf16BatchedPush iq{addr(p + "indexer.qk_proj"), R("cur"), R("iqk"), 0ull, H, H, H, 640u, 640u};
+  gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), iq, (640u + 3u) / 4u);
+  qwen4_linear(p + "attention.query", R("cur"), Tn, R("big"), QW, 0, 0, 0, false, true, false, false);
+  gpu_.barrier();
+  stamp("attn.in");
+
+  bool anyPool = false;
+  bool anyQsa = false;
+  bool anyQsaUnion = false;
+  for (size_t si = 0; si < segs.size(); ++si) {
+    const auto &sg = segs[si];
+    const uint64_t bigA = R("big") + uint64_t(sg.tokOff) * QW * 4u;
+    const uint64_t qA = R("q") + uint64_t(sg.tokOff) * c.heads * 256u * 4u;
+    const uint64_t iqkA = R("iqk") + uint64_t(sg.tokOff) * 640u * 4u;
+    const uint64_t iqrA = R("iqr") + uint64_t(sg.tokOff) * 4u * 256u;
+    PrepPush pp{bigA, addr(p + "attention.query_norm"), addr(p + "attention.key_norm"),
+                qA, kc, vc, 0ull, c.heads, c.kvHeads, sg.pos0, opt_.capacity, c.rotaryDim, QW,
+                c.eps, c.ropeTheta, 0ull, 0, 0u, sg.pageTable};
+    gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, sg.T);
+    QsaPrepPush qp{iqkA, addr(p + "indexer.q_norm"), iqrA, rawK,
+                   sg.pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, 0ull, 0, 0u, sg.pageTable};
+    gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, sg.T);
+    if (((sg.pos0 + sg.T) >> 2) > (sg.pos0 >> 2)) anyPool = true;
+    if (sg.pos0 + sg.T > QsaDenseLimit) {
+      anyQsa = true;
+      if (sg.T >= 2 && gpu_.info().cooperativeMatrix) anyQsaUnion = true;
+    }
+  }
+  gpu_.barrier();
+
+  if (anyPool) {
+    for (const auto &sg : segs) {
+      const uint32_t prevPools = sg.pos0 >> 2;
+      const uint32_t newPools = (sg.pos0 + sg.T) >> 2;
+      if (newPools > prevPools) {
+        QsaPoolPush pl{rawK, addr(p + "indexer.k_norm"), pooledK, prevPools, c.rotaryDim,
+                       c.eps, c.ropeTheta, 0ull, 0, 0u, sg.pageTable};
+        gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
+      }
+    }
+    gpu_.barrier();
+  }
+
+  if (anyQsa) {
+    for (const auto &sg : segs) {
+      if (sg.pos0 + sg.T <= QsaDenseLimit) continue;
+      const uint32_t maxRealPools = (sg.pos0 + sg.T) >> 2;
+      const uint64_t iqrA = R("iqr") + uint64_t(sg.tokOff) * 4u * 256u;
+      const uint64_t scA = R("qsa_scores") + uint64_t(sg.tokOff) * scoreStride * 4u;
+      QsaScorePush sc{iqrA, pooledK, scA, sg.pos0, scoreStride, sg.pageTable};
+      gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, sg.T);
+    }
+    gpu_.barrier();
+    for (const auto &sg : segs) {
+      if (sg.pos0 + sg.T <= QsaDenseLimit) continue;
+      const uint32_t maxRealPools = (sg.pos0 + sg.T) >> 2;
+      const uint64_t scA = R("qsa_scores") + uint64_t(sg.tokOff) * scoreStride * 4u;
+      const uint64_t selA = R("qsa_sel") + uint64_t(sg.tokOff) * QsaTopPools * 4u;
+      QsaTopkPush tk{scA, selA, sg.pos0, scoreStride, QsaTopPools};
+      gpu_.dispatch(pipe_.at(q4_topk_key(maxRealPools, scoreStride)), tk, sg.T);
+    }
+    gpu_.barrier();
+    if (anyQsaUnion) {
+      for (size_t si = 0; si < segs.size(); ++si) {
+        const auto &sg = segs[si];
+        if (sg.pos0 + sg.T <= QsaDenseLimit || sg.T < 2) continue;
+        const uint64_t selA = R("qsa_sel") + uint64_t(sg.tokOff) * QsaTopPools * 4u;
+        const uint64_t unA = R("qsa_union") + uint64_t(si) * QsaMaxUnion * 8u;
+        const uint64_t unCA = R("qsa_union_cnt") + uint64_t(si) * 4u;
+        QsaUnionPush un{selA, unA, unCA, sg.pos0, sg.T, QsaTopPools, QsaMaxUnion};
+        gpu_.dispatch(pipe_["q4_qsa_union"], un, 1u);
+      }
+      gpu_.barrier();
+    }
+  }
+
+  const uint32_t partStridePerSeg = PartMaxTokens / MaxMultiSlots;
+  for (size_t si = 0; si < segs.size(); ++si) {
+    const auto &sg = segs[si];
+    const uint64_t bigA = R("big") + uint64_t(sg.tokOff) * QW * 4u;
+    const uint64_t gateA = bigA + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4u;
+    const uint64_t qA = R("q") + uint64_t(sg.tokOff) * c.heads * 256u * 4u;
+    const uint64_t partA = R("part") + uint64_t(si) * partStridePerSeg * c.heads * 258u * 4u;
+    const uint32_t maxPos = sg.pos0 + sg.T;
+    if (maxPos <= QsaDenseLimit) {
+      const uint32_t chunks = (maxPos + AttnChunk - 1u) / AttnChunk;
+      if (sg.T == 1) {
+        AttnPush at{qA, kc, vc, partA, c.heads, c.kvHeads, maxPos, opt_.capacity, chunks, 0u, sg.pageTable};
+        gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
+      } else {
+        AttnPush at{qA, kc, vc, partA, c.heads, c.kvHeads, sg.pos0, opt_.capacity, chunks, 0u, sg.pageTable};
+        gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(sg.T)), at, c.kvHeads, chunks);
+      }
+    } else {
+      const uint64_t selA = R("qsa_sel") + uint64_t(sg.tokOff) * QsaTopPools * 4u;
+      if (sg.T == 1 || !gpu_.info().cooperativeMatrix) {
+        const uint32_t chunks = QsaTopPools / 32u;
+        QsaAttnPush sa{qA, kc, vc, selA, partA, gateA,
+                       c.heads, c.kvHeads, sg.pos0, opt_.capacity, chunks, QsaTopPools, QW, 0u, sg.pageTable};
+        gpu_.dispatch(pipe_["q4_qsa_attn_dec"], sa, c.kvHeads, chunks, sg.T);
+      } else {
+        const uint64_t unA = R("qsa_union") + uint64_t(si) * QsaMaxUnion * 8u;
+        const uint64_t unCA = R("qsa_union_cnt") + uint64_t(si) * 4u;
+        const uint32_t chunks = sg.T * (QsaTopPools / 32u) + 1u;
+        QsaAttnBPush sab{qA, kc, vc, unA, unCA, partA,
+                         c.heads, c.kvHeads, sg.pos0, opt_.capacity, chunks, 0u, sg.pageTable};
+        gpu_.dispatch(pipe_.at("q4_qsa_attn_b" + std::to_string(sg.T)), sab, c.kvHeads, chunks);
+      }
+    }
+  }
+  gpu_.barrier();
+
+  for (size_t si = 0; si < segs.size(); ++si) {
+    const auto &sg = segs[si];
+    const uint64_t bigA = R("big") + uint64_t(sg.tokOff) * QW * 4u;
+    const uint64_t gateA = bigA + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4u;
+    const uint64_t partA = R("part") + uint64_t(si) * partStridePerSeg * c.heads * 258u * 4u;
+    const uint64_t outA = R("attn_o") + uint64_t(sg.tokOff) * c.heads * 256u * 4u;
+    const uint32_t maxPos = sg.pos0 + sg.T;
+    if (maxPos <= QsaDenseLimit) {
+      const uint32_t chunks = (maxPos + AttnChunk - 1u) / AttnChunk;
+      MergePush mg{partA, gateA, outA, chunks, sg.T == 1 ? maxPos : (sg.pos0 + 1u),
+                   sg.T == 1 ? 0u : QW, c.heads, AttnChunk};
+      gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, sg.T);
+    } else if (sg.T == 1 || !gpu_.info().cooperativeMatrix) {
+      const uint32_t chunks = QsaTopPools / 32u;
+      MergePush mg{partA, gateA, outA, chunks, (chunks - 1u) * 128u + 1u,
+                   sg.T == 1 ? 0u : QW, c.heads, 128u};
+      gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, sg.T);
+    } else {
+      const uint64_t unCA = R("qsa_union_cnt") + uint64_t(si) * 4u;
+      const uint32_t chunks = sg.T * (QsaTopPools / 32u) + 1u;
+      QsaMergePush mg{partA, gateA, outA, unCA, chunks, QW, c.heads, 0u};
+      gpu_.dispatch(pipe_["q4_qsa_merge"], mg, c.heads, sg.T);
+    }
+  }
+  gpu_.barrier();
+  stamp("attn.core");
+
+  qwen4_linear(p + "attention.output", R("attn_o"), Tn, R("tmp"), H, 0, 0, 0, false, true, false, false);
+  gpu_.barrier();
+  stamp("attn.out");
+}
+
+void Model::qwen4_layer_multi(uint32_t i, const std::vector<MultiSlotSeg> &segs, uint32_t Tn,
+                              uint32_t gdnIdx, uint32_t attnIdx, bool normDone, uint64_t nextNormW) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK, HC = c.hcCount, HCD = HC * H;
+  const uint64_t BA = batch_.address;
+  auto R = [&](const char *n) { return BA + boff_[n]; };
+  const std::string p = T4(i);
+
+  const bool isPle = pleTable_ && std::find(c.pleLayers.begin(), c.pleLayers.end(), i) != c.pleLayers.end();
+  if (isPle) {
+    qwen4_linear(p + "ple.key", R("ple_emb"), Tn, R("ple_key"), HCD, 0, 0, 0, false, true);
+    gpu_.barrier();
+    qwen4_linear(p + "ple.value", R("ple_emb"), Tn, R("ple_val"), H, 0, 0, 0, false, true);
+    gpu_.barrier();
+    PleGatePush pg{R("ple_key"), R("res"), R("ple_val"),
+                   addr(p + "ple.norm_key"), addr(p + "ple.norm_query"), addr(p + "ple.norm_conv"),
+                   R("ple_gated"), R("ple_norm"), H, HC, c.eps};
+    gpu_.dispatch(pipe_["q4_ple_gate"], pg, HC, Tn);
+    gpu_.barrier();
+    for (const auto &sg : segs) {
+      PleConvPush pc{R("ple_norm") + uint64_t(sg.tokOff) * HCD * 4u,
+                     R("ple_gated") + uint64_t(sg.tokOff) * HCD * 4u,
+                     R("res") + uint64_t(sg.tokOff) * HCD * 4u,
+                     addr(p + "ple.conv1d"),
+                     sg.stateIn + pleRingOff_, sg.stateOut + pleRingOff_, HCD, sg.T};
+      gpu_.dispatch(pipe_["q4_ple_conv_add"], pc, HCD / 128u);
+    }
+    gpu_.barrier();
+    stamp("ple");
+    normDone = false;
+  }
+
+  if (!normDone) {
+    HcNormPush nm{R("res"), addr(p + "hc_attn.norm"), R("xn"), R("recd"), H, HC, Rec8k, c.eps};
+    gpu_.dispatch(pipe_["q4_hc_norm_x16"], nm, Tn);
+    gpu_.barrier();
+  }
+  qwen4_hc_mix(p + "hc_attn", true, R("xn"), Tn, R("cur"), R("hc_inj"), false, true, true);
+  stamp("hc.attn");
+
+  if (!c.fullAttention[i]) {
+    const uint64_t gdnStride = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
+    const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+    const uint64_t qkvBase = specGdnQkv_.address + uint64_t(gdnIdx) * MaxVerify * C * 4;
+    const uint64_t abBase = specGdnAb_.address + uint64_t(gdnIdx) * MaxVerify * 2 * c.linValueHeads * 4;
+
+    Bf16BatchedPush ab{addr(p + "gdn.a_projection"), R("cur"), abBase, 0ull, H, H, H,
+                       2 * c.linValueHeads, 2 * c.linValueHeads};
+    gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), ab, (2 * c.linValueHeads + 3) / 4);
+    qwen4_linear(p + "gdn.query", R("cur"), Tn, qkvBase, C, C, R("z"), c.linValueHeads * 128, false, true);
+    gpu_.barrier();
+    stamp("gdn.in");
+
+    for (const auto &sg : segs) {
+      const uint64_t stIn = sg.stateIn + uint64_t(gdnIdx) * gdnStride;
+      const uint64_t stOut = sg.stateOut + uint64_t(gdnIdx) * gdnStride;
+      const uint64_t ringIn = stIn + uint64_t(c.linValueHeads) * 128 * 128 * 4;
+      const uint64_t ringOut = stOut + uint64_t(c.linValueHeads) * 128 * 128 * 4;
+      ConvBPush cv{qkvBase + uint64_t(sg.tokOff) * C * 4u,
+                   addr(p + "gdn.convolution"), ringIn,
+                   R("conv") + uint64_t(sg.tokOff) * C * 4u,
+                   ringOut, C, c.linKeyHeads, 128, sg.T, C, c.eps};
+      gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
+    }
+    gpu_.barrier();
+
+    for (const auto &sg : segs) {
+      const uint64_t stIn = sg.stateIn + uint64_t(gdnIdx) * gdnStride;
+      const uint64_t stOut = sg.stateOut + uint64_t(gdnIdx) * gdnStride;
+      RecSPush rc{R("conv") + uint64_t(sg.tokOff) * C * 4u,
+                  abBase + uint64_t(sg.tokOff) * 2 * c.linValueHeads * 4u,
+                  addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
+                  stIn, stOut,
+                  R("gated") + uint64_t(sg.tokOff) * c.linValueHeads * 128u * 4u,
+                  addr(p + "gdn.norm"),
+                  R("z") + uint64_t(sg.tokOff) * c.linValueHeads * 128u * 4u,
+                  c.linKeyHeads, c.linValueHeads, sg.T, C, c.linValueHeads * 128, c.eps};
+      if (std::getenv("ENGINE_NO_GDN_SPLIT")) {
+        gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+      } else {
+        gpu_.dispatch(pipe_["gdn_rec_s4_q4"], rc, c.linValueHeads * gdnSpl_);
+      }
+    }
+    gpu_.barrier();
+    if (!std::getenv("ENGINE_NO_GDN_SPLIT")) {
+      RecSPush rcAll{R("conv"), abBase, addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
+                     0ull, 0ull, R("gated"), addr(p + "gdn.norm"), R("z"),
+                     c.linKeyHeads, c.linValueHeads, Tn, C, c.linValueHeads * 128, c.eps};
+      gpu_.dispatch(pipe_["gdn_norm_gate_q4"], rcAll, c.linValueHeads, Tn);
+      gpu_.barrier();
+    }
+    stamp("gdn.core");
+
+    qwen4_linear(p + "gdn.output", R("gated"), Tn, R("tmp"), H, 0, 0, 0, false, true);
+    gpu_.barrier();
+    stamp("gdn.out");
+  } else {
+    qwen4_record_qsa_multi(p, attnIdx, segs, Tn);
+  }
+
+  HcCombinePush hc1{R("res"), R("tmp"), 0, 0, 0, R("hc_inj"), addr(p + "hc_ffn.norm"), R("xn"), R("recd"), H, 0, Rec8k, c.eps};
+  gpu_.dispatch(pipe_["q4_hc_combine_x16"], hc1, Tn);
+  gpu_.barrier();
+  qwen4_hc_mix(p + "hc_ffn", true, R("xn"), Tn, R("cur"), R("hc_inj"), false, true, true);
+  stamp("hc.ffn");
+
+  const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
+  const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
+  const sq::Weight &sgw = ck_.weight(p + "moe.shared.gate");
+  const sq::Weight &sdw = ck_.weight(p + "moe.shared.down");
+  const uint64_t sgSi = unitInScale_.count(sgw.name) ? 0ull : addr(sgw.inputScale);
+  const uint64_t sdSi = unitInScale_.count(sdw.name) ? 0ull : addr(sdw.inputScale);
+  const auto &i8Bt = pipe_.at("gemv_i8_b" + std::to_string(Tn));
+
+  const bool isExl3Moe = (gw.codec == sq::Codec::EXL3);
+  const bool isGgMoe = (gw.codec == sq::Codec::GGML);
+  Bf16BatchedPush rt{addr(p + "moe.router"), R("cur"), R("rlog"), 0ull, H, H, H, c.experts + 1, c.experts + 1};
+  gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), rt, (c.experts + 1 + 3) / 4);
+  if (!isExl3Moe && !isGgMoe) {
+    H512Push hr{R("cur"), addr(gw.signs), R("xrot"), H};
+    gpu_.dispatch(pipe_["h512_rot"], hr, Tn);
+  }
+  QuantPush qsg{R("cur"), sgw.rotated ? addr(sgw.signs) : 0ull, sgSi, 0, 0, 0, R("recd"), H, H, 0, 0, Rec4k};
+  gpu_.dispatch(pipe_["quant_2048"], qsg, Tn);
+  gpu_.barrier();
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  gpu_.dispatch(pipe_["topk"], tk, Tn);
+  gpu_.barrier();
+  const uint32_t gxGu = isGgMoe ? (F / 4u / iqRep_) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
+  const uint32_t gxDn = isExl3Moe ? (H / 128u) : isGgMoe ? (H / 8 / iqRep_) : (H / 8);
+  GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
+                    R("ind"), Tn, E, c.experts, gxGu, gxDn};
+  gpu_.dispatch(pipe_["group_small"], gr, 1);
+  gpu_.barrier();
+  stamp("router");
+
+  if (isGgMoe) {
+    const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
+    Q8bPush q1{R("cur"), R("rece"), H, H, Rec4k};
+    gpu_.dispatch(pipe_["q8b"], q1, Tn);
+    gpu_.barrier();
+    GemmIqPush gu{addr(gw.core), R("rece"), R("gu"), R("actExp"), R("cnt"), R("off"), R("rtok"),
+                  H, F, gw.ggmlRowBytes, Rec4k, 2 * F, 0u, 0u};
+    gpu_.dispatch_indirect(pipe_.at("gemm_iq_" + std::to_string(iq_kernel_type(gw.ggmlType)) + "_32"), gu, batch_, boff_["ind"]);
+    GemmIqPush uu{addr(uw.core), R("rece"), R("gu"), R("actExp"), R("cnt"), R("off"), R("rtok"),
+                  H, F, uw.ggmlRowBytes, Rec4k, 2 * F, F, 0u};
+    gpu_.dispatch_indirect(pipe_.at("gemm_iq_" + std::to_string(iq_kernel_type(uw.ggmlType)) + "_32"), uu, batch_, boff_["ind"]);
+    GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
+    gpu_.barrier();
+    Q8bPush q2{R("gu"), R("rece"), F, 2 * F, Rec4k};
+    gpu_.dispatch(pipe_["q8b_sw"], q2, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
+    gpu_.barrier();
+    GemmIqPush dn{addr(dw.core), R("rece"), R("yd"), R("actExp"), R("cnt"), R("off"), 0,
+                  F, H, dw.ggmlRowBytes, Rec4k, H, 0u, 0u};
+    gpu_.dispatch_indirect(pipe_.at("gemm_iq_" + std::to_string(iq_kernel_type(dw.ggmlType)) + "_16"), dn, batch_, boff_["ind"] + 12);
+    GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
+    gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
+    gpu_.barrier();
+  } else if (isExl3Moe) {
+    const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
+    const bool mr = exl3_moe_res();
+    const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
+    const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
+    const std::string gPipe = "exl3_gemv_b2_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_b2_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = qwen4_exl3_bytes(uint64_t(H) * F, gw.exl3Bits);
+    const uint32_t dStrideB = qwen4_exl3_bytes(uint64_t(F) * H, dw.exl3Bits);
+    const uint64_t receG = R("rece");
+    const uint64_t receU = R("rece") + uint64_t(Tn) * E * Rec4k;
+    Exl3QuantGuPush qg{R("cur"), addr(gw.suh), addr(uw.suh), R("rexp"), R("rtok"), receG, receU, H, E, H, Rec4k};
+    gpu_.dispatch(pipe_.at(qgu), qg, Tn * E);
+    gpu_.barrier();
+    Exl3GemvBPush gu{addr(gw.core), receG, addr(gw.svh), R("gu"), R("actExp"), R("cnt"), R("off"),
+                     H, F, gStrideB, Rec4k, 2 * F, 0u, Tn};
+    gpu_.dispatch_indirect(pipe_.at(gPipe), gu, batch_, boff_["ind"]);
+    Exl3GemvBPush uu{addr(uw.core), receU, addr(uw.svh), R("gu"), R("actExp"), R("cnt"), R("off"),
+                     H, F, gStrideB, Rec4k, 2 * F, F, Tn};
+    gpu_.dispatch_indirect(pipe_.at(gPipe), uu, batch_, boff_["ind"]);
+    GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
+    gpu_.barrier();
+    Exl3QuantPush qd{R("gu"), addr(dw.suh), R("rexp"), 0, R("rece"), F, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_.at(q512), qd, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
+    gpu_.barrier();
+    Exl3GemvBPush dn{addr(dw.core), R("rece"), addr(dw.svh), R("yd"), R("actExp"), R("cnt"), R("off"),
+                     F, H, dStrideB, Rec4k, H, 0u, Tn};
+    gpu_.dispatch_indirect(pipe_.at(dPipe), dn, batch_, boff_["ind"] + 12);
+    GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
+    gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
+    gpu_.barrier();
+  } else {
+    QuantMoePush q1{R("xrot"), 0, addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
+                    R("rece"), H, c.experts, Rec4k};
+    gpu_.dispatch(pipe_["quant_moe_2048"], q1, Tn * E);
+    gpu_.barrier();
+    GemvShi4BPush gu{addr(gw.core), addr(gw.corrections), R("rece"), addr(gw.outputScale), R("gu"),
+                     R("actExp"), R("cnt"), R("off"), H, 2 * F, Rec4k, 2 * F, Tn};
+    gpu_.dispatch_indirect(pipe_["shi4b_32"], gu, batch_, boff_["ind"]);
+    GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
+    gpu_.barrier();
+    QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+                 R("rece"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_[permGateUp_ ? "quant_swiglu_p_512" : "quant_swiglu_512"], q2, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
+    gpu_.barrier();
+    GemvShi4BPush dn{addr(dw.core), addr(dw.corrections), R("rece"), addr(dw.outputScale), R("yd"),
+                     R("actExp"), R("cnt"), R("off"), F, H, Rec4k, H, Tn};
+    gpu_.dispatch_indirect(pipe_["shi4b_16"], dn, batch_, boff_["ind"] + 12);
+    GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
+    gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
+    gpu_.barrier();
+  }
+
+  HcCombinePush hc2{R("res"), R("yd"), R("ys"), R("wts"), R("pos"), R("hc_inj"), nextNormW, R("xn"),
+                    nextNormW ? R("recd") : 0ull, H, E, nextNormW ? Rec8k : 0u, c.eps};
+  gpu_.dispatch(pipe_["q4_hc_combine_moe_x16"], hc2, Tn);
+  gpu_.barrier();
+  stamp("combine");
+}
+
+void Model::qwen4_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
+                                  std::vector<std::vector<float>> &outLogits) {
+  if (reqs.empty() || reqs.size() > MaxMultiSlots)
+    throw sq::Error("multi_slot_step: bad req count");
+  uint32_t Tn = 0;
+  for (const auto &r : reqs) {
+    if (r.slot >= multiSlots_.size()) throw sq::Error("multi_slot_step: invalid slot");
+    if (r.tokens.empty()) throw sq::Error("multi_slot_step: empty tokens");
+    if (r.pos0 != multiSlots_[r.slot].pos)
+      throw sq::Error("multi_slot_step: pos0 mismatch for slot " + std::to_string(r.slot));
+    Tn += uint32_t(r.tokens.size());
+  }
+  if (Tn < 1 || Tn > MaxVerify)
+    throw sq::Error("multi_slot_step: total tokens " + std::to_string(Tn) + " out of range");
+
+  if (reqs.size() == 1 && reqs[0].tokens.size() == 1) {
+    const auto &r = reqs[0];
+    auto &ms = multiSlots_[r.slot];
+    qwen4_ensure_slot_pages(r.slot, ms.pos + 1u);
+    const uint32_t savedPos = pos_;
+    const int32_t savedRing[2] = {pleTokenRing_[0], pleTokenRing_[1]};
+    const uint64_t savedPt = activePageTable_;
+    if (r.slot > 0) std::swap(state_, ms.state);
+    pos_ = ms.pos;
+    pleTokenRing_[0] = ms.pleTokenRing[0];
+    pleTokenRing_[1] = ms.pleTokenRing[1];
+    activePageTable_ = ms.pageTableBuf.address;
+    std::vector<float> lg;
+    try {
+      lg = qwen4_step(r.tokens[0], -1);
+      ms.pos = pos_;
+      ms.pleTokenRing[0] = pleTokenRing_[0];
+      ms.pleTokenRing[1] = pleTokenRing_[1];
+      ms.lastLogits = lg;
+    } catch (...) {
+      if (r.slot > 0) std::swap(state_, ms.state);
+      pos_ = savedPos;
+      pleTokenRing_[0] = savedRing[0];
+      pleTokenRing_[1] = savedRing[1];
+      activePageTable_ = savedPt;
+      throw;
+    }
+    if (r.slot > 0) std::swap(state_, ms.state);
+    pos_ = savedPos;
+    pleTokenRing_[0] = savedRing[0];
+    pleTokenRing_[1] = savedRing[1];
+    activePageTable_ = savedPt;
+    outLogits.resize(1);
+    if (r.wantLogits) outLogits[0] = std::move(lg);
+    else outLogits[0].clear();
+    return;
+  }
+
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  std::vector<MultiSlotSeg> segs;
+  segs.reserve(reqs.size());
+  uint32_t tokOff = 0;
+  for (size_t ri = 0; ri < reqs.size(); ++ri) {
+    const auto &r = reqs[ri];
+    for (size_t rj = 0; rj < ri; ++rj)
+      if (reqs[rj].slot == r.slot) throw sq::Error("multi_slot_step: duplicate slot in batch");
+    auto &ms = multiSlots_[r.slot];
+    const uint32_t T_k = uint32_t(r.tokens.size());
+    qwen4_ensure_slot_pages(r.slot, r.pos0 + T_k);
+    vk::Buffer &stIn = (r.slot == 0) ? state_ : ms.state;
+    vk::Buffer &stOut = (r.slot == 0) ? specState_ : ms.specState;
+    segs.push_back({r.slot, tokOff, T_k, r.pos0, stIn.address, stOut.address, ms.pageTableBuf.address});
+    tokOff += T_k;
+  }
+
+  float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
+  const uint64_t pleIoOff = ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4;
+  float *pleHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff);
+  for (size_t ri = 0; ri < reqs.size(); ++ri) {
+    const auto &r = reqs[ri];
+    const auto &sg = segs[ri];
+    for (uint32_t t = 0; t < sg.T; ++t)
+      embed_token(r.tokens[t], embHost + uint64_t(sg.tokOff + t) * H);
+    if (pleTable_) {
+      int32_t ringCopy[2] = {multiSlots_[r.slot].pleTokenRing[0], multiSlots_[r.slot].pleTokenRing[1]};
+      pleTable_->gather(r.tokens.data(), sg.T, ringCopy, pleHost + uint64_t(sg.tokOff) * H);
+    }
+  }
+
+  stamps_.clear();
+  timing_.clear();
+  gpu_.begin();
+  stamp("start");
+  gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
+  if (pleTable_) gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
+  gpu_.barrier();
+  HcReplicatePush rp{batch_.address + boff_["mtp_emb"], batch_.address + boff_["res"], H, 0u};
+  gpu_.dispatch(pipe_["q4_hc_replicate"], rp, Tn);
+  gpu_.barrier();
+
+  uint32_t gdnIdx = 0, attnIdx = 0;
+  bool normDone = false;
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    bool nextIsPle = pleTable_ && (i + 1 < c.layers) &&
+                     (std::find(c.pleLayers.begin(), c.pleLayers.end(), i + 1) != c.pleLayers.end());
+    uint64_t nextNormW = 0;
+    if (i + 1 < c.layers && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
+    else if (i + 1 == c.layers) nextNormW = addr("text.hc_head.norm");
+    qwen4_layer_multi(i, segs, Tn, gdnIdx, attnIdx, normDone, nextNormW);
+    normDone = (nextNormW != 0);
+    if (!c.fullAttention[i]) ++gdnIdx;
+    else ++attnIdx;
+  }
+
+  const bool anyLogits = [&]() {
+    for (const auto &r : reqs) if (r.wantLogits) return true;
+    return false;
+  }();
+  if (anyLogits) {
+    qwen4_head(batch_.address + boff_["xn"], Tn, io_.address + ioLogitsOff_, false, true, true);
+  }
+  gpu_.submit_wait();
+  collect_timing();
+
+  outLogits.assign(reqs.size(), {});
+  const float *allLg = reinterpret_cast<const float *>(static_cast<const char *>(io_.map) + ioLogitsOff_);
+  for (size_t ri = 0; ri < reqs.size(); ++ri) {
+    const auto &r = reqs[ri];
+    const auto &sg = segs[ri];
+    auto &ms = multiSlots_[r.slot];
+    if (r.slot == 0) std::swap(state_, specState_);
+    else std::swap(ms.state, ms.specState);
+    for (uint32_t t = 0; t < sg.T; ++t) {
+      ms.pleTokenRing[0] = ms.pleTokenRing[1];
+      ms.pleTokenRing[1] = int32_t(r.tokens[t]);
+    }
+    ms.pos += sg.T;
+    if (r.wantLogits) {
+      const float *src = allLg + uint64_t(sg.tokOff + sg.T - 1u) * c.vocab;
+      outLogits[ri].assign(src, src + c.vocab);
+      ms.lastLogits = outLogits[ri];
+    }
+  }
 }
 
 } // namespace eng
