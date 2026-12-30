@@ -18,7 +18,7 @@ from shifter_serve.engine import (
 )
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.metrics import Metrics
-from shifter_serve.output import InklingParser, parse_tool_calls
+from shifter_serve.output import GlimmerParser, InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
 
 
@@ -475,9 +475,12 @@ class Handler(BaseHTTPRequestHandler):
         query_split, preuser_split = ctx["query_split"], ctx["preuser_split"]
         stats = {}
         finish = None
-        if m.is_inkling:
-            init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
-            ip = InklingParser(initial_mode=init_mode)
+        if m.is_inkling or getattr(m, "is_glimmer", False):
+            if getattr(m, "is_glimmer", False):
+                ip = GlimmerParser(tools=body.get("tools"))
+            else:
+                init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
+                ip = InklingParser(initial_mode=init_mode)
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,

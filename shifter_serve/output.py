@@ -204,3 +204,150 @@ class InklingParser:
                 self._record_tool(self.buf)
             self.buf = ""
         return out
+
+
+ATEM_CALLS_RE = re.compile(r"<atem:function_calls>(.*?)</atem:function_calls>", re.S)
+ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', re.S)
+ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+
+
+def parse_atem_tool_calls(text, tools=None):
+    """Parse Muse-Glimmer <atem:function_calls> XML blocks into OpenAI tool_calls."""
+    strings = _string_params(tools)
+    calls = []
+    for blk in ATEM_CALLS_RE.finditer(text):
+        for inv in ATEM_INVOKE_RE.finditer(blk.group(1)):
+            fn_name = inv.group(1).strip()
+            keep = strings.get(fn_name, set())
+            args = {}
+            for pm in ATEM_PARAM_RE.finditer(inv.group(2)):
+                k = pm.group(1).strip()
+                v = pm.group(2)
+                if k in keep:
+                    args[k] = v
+                else:
+                    try:
+                        args[k] = json.loads(v)
+                    except ValueError:
+                        args[k] = v
+            calls.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": fn_name, "arguments": json.dumps(args, ensure_ascii=False)},
+            })
+    cleaned = ATEM_CALLS_RE.sub("", text).strip() if calls else text
+    return cleaned, calls
+
+
+GLIMMER_CTRL_TAGS = ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|eos|>")
+
+
+class GlimmerParser:
+    """Incremental parser for Muse-Glimmer channel output:
+      - assistant to=self<|message|>...<|eom|> -> reasoning
+      - assistant to=commentary<|message|>...<|eom|> -> content
+      - assistant to=<tool><|message|><atem:function_calls>...</atem:function_calls> -> calls
+      - assistant<|message|>...<|eot|> -> content
+    Prompt ends with '<|start|>assistant', so initial state expects a channel header ending in '<|message|>'.
+    """
+
+    def __init__(self, tools=None):
+        self.tools = tools
+        self.buf = ""
+        self.state = "header"  # "header" | "reasoning" | "content" | "tool"
+        self.reasoning = ""
+        self.content = ""
+        self.calls = []
+        self._tool_buf = ""
+
+    def _classify_header(self, hdr):
+        h = hdr.strip()
+        if "to=self" in h:
+            return "reasoning"
+        if "to=commentary" in h or "to=user" in h or "to=" not in h:
+            return "content"
+        return "tool"
+
+    def _emit(self, kind, piece, out):
+        if not piece:
+            return
+        if kind == "reasoning":
+            self.reasoning += piece
+            out.append(("reasoning", piece))
+        elif kind == "content":
+            self.content += piece
+            out.append(("content", piece))
+        elif kind == "tool":
+            self._tool_buf += piece
+
+    def _flush_tool_buf(self):
+        if not self._tool_buf:
+            return
+        _, parsed = parse_atem_tool_calls(self._tool_buf, self.tools)
+        self.calls.extend(parsed)
+        self._tool_buf = ""
+
+    def feed(self, delta):
+        self.buf += delta
+        out = []
+        while self.buf:
+            if self.state == "header":
+                idx = self.buf.find("<|message|>")
+                if idx < 0:
+                    break
+                hdr = self.buf[:idx]
+                self.buf = self.buf[idx + len("<|message|>"):]
+                self.state = self._classify_header(hdr)
+                continue
+
+            # Look for end-of-message / end-of-turn / start of next channel
+            hit = None
+            hit_tag = None
+            for tag in ("<|eom|>", "<|eot|>", "<|eos|>", "<|start|>"):
+                pos = self.buf.find(tag)
+                if pos >= 0 and (hit is None or pos < hit):
+                    hit = pos
+                    hit_tag = tag
+            if hit is not None:
+                body = self.buf[:hit]
+                self.buf = self.buf[hit + len(hit_tag):]
+                self._emit(self.state, body, out)
+                if self.state == "tool":
+                    self._flush_tool_buf()
+                if hit_tag == "<|eom|>":
+                    self.state = "header"
+                elif hit_tag == "<|start|>":
+                    self.state = "header"
+                else:
+                    self.state = "header"
+                continue
+
+            # Also check if a tool call block starts inline inside content
+            if self.state == "content" and "<atem:function_calls>" in self.buf:
+                idx = self.buf.index("<atem:function_calls>")
+                self._emit("content", self.buf[:idx], out)
+                self.buf = self.buf[idx:]
+                self.state = "tool"
+                continue
+
+            cut = _safe_tag_cut(self.buf, GLIMMER_CTRL_TAGS + ("<atem:function_calls>",))
+            if cut <= 0:
+                break
+            piece, self.buf = self.buf[:cut], self.buf[cut:]
+            self._emit(self.state, piece, out)
+        return out
+
+    def finalize(self):
+        out = []
+        if self.buf and self.state != "header":
+            self._emit(self.state, self.buf, out)
+        self.buf = ""
+        if self._tool_buf:
+            self._flush_tool_buf()
+        # Fallback: parse any inline <atem:function_calls> that landed in content
+        if "<atem:function_calls>" in self.content:
+            cleaned, parsed = parse_atem_tool_calls(self.content, self.tools)
+            if parsed:
+                self.content = cleaned
+                self.calls.extend(parsed)
+        return out

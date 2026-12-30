@@ -81,7 +81,8 @@ class Model:
             mtype = str(cfg.get("model_type", "")).lower()
             self.is_inkling = False
             self.is_qwen4 = ("qwen4" in mtype)
-            self.eos = QWEN_EOS
+            self.is_glimmer = ("muse_glimmer" in mtype)
+            self.eos = {200001, 200008} if self.is_glimmer else QWEN_EOS
             from tokenizers import Tokenizer
             tok_path = os.path.join(args.model, "tokenizer.json")
             if not os.path.isfile(tok_path):
@@ -100,6 +101,7 @@ class Model:
             arch = g.meta.get("general.architecture", "")
             self.is_inkling = (arch == "inkling2_loop")
             self.is_qwen4 = (arch == "qwen4exp")
+            self.is_glimmer = False
             self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
             self.tok = _load_tokenizer(g, args.model)
             if "resources.text.chat_template.jinja" in g.table:
@@ -126,7 +128,7 @@ class Model:
             raise ValueError("--reasoning-budget requires a Qwen4 model")
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
-        spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
+        spec_k = (0 if self.is_glimmer else (7 if args.draft else 3)) if args.spec_k is None else args.spec_k
         mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         mmproj = (args.mmproj or "").strip()
         if mmproj.lower() in ("none", "off", "false"):
@@ -281,6 +283,22 @@ class Model:
             if re_eff is not None:
                 keep["reasoning_effort"] = re_eff
             return keep
+
+        if self.is_glimmer:
+            if effort is not None:
+                norm = str(effort).strip().lower()
+                if norm in ("none", "off", "minimal"):
+                    norm = "low"
+                elif norm == "max":
+                    norm = "xhigh"
+                if norm not in ("low", "medium", "high", "xhigh"):
+                    raise ValueError(f"unsupported reasoning_effort for muse-glimmer: {effort!r}")
+                kwargs["reasoning_effort"] = norm
+            elif "reasoning_effort" not in kwargs:
+                kwargs["reasoning_effort"] = os.environ.get("GLIMMER_DEFAULT_EFFORT", "high")
+            if "current_date" not in kwargs and "GLIMMER_CURRENT_DATE" in os.environ:
+                kwargs["current_date"] = os.environ["GLIMMER_CURRENT_DATE"]
+            return kwargs
 
         if self.is_qwen4:
             if kwargs.get("preserve_thinking") is None:
@@ -900,7 +918,7 @@ class Model:
         prompt_text, when given, is the rendered prompt text published to GET /slots
         as the slot's prompt (llama.cpp detokenizes its prompt tokens instead)."""
         if skip_special_tokens is None:
-            skip_special_tokens = not (self.is_inkling or self.is_qwen4)
+            skip_special_tokens = not (self.is_inkling or self.is_qwen4 or self.is_glimmer)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)
