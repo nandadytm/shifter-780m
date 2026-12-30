@@ -291,6 +291,9 @@ Model::~Model() {
   gpu_.free(specPleNorm_);
   for (size_t s = 0; s < multiSlots_.size(); ++s) {
     gpu_.free(multiSlots_[s].pageTableBuf);
+    gpu_.free(multiSlots_[s].mtpLastH);
+    gpu_.free(multiSlots_[s].specPleNorm);
+    gpu_.free(multiSlots_[s].specHiddens);
     if (s > 0) {
       gpu_.free(multiSlots_[s].state);
       gpu_.free(multiSlots_[s].specState);
@@ -1917,6 +1920,25 @@ void Model::multi_slot_step(const std::vector<MultiSlotReq> &reqs,
                             std::vector<std::vector<float>> &outLogits) {
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_step requires Qwen4 --slots >= 2");
   qwen4_multi_slot_step(reqs, outLogits);
+}
+
+std::vector<uint32_t> Model::multi_slot_draft(uint32_t slot, uint32_t anchorTok,
+                                              uint32_t K, bool *outMtpHasFirst) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_draft requires Qwen4 --slots >= 2");
+  return qwen4_multi_slot_draft(slot, anchorTok, K, outMtpHasFirst);
+}
+
+void Model::multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
+                                      std::vector<std::vector<std::vector<float>>> &outLogits) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_verify_forward requires Qwen4 --slots >= 2");
+  qwen4_multi_slot_verify_forward(reqs, outLogits);
+}
+
+void Model::multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
+                                     const std::vector<uint32_t> &tokens,
+                                     uint32_t keep, bool mtpHasFirst) {
+  if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_verify_commit requires Qwen4 --slots >= 2");
+  qwen4_multi_slot_verify_commit(slot, tokOff, tokens, keep, mtpHasFirst);
 }
 
 } // namespace eng

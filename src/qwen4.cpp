@@ -3297,6 +3297,14 @@ void Model::qwen4_init_multi_slots() {
     gpu_.fill_zero(ms.pageTableBuf);
     ms.pleTokenRing[0] = ple::missing_token;
     ms.pleTokenRing[1] = ple::missing_token;
+    if (mtpEnabled_) {
+      const auto &cfg = ck_.config();
+      const uint64_t hcd = uint64_t(cfg.hcCount) * cfg.hidden * 4u;
+      ms.mtpLastH = gpu_.alloc(hcd, s == 0 ? "slot 0 mtpLastH" : "slot 1 mtpLastH");
+      ms.specPleNorm = gpu_.alloc(uint64_t(MaxVerify) * hcd, s == 0 ? "slot 0 specPleNorm" : "slot 1 specPleNorm");
+      ms.specHiddens = gpu_.alloc(uint64_t(MaxVerify) * hcd, s == 0 ? "slot 0 specHiddens" : "slot 1 specHiddens");
+      gpu_.fill_zero(ms.mtpLastH);
+    }
     if (s > 0) {
       ms.state = gpu_.alloc(state_.size, "qwen4 slot 1 state");
       ms.specState = gpu_.alloc(state_.size, "qwen4 slot 1 spec state");
@@ -3377,6 +3385,12 @@ void Model::qwen4_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> 
   } g{this, slot, savedPos, {savedRing[0], savedRing[1]}, savedPt, false};
 
   qwen4_prefill(ids, nullptr);
+  if (mtpEnabled_ && ms.mtpLastH.buffer) {
+    const uint64_t hcd = uint64_t(ck_.config().hcCount) * ck_.config().hidden * 4u;
+    gpu_.begin();
+    gpu_.copy(scratch_, off_["mtp_last_h"], ms.mtpLastH, 0, hcd);
+    gpu_.submit_wait();
+  }
   g.ok = true;
 }
 
@@ -3558,6 +3572,11 @@ void Model::qwen4_layer_multi(uint32_t i, const std::vector<MultiSlotSeg> &segs,
     gpu_.dispatch(pipe_["q4_ple_gate"], pg, HC, Tn);
     gpu_.barrier();
     for (const auto &sg : segs) {
+      if (sg.specPleNorm != 0ull) {
+        auto &ms = multiSlots_[sg.slot];
+        gpu_.copy(batch_, boff_["ple_norm"] + uint64_t(sg.tokOff) * HCD * 4u,
+                  ms.specPleNorm, 0, uint64_t(sg.T) * HCD * 4u);
+      }
       PleConvPush pc{R("ple_norm") + uint64_t(sg.tokOff) * HCD * 4u,
                      R("ple_gated") + uint64_t(sg.tokOff) * HCD * 4u,
                      R("res") + uint64_t(sg.tokOff) * HCD * 4u,
@@ -3832,7 +3851,7 @@ void Model::qwen4_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
     qwen4_ensure_slot_pages(r.slot, r.pos0 + T_k);
     vk::Buffer &stIn = (r.slot == 0) ? state_ : ms.state;
     vk::Buffer &stOut = (r.slot == 0) ? specState_ : ms.specState;
-    segs.push_back({r.slot, tokOff, T_k, r.pos0, stIn.address, stOut.address, ms.pageTableBuf.address});
+    segs.push_back({r.slot, tokOff, T_k, r.pos0, stIn.address, stOut.address, ms.pageTableBuf.address, 0ull});
     tokOff += T_k;
   }
 
@@ -3904,6 +3923,249 @@ void Model::qwen4_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
       ms.lastLogits = outLogits[ri];
     }
   }
+}
+
+
+// ---- Phase 3: Per-Slot MTP Speculative Decoding for 2-Slot Pool ----
+
+std::vector<uint32_t> Model::qwen4_multi_slot_draft(uint32_t slot, uint32_t anchorTok,
+                                                    uint32_t K, bool *outMtpHasFirst) {
+  std::vector<uint32_t> drafts;
+  if (outMtpHasFirst) *outMtpHasFirst = false;
+  if (!mtpEnabled_ || K == 0) return drafts;
+  if (slot >= multiSlots_.size()) throw sq::Error("multi_slot_draft: invalid slot");
+  auto &ms = multiSlots_[slot];
+  if (ms.pos == 0 || ms.pos + K >= opt_.capacity) return drafts;
+  // Ensure pages cover mtpKvLayer_ up to ms.pos + K
+  qwen4_ensure_slot_pages(slot, ms.pos + K + 1u);
+
+  const auto &c = ck_.config();
+  const uint64_t hidBytes = uint64_t(c.hcCount) * c.hidden * 4u;
+  const uint32_t savedPos = pos_;
+  const int32_t savedRing[2] = {pleTokenRing_[0], pleTokenRing_[1]};
+  const uint64_t savedPt = activePageTable_;
+  if (slot > 0) std::swap(state_, ms.state);
+  pos_ = ms.pos;
+  pleTokenRing_[0] = ms.pleTokenRing[0];
+  pleTokenRing_[1] = ms.pleTokenRing[1];
+  activePageTable_ = ms.pageTableBuf.address;
+
+  struct Guard {
+    Model *m;
+    uint32_t slot, savedPos;
+    int32_t savedRing[2];
+    uint64_t savedPt;
+    ~Guard() {
+      auto &s = m->multiSlots_[slot];
+      if (slot > 0) std::swap(m->state_, s.state);
+      m->pos_ = savedPos;
+      m->pleTokenRing_[0] = savedRing[0];
+      m->pleTokenRing_[1] = savedRing[1];
+      m->activePageTable_ = savedPt;
+    }
+  } g{this, slot, savedPos, {savedRing[0], savedRing[1]}, savedPt};
+
+  // Load this slot's mtp_last_h into scratch_
+  gpu_.begin();
+  gpu_.copy(ms.mtpLastH, 0, scratch_, off_["mtp_last_h"], hidBytes);
+  gpu_.submit_wait();
+
+  const bool useShort = !mtpVocabIds_.empty() && mtpHeadCore_.buffer != VK_NULL_HANDLE;
+  uint32_t cur = anchorTok;
+  float peak = 0.0f;
+  for (uint32_t k = 0; k < K; ++k) {
+    uint32_t nxt = mtp_draft_greedy(cur, ms.pos - 1u + k, k > 0, useShort, &peak);
+    if (k == 0 && outMtpHasFirst) *outMtpHasFirst = true;
+    drafts.push_back(nxt);
+    cur = nxt;
+  }
+  return drafts;
+}
+
+void Model::qwen4_multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
+                                            std::vector<std::vector<std::vector<float>>> &outLogits) {
+  if (reqs.empty() || reqs.size() > MaxMultiSlots)
+    throw sq::Error("multi_slot_verify_forward: bad req count");
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
+  uint32_t Tn = 0;
+  std::vector<MultiSlotSeg> segs;
+  segs.reserve(reqs.size());
+  for (size_t ri = 0; ri < reqs.size(); ++ri) {
+    const auto &r = reqs[ri];
+    if (r.slot >= multiSlots_.size()) throw sq::Error("multi_slot_verify_forward: invalid slot");
+    for (size_t rj = 0; rj < ri; ++rj)
+      if (reqs[rj].slot == r.slot) throw sq::Error("multi_slot_verify_forward: duplicate slot");
+    auto &ms = multiSlots_[r.slot];
+    if (r.tokens.empty()) throw sq::Error("multi_slot_verify_forward: empty tokens");
+    if (r.pos0 != ms.pos) throw sq::Error("multi_slot_verify_forward: pos0 mismatch");
+    const uint32_t T_k = uint32_t(r.tokens.size());
+    qwen4_ensure_slot_pages(r.slot, r.pos0 + T_k);
+    vk::Buffer &stIn = (r.slot == 0) ? state_ : ms.state;
+    vk::Buffer &stOut = (r.slot == 0) ? specState_ : ms.specState;
+    uint64_t pleDst = ms.specPleNorm.buffer ? ms.specPleNorm.address : 0ull;
+    segs.push_back({r.slot, Tn, T_k, r.pos0, stIn.address, stOut.address, ms.pageTableBuf.address, pleDst});
+    Tn += T_k;
+  }
+  if (Tn < 2 || Tn > MaxVerify)
+    throw sq::Error("multi_slot_verify_forward: total tokens " + std::to_string(Tn) + " out of [2,8]");
+
+  float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
+  const uint64_t pleIoOff = ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4;
+  float *pleHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff);
+  for (size_t ri = 0; ri < reqs.size(); ++ri) {
+    const auto &r = reqs[ri];
+    const auto &sg = segs[ri];
+    for (uint32_t t = 0; t < sg.T; ++t)
+      embed_token(r.tokens[t], embHost + uint64_t(sg.tokOff + t) * H);
+    if (pleTable_) {
+      int32_t ringCopy[2] = {multiSlots_[r.slot].pleTokenRing[0], multiSlots_[r.slot].pleTokenRing[1]};
+      pleTable_->gather(r.tokens.data(), sg.T, ringCopy, pleHost + uint64_t(sg.tokOff) * H);
+    }
+  }
+
+  stamps_.clear();
+  timing_.clear();
+  gpu_.begin();
+  stamp("start");
+  gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
+  if (pleTable_) gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
+  gpu_.barrier();
+  HcReplicatePush rp{batch_.address + boff_["mtp_emb"], batch_.address + boff_["res"], H, 0u};
+  gpu_.dispatch(pipe_["q4_hc_replicate"], rp, Tn);
+  gpu_.barrier();
+
+  uint32_t gdnIdx = 0, attnIdx = 0;
+  bool normDone = false;
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    bool nextIsPle = pleTable_ && (i + 1 < c.layers) &&
+                     (std::find(c.pleLayers.begin(), c.pleLayers.end(), i + 1) != c.pleLayers.end());
+    uint64_t nextNormW = 0;
+    if (i + 1 < c.layers && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
+    else if (i + 1 == c.layers) nextNormW = addr("text.hc_head.norm");
+    qwen4_layer_multi(i, segs, Tn, gdnIdx, attnIdx, normDone, nextNormW);
+    normDone = (nextNormW != 0);
+    if (!c.fullAttention[i]) ++gdnIdx;
+    else ++attnIdx;
+  }
+
+  // Capture per-slot post-layer-39 hidden states for MTP KV refresh & mtpLastH update
+  for (const auto &sg : segs) {
+    auto &ms = multiSlots_[sg.slot];
+    if (ms.specHiddens.buffer) {
+      gpu_.copy(batch_, boff_["res"] + uint64_t(sg.tokOff) * HCD * 4u,
+                ms.specHiddens, 0, uint64_t(sg.T) * HCD * 4u);
+    }
+  }
+  qwen4_head(batch_.address + boff_["xn"], Tn, io_.address + ioLogitsOff_, false, true, true);
+  gpu_.submit_wait();
+  collect_timing();
+
+  outLogits.assign(reqs.size(), {});
+  const float *allLg = reinterpret_cast<const float *>(static_cast<const char *>(io_.map) + ioLogitsOff_);
+  for (size_t ri = 0; ri < reqs.size(); ++ri) {
+    const auto &sg = segs[ri];
+    outLogits[ri].resize(sg.T);
+    for (uint32_t t = 0; t < sg.T; ++t) {
+      const float *src = allLg + uint64_t(sg.tokOff + t) * c.vocab;
+      outLogits[ri][t].assign(src, src + c.vocab);
+    }
+  }
+}
+
+void Model::qwen4_multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
+                                           const std::vector<uint32_t> &tokens,
+                                           uint32_t keep, bool mtpHasFirst) {
+  if (slot >= multiSlots_.size()) throw sq::Error("multi_slot_verify_commit: invalid slot");
+  const uint32_t T_k = uint32_t(tokens.size());
+  if (keep == 0 || keep > T_k) throw sq::Error("multi_slot_verify_commit: bad keep");
+  auto &ms = multiSlots_[slot];
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
+  const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+
+  const uint32_t firstMtp = mtpHasFirst ? 1u : 0u;
+  const uint32_t nMtp = (mtpEnabled_ && keep > firstMtp) ? (keep - firstMtp) : 0u;
+  if (nMtp > 0) {
+    float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
+    for (uint32_t k = 0; k < nMtp; ++k)
+      embed_token(tokens[firstMtp + k], embHost + uint64_t(k) * H);
+  }
+
+  vk::Buffer &stBuf = (slot == 0) ? state_ : ms.state;
+  vk::Buffer &spBuf = (slot == 0) ? specState_ : ms.specState;
+  const uint64_t savedPt = activePageTable_;
+  activePageTable_ = ms.pageTableBuf.address;
+
+  gpu_.begin();
+  if (keep == T_k) {
+    std::swap(stBuf, spBuf);
+  } else {
+    const uint64_t gdnStride = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
+    const uint64_t convBase = batch_.address + boff_["conv"];
+    uint32_t gdnIdx = 0;
+    for (uint32_t i = 0; i < c.layers; ++i) {
+      if (c.fullAttention[i]) continue;
+      uint64_t st = stBuf.address + uint64_t(gdnIdx) * gdnStride;
+      uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
+      uint64_t qkvSrc = specGdnQkv_.address + (uint64_t(gdnIdx) * MaxVerify + tokOff) * C * 4;
+      uint64_t convSlot = convBase + uint64_t(gdnIdx) * MaxVerify * C * 4;
+      ConvBPush cv{qkvSrc, addr(T4(i) + "gdn.convolution"), ring, convSlot, ring,
+                   C, c.linKeyHeads, 128, keep, C, c.eps};
+      gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
+      ++gdnIdx;
+    }
+    gpu_.barrier();
+    gdnIdx = 0;
+    for (uint32_t i = 0; i < c.layers; ++i) {
+      if (c.fullAttention[i]) continue;
+      uint64_t st = stBuf.address + uint64_t(gdnIdx) * gdnStride;
+      uint64_t abSrc = specGdnAb_.address + (uint64_t(gdnIdx) * MaxVerify + tokOff) * 2 * c.linValueHeads * 4;
+      uint64_t convSlot = convBase + uint64_t(gdnIdx) * MaxVerify * C * 4;
+      RecSPush rc{convSlot, abSrc, addr(T4(i) + "gdn.a_log"), addr(T4(i) + "gdn.dt_bias"),
+                  st, st, 0ull, 0ull, 0ull, c.linKeyHeads, c.linValueHeads, keep, C, 0u, c.eps};
+      if (std::getenv("ENGINE_NO_GDN_SPLIT")) gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+      else gpu_.dispatch(pipe_["gdn_rec_s4_q4"], rc, c.linValueHeads * gdnSpl_);
+      ++gdnIdx;
+    }
+    if (pleTable_ && ms.specPleNorm.buffer) {
+      const uint64_t slotBytes = uint64_t(HCD) * 4;
+      const uint64_t keepOld = uint64_t(9u - keep) * slotBytes;
+      gpu_.copy(stBuf, pleRingOff_ + uint64_t(keep) * slotBytes, batch_, boff_["ple_norm"], keepOld);
+      gpu_.barrier();
+      gpu_.copy(batch_, boff_["ple_norm"], stBuf, pleRingOff_, keepOld);
+      gpu_.copy(ms.specPleNorm, 0, stBuf, pleRingOff_ + keepOld, uint64_t(keep) * slotBytes);
+    }
+    gpu_.barrier();
+  }
+
+  if (nMtp > 0 && ms.specHiddens.buffer) {
+    gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(nMtp) * H * 4);
+    gpu_.barrier();
+    uint32_t idx = 0;
+    if (!mtpHasFirst && ms.pos > 0) {
+      qwen4_mtp_kv(batch_.address + boff_["mtp_emb"], ms.mtpLastH.address,
+                   1, ms.pos - 1u, false, false);
+      idx = 1;
+    }
+    if (idx < nMtp) {
+      uint32_t rem = nMtp - idx;
+      qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx) * H * 4,
+                   ms.specHiddens.address, rem, ms.pos, rem > 1, false);
+    }
+  }
+
+  if (mtpEnabled_ && ms.specHiddens.buffer && ms.mtpLastH.buffer) {
+    gpu_.copy(ms.specHiddens, uint64_t(keep - 1u) * HCD * 4u, ms.mtpLastH, 0, uint64_t(HCD) * 4u);
+  }
+  gpu_.submit_wait();
+  activePageTable_ = savedPt;
+
+  for (uint32_t k = 0; k < keep; ++k) {
+    ms.pleTokenRing[0] = ms.pleTokenRing[1];
+    ms.pleTokenRing[1] = int32_t(tokens[k]);
+  }
+  ms.pos += keep;
 }
 
 } // namespace eng

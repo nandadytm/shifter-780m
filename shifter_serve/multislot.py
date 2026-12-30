@@ -28,6 +28,9 @@ class _SlotJob:
         self.prefill_idx = 0
         self.pending_tok = None
         self.generated = 0
+        self.spec_rounds = 0
+        self.spec_drafted = 0
+        self.spec_accepted = 0
         self.t_enqueue = time.monotonic()
         self.t_prefill_start = None
         self.t_prefill_end = None
@@ -253,16 +256,22 @@ class MultiSlotScheduler:
             if not active_decode:
                 continue
 
+            use_spec = int(getattr(self.engine, "spec_k", 0) or 0) > 0
             reqs = []
             for s in active_decode:
                 j = self._slots[s]
                 if j.t_decode_start is None:
                     j.t_decode_start = time.monotonic()
-                reqs.append({"slot": s, "tokens": [j.pending_tok], "want_logits": True})
+                if use_spec:
+                    rem = (j.max_tokens - j.generated) if j.max_tokens > 0 else int(self.engine.spec_k) + 1
+                    k_req = max(0, min(int(self.engine.spec_k), rem - 1))
+                    reqs.append({"slot": s, "tok": j.pending_tok, "max": k_req})
+                else:
+                    reqs.append({"slot": s, "tokens": [j.pending_tok], "want_logits": True})
 
             try:
                 with self.engine.lock:
-                    res = self.engine.call(op="slot_step", reqs=reqs)
+                    res = self.engine.call(op="slot_step_spec" if use_spec else "slot_step", reqs=reqs)
                 if "pages_free" in res:
                     self._pages_free = int(res["pages_free"])
             except Exception as exc:
@@ -277,15 +286,23 @@ class MultiSlotScheduler:
                 j = self._slots[s]
                 if j is None or j.cancelled:
                     continue
-                tok = int(item["tok"])
-                j.generated += 1
-                j.pending_tok = tok
-                if tok in j.eos_ids or tok in j.stop_ids:
-                    self._finish_job(s, j, finish="stop")
-                    continue
-                j.q.put(("tok", tok))
-                if j.max_tokens > 0 and j.generated >= j.max_tokens:
-                    self._finish_job(s, j, finish="length")
+                if use_spec:
+                    toks = [int(t) for t in item.get("toks", [])]
+                    j.spec_rounds += 1
+                    j.spec_drafted += int(item.get("drafted", 0))
+                    j.spec_accepted += int(item.get("accepted", 0))
+                else:
+                    toks = [int(item["tok"])]
+                for tok in toks:
+                    j.generated += 1
+                    j.pending_tok = tok
+                    if tok in j.eos_ids or tok in j.stop_ids:
+                        self._finish_job(s, j, finish="stop")
+                        break
+                    j.q.put(("tok", tok))
+                    if j.max_tokens > 0 and j.generated >= j.max_tokens:
+                        self._finish_job(s, j, finish="length")
+                        break
 
     def run_tokens(self, ids, tok_decoder, max_tokens, sampling, stop_ids=(),
                    on_progress=None, stats_out=None):
@@ -332,10 +349,11 @@ class MultiSlotScheduler:
                 "completion_tokens": j.generated,
                 "decode_s": t_dec_s,
                 "tok_s": tok_s,
-                "spec_str": "",
-                "spec_rounds": 0,
-                "spec_accepted": 0,
-                "spec_drafted": 0,
+                "spec_str": (f", spec {(j.generated / j.spec_rounds):.2f}/rnd ({j.spec_accepted}/{j.spec_drafted})"
+                             if j.spec_rounds > 0 and j.spec_drafted > 0 else ""),
+                "spec_rounds": j.spec_rounds,
+                "spec_accepted": j.spec_accepted,
+                "spec_drafted": j.spec_drafted,
                 "effective_prompt_tokens": j.prompt_len,
                 "original_prompt_tokens": j.prompt_len,
                 "compaction": None,

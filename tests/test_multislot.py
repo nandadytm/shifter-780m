@@ -53,7 +53,23 @@ class FakePagedEngine:
                 self.slots[s]["pages"] = need_pages
                 return {"ok": True, "slot": s, "pos": new_pos,
                         "pages": need_pages, "pages_free": self.pages_free}
-            if op == "slot_step":
+            if op == "slot_step_spec":
+                reqs = kw["reqs"]
+                res = []
+                for rq in reqs:
+                    s = rq["slot"]
+                    st = self.slots[s]
+                    k = int(rq.get("max", 0))
+                    n_emit = 1 + k
+                    emitted = []
+                    for _ in range(n_emit):
+                        emitted.append(st["tok"])
+                        st["tok"] += 1
+                        st["pos"] += 1
+                    res.append({"slot": s, "toks": emitted, "pos": st["pos"],
+                                "drafted": k, "accepted": k})
+                out = {"ok": True, "results": res, "pages_free": self.pages_free}
+            elif op == "slot_step":
                 reqs = kw["reqs"]
                 res = []
                 for rq in reqs:
@@ -300,6 +316,28 @@ class TestMultiSlotScheduler(unittest.TestCase):
             self.assertEqual(c1[-1][1], "stop")
             c2 = list(sched.run_tokens([1, 2, 3], dec_tokens, 2, {"temperature": 0.0}, stop_ids=(99,)))
             self.assertEqual(c2[-1][1], "length")
+        finally:
+            sched.stop()
+
+    def test_slot_step_spec_emits_multi_tokens_and_clamps_stop_and_max_tokens(self):
+        eng = FakePagedEngine(capacity=4096, num_slots=2, eos=(12,))
+        eng.spec_k = 3
+        sched = MultiSlotScheduler(eng, num_slots=2, prefill_chunk=512, eos_ids=(12,))
+        try:
+            # EOS hits on 3rd emitted token (tok=12) inside the 4-token round
+            st1 = {}
+            c1 = list(sched.run_tokens([1, 2, 3], dec_tokens, 10, {"temperature": 0.0}, stats_out=st1))
+            self.assertEqual(c1[-1][1], "stop")
+            self.assertEqual(st1["completion_tokens"], 3)
+            self.assertEqual(st1["spec_rounds"], 1)
+            self.assertEqual(st1["spec_drafted"], 3)
+            # Reset & verify max_tokens clamping (max_tokens=5 -> emits exactly 5, finish='length')
+            eng.eos = set()
+            sched.eos_ids = set()
+            st2 = {}
+            c2 = list(sched.run_tokens([1, 2, 3], dec_tokens, 5, {"temperature": 0.0}, stats_out=st2))
+            self.assertEqual(c2[-1][1], "length")
+            self.assertEqual(st2["completion_tokens"], 5)
         finally:
             sched.stop()
 

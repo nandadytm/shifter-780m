@@ -164,6 +164,7 @@ public:
     uint64_t stateIn = 0;
     uint64_t stateOut = 0;
     uint64_t pageTable = 0;
+    uint64_t specPleNorm = 0;
   };
   uint32_t num_slots() const { return opt_.numSlots; }
   uint32_t slot_pos(uint32_t slot) const;
@@ -175,6 +176,13 @@ public:
   void multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
   void multi_slot_step(const std::vector<MultiSlotReq> &reqs,
                        std::vector<std::vector<float>> &outLogits);
+  std::vector<uint32_t> multi_slot_draft(uint32_t slot, uint32_t anchorTok,
+                                         uint32_t K, bool *outMtpHasFirst = nullptr);
+  void multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
+                                 std::vector<std::vector<std::vector<float>>> &outLogits);
+  void multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
+                                const std::vector<uint32_t> &tokens,
+                                uint32_t keep, bool mtpHasFirst = true);
   // Feed one token at position(); returns the logits (vocab floats). With
   // stopAfter >= 0, returns the residual stream after that layer instead
   // (debug), and the position still advances.
@@ -308,6 +316,13 @@ private:
   void qwen4_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
   void qwen4_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
                              std::vector<std::vector<float>> &outLogits);
+  std::vector<uint32_t> qwen4_multi_slot_draft(uint32_t slot, uint32_t anchorTok,
+                                               uint32_t K, bool *outMtpHasFirst);
+  void qwen4_multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
+                                       std::vector<std::vector<std::vector<float>>> &outLogits);
+  void qwen4_multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
+                                      const std::vector<uint32_t> &tokens,
+                                      uint32_t keep, bool mtpHasFirst);
   void qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool batchMode, bool verifyMode,
                   bool a8Ready = true);
   void qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_t mtpPos0,
@@ -414,6 +429,9 @@ private:
     vk::Buffer state;        // GDN + PLE ring (only owned when slot >= 1)
     vk::Buffer specState;    // ping-pong scratch state (only owned when slot >= 1)
     vk::Buffer pageTableBuf; // GPU array of physical page IDs (totalPages * 4 B)
+    vk::Buffer mtpLastH;     // HC * H * 4 B per-slot MTP hidden state
+    vk::Buffer specPleNorm;  // MaxVerify * HCD * 4 B for partial-accept PLE ring rollback
+    vk::Buffer specHiddens;  // MaxVerify * HCD * 4 B per-slot post-layer hidden states
     std::vector<uint32_t> pages;
     int32_t pleTokenRing[2] = {-1, -1};
     uint32_t pos = 0;

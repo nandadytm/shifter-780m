@@ -238,6 +238,117 @@ int serve_stdio(Model &m) {
         }
         reply({{"ok", true}, {"results", res}, {"ms", ms},
                {"pages_free", m.kv_pages_free()}});
+      } else if (op == "slot_step_spec") {
+        // Multi-slot speculative step: draft per slot, verify ALL in one T<=8 pass, commit per slot.
+        const auto &jreqs = r.at("reqs");
+        auto t0 = std::chrono::steady_clock::now();
+        struct SpecSlot {
+          uint32_t slot = 0;
+          uint32_t anchor = 0;
+          uint32_t maxDraft = 0;
+          bool mtpHasFirst = false;
+          std::vector<uint32_t> batch;
+          uint32_t tokOff = 0;
+        };
+        std::vector<SpecSlot> specs;
+        specs.reserve(jreqs.size());
+        uint32_t totalTok = 0;
+        const uint32_t budgetPerSlot = std::max<uint32_t>(1u, Model::MaxVerify / std::max<size_t>(1u, jreqs.size()));
+        for (const auto &jr : jreqs) {
+          SpecSlot sc;
+          sc.slot = jr.value("slot", 0u);
+          sc.anchor = jr.at("tok").get<uint32_t>();
+          uint32_t reqK = jr.value("max", m.spec_k());
+          uint32_t kCap = (budgetPerSlot > 1u) ? (budgetPerSlot - 1u) : 0u;
+          sc.maxDraft = std::min(reqK, std::min(m.spec_k(), kCap));
+          sc.batch.push_back(sc.anchor);
+          if (m.mtp_enabled() && sc.maxDraft > 0 && m.slot_pos(sc.slot) > 0) {
+            auto d = m.multi_slot_draft(sc.slot, sc.anchor, sc.maxDraft, &sc.mtpHasFirst);
+            for (uint32_t dt : d) sc.batch.push_back(dt);
+          }
+          sc.tokOff = totalTok;
+          totalTok += uint32_t(sc.batch.size());
+          specs.push_back(std::move(sc));
+        }
+        std::vector<Model::MultiSlotReq> vreqs;
+        vreqs.reserve(specs.size());
+        for (const auto &sc : specs) {
+          vreqs.push_back({sc.slot, m.slot_pos(sc.slot), sc.batch, true});
+        }
+        json res = json::array();
+        if (totalTok == 1) {
+          // Single slot with no drafts (e.g. pos == 0)
+          std::vector<std::vector<float>> outLg;
+          m.multi_slot_step(vreqs, outLg);
+          const auto &sc = specs[0];
+          auto &ss = slotSamps[sc.slot];
+          uint32_t tok = sample(outLg[0], ss.sp, ss.rng, ss.seen, nullptr);
+          ss.seen.insert(tok);
+          res.push_back({{"slot", sc.slot}, {"toks", json::array({tok})},
+                         {"pos", m.slot_pos(sc.slot)}, {"drafted", 0}, {"accepted", 0}});
+        } else {
+          std::vector<std::vector<std::vector<float>>> allLg;
+          m.multi_slot_verify_forward(vreqs, allLg);
+          for (size_t si = 0; si < specs.size(); ++si) {
+            const auto &sc = specs[si];
+            auto &ss = slotSamps[sc.slot];
+            const auto &lgs = allLg[si];
+            uint32_t drafted = uint32_t(sc.batch.size() - 1u);
+            uint32_t accepted = 0;
+            uint32_t keep = 1;
+            std::vector<uint32_t> emitted;
+            if (ss.sp.temperature <= 0.0f) {
+              // Fast exact greedy verification
+              for (uint32_t d = 0; d < drafted; ++d) {
+                uint32_t target = sample(lgs[d], ss.sp, ss.rng, ss.seen, nullptr);
+                ss.seen.insert(target);
+                emitted.push_back(target);
+                if (target == sc.batch[d + 1]) {
+                  ++accepted;
+                  ++keep;
+                } else {
+                  break;
+                }
+              }
+              if (keep == sc.batch.size()) {
+                uint32_t bonus = sample(lgs[drafted], ss.sp, ss.rng, ss.seen, nullptr);
+                ss.seen.insert(bonus);
+                emitted.push_back(bonus);
+              }
+            } else {
+              // Exact greedy-draft lossless rejection sampling vs target dist (q is point-mass at draft tok!)
+              std::vector<uint32_t> emptyMap;
+              for (uint32_t d = 0; d < drafted; ++d) {
+                SparseDist pDist = sample_dist(lgs[d], emptyMap, ss.sp, ss.seen, nullptr);
+                SparseDist qDist;
+                qDist.items.push_back({sc.batch[d + 1], 1.0});
+                uint32_t corr = 0;
+                bool ok = verify_sample(sc.batch[d + 1], qDist, pDist, ss.rng, corr);
+                uint32_t tok = ok ? sc.batch[d + 1] : corr;
+                ss.seen.insert(tok);
+                emitted.push_back(tok);
+                if (ok) {
+                  ++accepted;
+                  ++keep;
+                } else {
+                  break;
+                }
+              }
+              if (keep == sc.batch.size()) {
+                uint32_t bonus = sample(lgs[drafted], ss.sp, ss.rng, ss.seen, nullptr);
+                ss.seen.insert(bonus);
+                emitted.push_back(bonus);
+              }
+            }
+            m.multi_slot_verify_commit(sc.slot, sc.tokOff, sc.batch, keep, sc.mtpHasFirst);
+            res.push_back({{"slot", sc.slot}, {"toks", emitted},
+                           {"pos", m.slot_pos(sc.slot)},
+                           {"drafted", drafted}, {"accepted", accepted}});
+          }
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        reply({{"ok", true}, {"results", res}, {"ms", ms},
+               {"pages_free", m.kv_pages_free()}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
