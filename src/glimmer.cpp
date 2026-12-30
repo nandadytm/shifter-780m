@@ -456,7 +456,8 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
                                   const vk::Buffer *extInBuf, uint64_t extInOff,
                                   const vk::Buffer *extOutBuf, uint64_t extOutOff,
                                   const uint32_t *absPos,
-                                  uint64_t lazyScoreOut, uint32_t lazyScoreN, uint32_t lazyScoreTail) {
+                                  uint64_t lazyScoreOut, uint32_t lazyScoreN, uint32_t lazyScoreTail,
+                                  uint32_t tapTailN) {
   const auto &c = ck_.config();
   if (pos_ + T > opt_.capacity)
     throw sq::Error("Glimmer KV cache capacity exceeded (" + std::to_string(pos_ + T) + " > " +
@@ -642,11 +643,16 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.dispatch(pipe_.at("g_post_add"), pna, T, 1, 1);
       gpu_.barrier();
     }
-    if (captureTaps) {
+    if ((captureTaps || tapTailN > 0u) && glimmerTaps_.buffer) {
       static constexpr uint32_t kTapLayers[5] = {1u, 13u, 25u, 37u, 49u};
       for (uint32_t ti = 0; ti < 5u; ++ti) {
         if (L == kTapLayers[ti]) {
-          gpu_.copy(scratch_, off_["x"], glimmerTaps_, uint64_t(ti) * T * H * 4ull, uint64_t(T) * H * 4ull);
+          if (tapTailN > 0u && T >= tapTailN) {
+            uint64_t srcOff = off_["x"] + uint64_t(T - tapTailN) * H * 4ull;
+            gpu_.copy(scratch_, srcOff, glimmerTaps_, uint64_t(ti) * tapTailN * H * 4ull, uint64_t(tapTailN) * H * 4ull);
+          } else {
+            gpu_.copy(scratch_, off_["x"], glimmerTaps_, uint64_t(ti) * T * H * 4ull, uint64_t(T) * H * 4ull);
+          }
           gpu_.barrier();
           break;
         }
@@ -840,83 +846,126 @@ void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   const uint32_t N = uint32_t(ids.size());
-  uint32_t pruneL = 11u;
-  if (const char *el = std::getenv("ENGINE_GLIMMER_LAZY_LAYER"); el && std::atoi(el) > 0)
-    pruneL = std::min<uint32_t>(uint32_t(std::atoi(el)), c.layers - 2u);
-  while (pruneL < c.layers - 1u && !c.fullAttention[pruneL]) ++pruneL;
-  float keepRatio = 0.22f;
-  if (const char *ek = std::getenv("ENGINE_GLIMMER_LAZY_KEEP"); ek && std::atof(ek) > 0.0)
-    keepRatio = std::clamp<float>(float(std::atof(ek)), 0.05f, 0.90f);
-
   const uint32_t nSinks = 16u;
   const uint32_t nTailKeep = 128u;
   const uint32_t nScoreTail = 32u;
+  const uint32_t tapN = (glimmerDflash_ != nullptr) ? std::min<uint32_t>(64u, N) : 0u;
 
-  vk::Buffer lazyX = gpu_.alloc(align256(uint64_t(N) * H * 4ull), "glimmer_lazy_x");
-  vk::Buffer impBuf = gpu_.alloc_host(align256(uint64_t(N) * 4ull), "glimmer_lazy_imp");
-
-  for (uint32_t i = 0; i < N; ) {
-    uint32_t n = std::min<uint32_t>(kGlimmerChunkT, N - i);
-    bool isLast = (i + n == N);
-    glimmer_forward_chunk(ids.data() + i, n, false, false, true, false,
-                          nullptr, nullptr, 0u, pruneL + 1u,
-                          nullptr, 0ull, &lazyX, uint64_t(i) * H * 4ull,
-                          nullptr,
-                          isLast ? impBuf.address : 0ull, isLast ? N : 0u, isLast ? nScoreTail : 0u);
-    i += n;
+  struct Stage { uint32_t pruneL; float targetFrac; };
+  std::vector<Stage> stages;
+  if (const char *el = std::getenv("ENGINE_GLIMMER_LAZY_LAYER"); el && std::atoi(el) > 0) {
+    uint32_t pL = std::min<uint32_t>(uint32_t(std::atoi(el)), c.layers - 2u);
+    while (pL < c.layers - 1u && !c.fullAttention[pL]) ++pL;
+    float kr = 0.22f;
+    if (const char *ek = std::getenv("ENGINE_GLIMMER_LAZY_KEEP"); ek && std::atof(ek) > 0.0)
+      kr = std::clamp<float>(float(std::atof(ek)), 0.05f, 0.90f);
+    stages.push_back({pL, kr});
+  } else {
+    stages = {{7u, 0.45f}, {19u, 0.22f}, {31u, 0.12f}};
   }
 
-  const float *imp = reinterpret_cast<const float *>(impBuf.map);
-  std::vector<uint32_t> keepIdx;
-  keepIdx.reserve(N);
-  for (uint32_t i = 0; i < std::min(nSinks, N); ++i) keepIdx.push_back(i);
-  if (N > nSinks + nTailKeep) {
-    uint32_t midStart = nSinks, midEnd = N - nTailKeep;
-    uint32_t midCount = midEnd - midStart;
-    uint32_t midKeep = std::max<uint32_t>(1u, uint32_t(std::ceil(double(midCount) * keepRatio)));
-    // Radius-4 max-pool smoothing so multi-token spans (needles, identifiers, numbers) stay contiguous!
-    std::vector<std::pair<float, uint32_t>> scored(midCount);
-    for (uint32_t m = 0; m < midCount; ++m) {
-      uint32_t idx = midStart + m;
-      float sm = imp[idx];
-      uint32_t lo = (idx > midStart + 8u) ? (idx - 8u) : midStart;
-      uint32_t hi = std::min(midEnd - 1u, idx + 8u);
-      for (uint32_t j = lo; j <= hi; ++j) sm = std::max(sm, imp[j]);
-      scored[m] = {sm, idx};
+  auto run_chunked = [&](uint32_t L0, uint32_t L1, const uint32_t *toks,
+                         const vk::Buffer *inBuf, uint32_t curT,
+                         const uint32_t *curPos, const vk::Buffer *outBuf,
+                         uint64_t scoreOut, bool computeFinal) {
+    uint32_t i = 0u;
+    while (i < curT) {
+      uint32_t rem = curT - i;
+      uint32_t n = std::min<uint32_t>(kGlimmerChunkT, rem);
+      if (tapN > 0u && rem > kGlimmerChunkT && (rem - n) < tapN) {
+        n = rem - tapN;
+      }
+      bool isLast = (i + n == curT);
+      glimmer_forward_chunk(toks ? (toks + i) : nullptr, n,
+                            computeFinal && isLast, false, true, false,
+                            nullptr, nullptr, L0, L1,
+                            inBuf, uint64_t(i) * H * 4ull,
+                            outBuf, uint64_t(i) * H * 4ull,
+                            curPos ? (curPos + i) : nullptr,
+                            isLast ? scoreOut : 0ull, isLast ? curT : 0u, isLast ? nScoreTail : 0u,
+                            isLast ? tapN : 0u);
+      i += n;
     }
-    std::nth_element(scored.begin(), scored.begin() + midKeep, scored.end(),
-                     [](const auto &a, const auto &b) { return a.first > b.first; });
-    for (uint32_t m = 0; m < midKeep; ++m) keepIdx.push_back(scored[m].second);
-  }
-  for (uint32_t i = (N > nTailKeep ? N - nTailKeep : nSinks); i < N; ++i) keepIdx.push_back(i);
-  std::sort(keepIdx.begin(), keepIdx.end());
-  keepIdx.erase(std::unique(keepIdx.begin(), keepIdx.end()), keepIdx.end());
-  const uint32_t Tkept = uint32_t(keepIdx.size());
+  };
 
-  vk::Buffer keptX = gpu_.alloc(align256(uint64_t(Tkept) * H * 4ull), "glimmer_lazy_kept");
-  vk::Buffer idxBuf = gpu_.alloc(align256(uint64_t(Tkept) * 4ull), "glimmer_lazy_idx");
-  gpu_.upload(idxBuf, 0, keepIdx.data(), size_t(Tkept) * 4);
-  gpu_.begin();
-  GatherRowsPush gp{lazyX.address, keptX.address, idxBuf.address, Tkept, H};
-  gpu_.dispatch(pipe_.at("g_gather_rows"), gp, Tkept, 1u, 1u);
-  gpu_.submit_wait();
-  gpu_.free(lazyX);
-  gpu_.free(impBuf);
-  gpu_.free(idxBuf);
+  vk::Buffer curX = gpu_.alloc(align256(uint64_t(N) * H * 4ull), "glimmer_lazy_x");
+  std::vector<uint32_t> curOrigPos(N);
+  for (uint32_t i = 0; i < N; ++i) curOrigPos[i] = i;
+  uint32_t curT = N;
+  uint32_t prevL = 0u;
 
-  for (uint32_t i = 0; i < Tkept; ) {
-    uint32_t n = std::min<uint32_t>(kGlimmerChunkT, Tkept - i);
-    bool isLast = (i + n == Tkept);
-    glimmer_forward_chunk(nullptr, n, isLast, false, true, false,
-                          nullptr, nullptr, pruneL + 1u, c.layers,
-                          &keptX, uint64_t(i) * H * 4ull, nullptr, 0ull,
-                          keepIdx.data() + i);
-    i += n;
+  for (size_t si = 0; si < stages.size(); ++si) {
+    uint32_t pL = stages[si].pruneL;
+    while (pL < c.layers - 1u && !c.fullAttention[pL]) ++pL;
+    if (pL < prevL || pL >= c.layers - 1u) continue;
+
+    vk::Buffer impBuf = gpu_.alloc_host(align256(uint64_t(curT) * 4ull), "glimmer_lazy_imp");
+    if (si == 0u) {
+      run_chunked(prevL, pL + 1u, ids.data(), nullptr, curT, nullptr, &curX, impBuf.address, false);
+    } else {
+      vk::Buffer nextOut = gpu_.alloc(align256(uint64_t(curT) * H * 4ull), "glimmer_lazy_mid");
+      run_chunked(prevL, pL + 1u, nullptr, &curX, curT, curOrigPos.data(), &nextOut, impBuf.address, false);
+      gpu_.free(curX);
+      curX = nextOut;
+    }
+
+    const float *imp = reinterpret_cast<const float *>(impBuf.map);
+    std::vector<uint32_t> subKeep;
+    subKeep.reserve(curT);
+    uint32_t sinkEnd = std::min(nSinks, curT);
+    for (uint32_t i = 0; i < sinkEnd; ++i) subKeep.push_back(i);
+    uint32_t tailStart = (curT > nTailKeep) ? (curT - nTailKeep) : sinkEnd;
+    if (tailStart > sinkEnd) {
+      uint32_t midCount = tailStart - sinkEnd;
+      uint32_t targetMid = std::max<uint32_t>(1u, uint32_t(std::ceil(double(N - std::min(N, nSinks + nTailKeep)) * stages[si].targetFrac)));
+      uint32_t midKeep = std::min(midCount, targetMid);
+      std::vector<std::pair<float, uint32_t>> scored(midCount);
+      for (uint32_t m = 0; m < midCount; ++m) {
+        uint32_t idx = sinkEnd + m;
+        float sm = imp[idx];
+        uint32_t lo = (idx > sinkEnd + 8u) ? (idx - 8u) : sinkEnd;
+        uint32_t hi = std::min(tailStart - 1u, idx + 8u);
+        for (uint32_t j = lo; j <= hi; ++j) sm = std::max(sm, imp[j]);
+        scored[m] = {sm, idx};
+      }
+      if (midKeep < midCount) {
+        std::nth_element(scored.begin(), scored.begin() + midKeep, scored.end(),
+                         [](const auto &a, const auto &b) { return a.first > b.first; });
+      }
+      for (uint32_t m = 0; m < midKeep; ++m) subKeep.push_back(scored[m].second);
+    }
+    for (uint32_t i = tailStart; i < curT; ++i) subKeep.push_back(i);
+    std::sort(subKeep.begin(), subKeep.end());
+    subKeep.erase(std::unique(subKeep.begin(), subKeep.end()), subKeep.end());
+    const uint32_t nextT = uint32_t(subKeep.size());
+
+    vk::Buffer keptX = gpu_.alloc(align256(uint64_t(nextT) * H * 4ull), "glimmer_lazy_kept");
+    vk::Buffer idxBuf = gpu_.alloc(align256(uint64_t(nextT) * 4ull), "glimmer_lazy_idx");
+    gpu_.upload(idxBuf, 0, subKeep.data(), size_t(nextT) * 4);
+    gpu_.begin();
+    GatherRowsPush gp{curX.address, keptX.address, idxBuf.address, nextT, H};
+    gpu_.dispatch(pipe_.at("g_gather_rows"), gp, nextT, 1u, 1u);
+    gpu_.submit_wait();
+    gpu_.free(curX);
+    gpu_.free(impBuf);
+    gpu_.free(idxBuf);
+
+    std::vector<uint32_t> nextOrigPos(nextT);
+    for (uint32_t i = 0; i < nextT; ++i) nextOrigPos[i] = curOrigPos[subKeep[i]];
+    curX = keptX;
+    curOrigPos = std::move(nextOrigPos);
+    curT = nextT;
+    prevL = pL + 1u;
   }
-  gpu_.free(keptX);
+
+  run_chunked(prevL, c.layers, nullptr, &curX, curT, curOrigPos.data(), nullptr, 0ull, true);
+  gpu_.free(curX);
+  if (glimmerDflash_ && tapN > 0u) {
+    glimmerDflash_->append_taps(glimmerTaps_.address, tapN, 0u, tapN, N - tapN);
+  }
   pos_ = N;
-  std::fprintf(stderr, "glimmer-lazy: prefilled %u -> kept %u (%.1f%%) after L%u\n",
-               N, Tkept, 100.0 * double(Tkept) / double(N), pruneL);
+  std::fprintf(stderr, "glimmer-lazy: prefilled %u -> final %u (%.1f%%, %zu stages, dflash_tail=%u)\n",
+               N, curT, 100.0 * double(curT) / double(N), stages.size(), tapN);
 }
 
 void Model::glimmer_prefill(const std::vector<uint32_t> &ids) {

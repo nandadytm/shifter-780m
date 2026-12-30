@@ -289,7 +289,8 @@ private:
                              const vk::Buffer *extInBuf = nullptr, uint64_t extInOff = 0ull,
                              const vk::Buffer *extOutBuf = nullptr, uint64_t extOutOff = 0ull,
                              const uint32_t *absPos = nullptr,
-                             uint64_t lazyScoreOut = 0ull, uint32_t lazyScoreN = 0u, uint32_t lazyScoreTail = 0u);
+                             uint64_t lazyScoreOut = 0ull, uint32_t lazyScoreN = 0u, uint32_t lazyScoreTail = 0u,
+                             uint32_t tapTailN = 0u);
   void glimmer_prefill_lazy(const std::vector<uint32_t> &ids);
   void glimmer_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
