@@ -81,12 +81,12 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   pipe_["g_attn_merge"] = mk("glimmer_attn_merge", sizeof(AttnMergePush));
   pipe_["g_logit_cap"]  = mk("glimmer_logit_cap", sizeof(LogitCapPush));
 
-  for (uint32_t b : {2u, 3u, 4u, 5u, 6u}) {
-    uint32_t nWaves = (b >= 5u) ? 2u : 1u;
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+    uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
     pipe_["g_gemv_" + std::to_string(b)] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, nWaves});
   }
   if (gpu_.info().cooperativeMatrix) {
-    for (uint32_t b : {2u, 3u, 4u, 6u}) {
+    for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 6u}) {
       pipe_["g_gemm_" + std::to_string(b)] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, kGlimmerChunkT, 0u});
     }
   }
@@ -192,7 +192,8 @@ void Model::glimmer_upload_weights() {
     const uint64_t KT = w.k / 16ull;
     const uint64_t NT = N / 16ull;
     const uint64_t NTpad = Npad / 16ull;
-    const uint64_t tileBytes = uint64_t(w.exl3Bits) * 8ull * 4ull;
+    const uint64_t tileWords = (w.exl3Bits == 25u) ? 20ull : ((w.exl3Bits == 35u) ? 28ull : (uint64_t(w.exl3Bits) * 8ull));
+    const uint64_t tileBytes = tileWords * 4ull;
     sq::Bytes trB = ck_.tensor(w.core);
     sq::Bytes svB = ck_.tensor(w.svh);
 

@@ -656,9 +656,11 @@ static uint32_t glimmer_exl3_bits(const StTensor &tr, const std::string &name, u
   if (tr.shape.size() != 3 || tr.shape[0] != K / 16u || tr.shape[1] != N / 16u)
     throw Error("EXL3 Glimmer tensor " + name + " has an unexpected trellis shape");
   const uint64_t w = tr.shape[2];
+  if (w == 40u) return 25u; // 2.5 bpw
+  if (w == 56u) return 35u; // 3.5 bpw
   if (w % 16u != 0 || w / 16u < 2u || w / 16u > 8u)
     throw Error("EXL3 Glimmer tensor " + name + ": " + std::to_string(double(w) / 16.0) +
-                " bits per weight; only integer 2..8 bits are supported");
+                " bits per weight; only 2, 2.5, 3, 3.5, 4..8 bits are supported");
   return uint32_t(w / 16u);
 }
 

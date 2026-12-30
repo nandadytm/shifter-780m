@@ -71,11 +71,15 @@ static std::vector<double> cpu_decode_exl3(const std::vector<uint32_t> &trellis,
                                            const std::vector<uint16_t> &suh,
                                            const std::vector<uint16_t> &svh,
                                            uint32_t N, uint32_t K, uint32_t bits) {
-  const uint32_t KT = K / 16u, NT = N / 16u, words = bits * 8u;
+  const bool isHalf = (bits == 25u || bits == 35u);
+  const uint32_t KA = (bits == 25u) ? 2u : 3u;
+  const uint32_t words = isHalf ? (4u * (2u * KA + 1u)) : (bits * 8u);
+  const uint32_t KT = K / 16u, NT = N / 16u;
   uint32_t i0Tab[256], i1Tab[256], s0Tab[256], kTab[256], nTab[256];
   for (uint32_t t = 0; t < 256u; ++t) {
-    uint32_t b0 = (t + 257u) * bits - 16u;
-    uint32_t b1 = b0 + 16u;
+    uint32_t b1 = isHalf ? (((t / 2u) * (2u * KA + 1u) + ((t & 1u) ? (2u * KA + 1u) : KA) + 128u * (2u * KA + 1u)))
+                         : ((t + 257u) * bits);
+    uint32_t b0 = b1 - 16u;
     i0Tab[t] = (b0 >> 5) % words;
     i1Tab[t] = ((b1 - 1u) >> 5) % words;
     s0Tab[t] = (0u - b1) & 31u;
@@ -126,11 +130,11 @@ static void test_exl3_gemv_and_gemm(vk::Gpu &gpu, const std::filesystem::path &s
 
   auto pQuant = gpu.pipeline(spv / "glimmer_exl3_quant.spv", sizeof(QPush), {0u, 0u, 1u});
 
-  for (uint32_t bits : {2u, 3u, 4u, 6u}) {
+  for (uint32_t bits : {2u, 25u, 3u, 35u, 4u, 6u}) {
     const uint32_t K = (bits == 2u) ? 6656u : 512u; // also tests large K=6656!
     const uint32_t N = 256u;
     const uint32_t T = 16u;
-    const uint32_t words = bits * 8u;
+    const uint32_t words = (bits == 25u) ? 20u : ((bits == 35u) ? 28u : (bits * 8u));
     std::vector<uint32_t> tr((K / 16u) * (N / 16u) * words);
     for (auto &w : tr) w = rng();
     std::vector<uint16_t> suh(K), svh(N);
@@ -166,7 +170,7 @@ static void test_exl3_gemv_and_gemm(vk::Gpu &gpu, const std::filesystem::path &s
     gpu.upload(bCnt, 0, &cntVal, 4);
     gpu.upload(bOff, 0, &offVal, 4);
 
-    uint32_t nWaves = (bits >= 5u) ? 2u : 1u;
+    uint32_t nWaves = (bits == 5u || bits == 6u) ? 2u : 1u;
     auto pGemv = gpu.pipeline(spv / "exl3_gemv.spv", sizeof(VPush), {bits, 1u, 0u, nWaves});
     auto pGemm = gpu.pipeline(spv / "exl3_gemm.spv", sizeof(MPush), {bits, 64u, 0u});
 

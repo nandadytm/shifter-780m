@@ -21,7 +21,7 @@ layout(push_constant, scalar) uniform P {
 
 const uint K_WAVES = 4u / N_WAVES;
 const uint TILES_W = 8u / N_WAVES;
-const uint TILE_U32 = 8u * BITS;
+const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 
 // Used only for BITS == 5 (4 tiles/group = 160 words/wave -> 2560 B LDS)
 shared uint s_tile[4][192]; // 4 tiles x 48 words (BITS=6) = 192 words/wave -> 3072 B LDS
@@ -78,6 +78,22 @@ void main() {
     k3_i0 = wrap_w((b1 - 16u) >> 5u, 24u);
     k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
     k3_s2 = (0u - (b1 + 21u)) & 31u;
+  }
+  uint kh_lo7 = 0u, kh_hi7 = 0u, kh_s7 = 0u, kh_lo3 = 0u, kh_hi3 = 0u, kh_s3 = 0u;
+  if (BITS == 25u || BITS == 35u) {
+    uint KA = (BITS == 25u) ? 2u : 3u;
+    uint bits2 = 2u * KA + 1u;
+    uint words = 4u * bits2;
+    uint gspan = 18u + 3u * KA;
+    uint t0 = lane << 3u;
+    uint e7 = ((t0 >> 1u) + 4u) * bits2 + 128u * bits2;
+    uint e3 = e7 - 2u * bits2;
+    kh_hi7 = wrap_w((e7 - 1u) >> 5u, words);
+    kh_lo7 = wrap_w((e7 - gspan) >> 5u, words);
+    kh_s7  = (0u - e7) & 31u;
+    kh_hi3 = wrap_w((e3 - 1u) >> 5u, words);
+    kh_lo3 = wrap_w((e3 - gspan) >> 5u, words);
+    kh_s3  = (0u - e3) & 31u;
   }
   uint k2_i0 = 0u, k2_i1 = 0u, k2_sh = 0u;
   if (BITS == 2u) {
@@ -168,6 +184,30 @@ void main() {
           (t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
           (t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
           s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+      }
+    } else if (BITS == 25u || BITS == 35u) {
+      U32 T = U32(rowTileBase);
+      uint tw[TILES_W];
+      uint clampH = min(lane, TILE_U32 - 1u);
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = T.v[ni * TILE_U32 + clampH];
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+        uint a7 = subgroupShuffle(tw[ni], kh_lo7);
+        uint b7 = subgroupShuffle(tw[ni], kh_hi7);
+        uint t7 = uint(((uint64_t(a7) << 32ul) | uint64_t(b7)) >> kh_s7);
+        uint a3 = subgroupShuffle(tw[ni], kh_lo3);
+        uint b3 = subgroupShuffle(tw[ni], kh_hi3);
+        uint t3 = uint(((uint64_t(a3) << 32ul) | uint64_t(b3)) >> kh_s3);
+        if (BITS == 25u) {
+          acc_tile_dp4a(
+            (t3 >> 8u) & 0xFFFFu, (t3 >> 5u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+            (t7 >> 8u) & 0xFFFFu, (t7 >> 5u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
+            s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+        } else {
+          acc_tile_dp4a(
+            (t3 >> 11u) & 0xFFFFu, (t3 >> 7u) & 0xFFFFu, (t3 >> 4u) & 0xFFFFu, t3 & 0xFFFFu,
+            (t7 >> 11u) & 0xFFFFu, (t7 >> 7u) & 0xFFFFu, (t7 >> 4u) & 0xFFFFu, t7 & 0xFFFFu,
+            s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+        }
       }
     } else if (BITS == 2u) {
       U32 T = U32(rowTileBase);

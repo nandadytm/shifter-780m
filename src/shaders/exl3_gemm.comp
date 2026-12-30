@@ -21,7 +21,7 @@ layout(push_constant, scalar) uniform P {
 
 const uint TN = 128u, KS = 64u;
 const uint KP_U32 = 18u; // 72 bytes/row (0-way bank conflict!)
-const uint TILE_U32 = 8u * BITS;
+const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 const uint MT_MAX = (TM == 64u) ? 2u : 4u;
 
 shared uint s_g6[8][48];
@@ -99,6 +99,22 @@ void main() {
   uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
   uint64_t wTileBase = tBase + uint64_t((nb0 + sg) * TILE_U32) * 4u;
 
+  uint kh_lo7 = 0u, kh_hi7 = 0u, kh_s7 = 0u, kh_lo3 = 0u, kh_hi3 = 0u, kh_s3 = 0u;
+  if (BITS == 25u || BITS == 35u) {
+    uint KA = (BITS == 25u) ? 2u : 3u;
+    uint bits2 = 2u * KA + 1u;
+    uint words = 4u * bits2;
+    uint gspan = 18u + 3u * KA;
+    uint t0l = lane << 3u;
+    uint e7 = ((t0l >> 1u) + 4u) * bits2 + 128u * bits2;
+    uint e3 = e7 - 2u * bits2;
+    kh_hi7 = wrap_w((e7 - 1u) >> 5u, words);
+    kh_lo7 = wrap_w((e7 - gspan) >> 5u, words);
+    kh_s7  = (0u - e7) & 31u;
+    kh_hi3 = wrap_w((e3 - 1u) >> 5u, words);
+    kh_lo3 = wrap_w((e3 - gspan) >> 5u, words);
+    kh_s3  = (0u - e3) & 31u;
+  }
   uint k2_i0 = 0u, k2_i1 = 0u, k2_sh = 0u;
   if (BITS == 2u) {
     uint t0l = lane << 3u;
@@ -142,7 +158,7 @@ void main() {
   uint ntw[4], ntwB[4];
   [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
     U32 Tbuf = U32(wTileBase + uint64_t(kti) * kTileStepBytes);
-    ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]);
+    ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
     ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : 0u;
   }
 
@@ -156,7 +172,23 @@ void main() {
     }
 
     [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
-      if (BITS == 2u) {
+      if (BITS == 25u || BITS == 35u) {
+        uint a7 = subgroupShuffle(ntw[kti], kh_lo7);
+        uint b7 = subgroupShuffle(ntw[kti], kh_hi7);
+        uint t7 = uint(((uint64_t(a7) << 32ul) | uint64_t(b7)) >> kh_s7);
+        uint a3 = subgroupShuffle(ntw[kti], kh_lo3);
+        uint b3 = subgroupShuffle(ntw[kti], kh_hi3);
+        uint t3 = uint(((uint64_t(a3) << 32ul) | uint64_t(b3)) >> kh_s3);
+        if (BITS == 25u) {
+          store_i8_quads((t3 >> 8u) & 0xFFFFu, (t3 >> 5u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+                         (t7 >> 8u) & 0xFFFFu, (t7 >> 5u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
+                         sg, lane, kti);
+        } else {
+          store_i8_quads((t3 >> 11u) & 0xFFFFu, (t3 >> 7u) & 0xFFFFu, (t3 >> 4u) & 0xFFFFu, t3 & 0xFFFFu,
+                         (t7 >> 11u) & 0xFFFFu, (t7 >> 7u) & 0xFFFFu, (t7 >> 4u) & 0xFFFFu, t7 & 0xFFFFu,
+                         sg, lane, kti);
+        }
+      } else if (BITS == 2u) {
         uint u0 = subgroupShuffle(ntw[kti], k2_i0);
         uint u1 = subgroupShuffle(ntw[kti], k2_i1);
         uint lo = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k2_sh);
@@ -203,7 +235,7 @@ void main() {
       if (TM == 128u && nt > 64u) nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
       [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
         U32 Tbuf = U32(wTileBase + uint64_t(kn + kti) * kTileStepBytes);
-        ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]);
+        ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
         ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : 0u;
       }
     }
