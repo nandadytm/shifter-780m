@@ -566,6 +566,7 @@ void Model::ensure_kv(uint32_t needPositions) {
 }
 
 uint32_t Model::trim_kv(uint32_t keepPositions) {
+  if (isGlimmer_) { if (keepPositions < pos_) pos_ = keepPositions; return pos_; }
   if (dspark_ || !kv_.sparse)
     return kvCommitted_;
   const uint32_t keep = std::max(keepPositions, pos_);
@@ -1202,6 +1203,39 @@ void Model::reserve_snapshot_kv(std::vector<vk::Buffer> &banks, uint32_t positio
 }
 
 void Model::snapshot(uint32_t slot, bool saveKv) {
+  if (isGlimmer_) {
+    if (slot >= snapshots_.size()) snapshots_.resize(slot + 1);
+    auto &sn = snapshots_[slot];
+    const auto &c = ck_.config();
+    const bool doKv = saveKv && pos_ > 0;
+    if (doKv) {
+      if (sn.kv.size() < 2) sn.kv.resize(2);
+      if (kv_.buffer && sn.kv[0].size < kv_.size) {
+        gpu_.free(sn.kv[0]);
+        sn.kv[0] = gpu_.alloc(kv_.size, "glimmer snap swa");
+      }
+      const uint32_t nFullSlices = glimmerFullLayers_ * 2u * c.kvHeads;
+      const uint64_t fullSliceBytes = uint64_t(pos_) * c.headDim * 2ull;
+      const uint64_t fullNeed = uint64_t(nFullSlices) * fullSliceBytes;
+      if (nFullSlices > 0 && sn.kv[1].size < fullNeed) {
+        gpu_.free(sn.kv[1]);
+        sn.kv[1] = gpu_.alloc(fullNeed, "glimmer snap full");
+      }
+      gpu_.begin();
+      if (kv_.buffer) gpu_.copy(kv_, 0, sn.kv[0], 0, kv_.size);
+      if (nFullSlices > 0) {
+        const uint64_t fullStride = uint64_t(opt_.capacity) * c.headDim * 2ull;
+        for (uint32_t sl = 0; sl < nFullSlices; ++sl) {
+          gpu_.copy(kvExtra_[0], uint64_t(sl) * fullStride, sn.kv[1], uint64_t(sl) * fullSliceBytes, fullSliceBytes);
+        }
+      }
+      gpu_.submit_wait();
+    }
+    sn.pos = pos_;
+    sn.hasKv = doKv;
+    sn.logits = lastLogits_;
+    return;
+  }
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
@@ -1281,6 +1315,29 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
 }
 
 bool Model::restore(uint32_t slot) {
+  if (isGlimmer_) {
+    if (slot >= snapshots_.size()) return false;
+    const auto &sn = snapshots_[slot];
+    if (sn.logits.empty() && sn.pos == 0) return false;
+    const auto &c = ck_.config();
+    if (sn.hasKv && sn.pos > 0) {
+      const uint32_t nFullSlices = glimmerFullLayers_ * 2u * c.kvHeads;
+      const uint64_t fullSliceBytes = uint64_t(sn.pos) * c.headDim * 2ull;
+      const uint64_t fullStride = uint64_t(opt_.capacity) * c.headDim * 2ull;
+      gpu_.begin();
+      if (kv_.buffer && sn.kv.size() >= 1 && sn.kv[0].buffer)
+        gpu_.copy(sn.kv[0], 0, kv_, 0, kv_.size);
+      if (nFullSlices > 0 && sn.kv.size() >= 2 && sn.kv[1].buffer) {
+        for (uint32_t sl = 0; sl < nFullSlices; ++sl) {
+          gpu_.copy(sn.kv[1], uint64_t(sl) * fullSliceBytes, kvExtra_[0], uint64_t(sl) * fullStride, fullSliceBytes);
+        }
+      }
+      gpu_.submit_wait();
+    }
+    pos_ = sn.pos;
+    lastLogits_ = sn.logits;
+    return true;
+  }
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
   auto &sn = snapshots_[slot];
