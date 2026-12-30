@@ -7,6 +7,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint REC_INPUT = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t xq, xScale, wq, wScale, y;
@@ -40,7 +41,8 @@ void main() {
 
   for (uint k0 = 0u; k0 < p.K; k0 += KS) {
     if (tid < 64u) {
-      uvec4 xv = okX ? V4(p.xq + uint64_t(xr) * p.K + k0 + xq4 * 16u).v[0] : uvec4(0u);
+      uint64_t xRowPtr = (REC_INPUT != 0u) ? (p.xq + uint64_t(xr) * uint64_t(16u + p.K) + 16u) : (p.xq + uint64_t(xr) * p.K);
+      uvec4 xv = okX ? V4(xRowPtr + k0 + xq4 * 16u).v[0] : uvec4(0u);
       uint dx = xr * KP_U32 + xq4 * 4u;
       sX[dx + 0u] = xv.x; sX[dx + 1u] = xv.y; sX[dx + 2u] = xv.z; sX[dx + 3u] = xv.w;
     }
@@ -73,7 +75,7 @@ void main() {
   float ws = (nBase + col < p.N) ? F32(p.wScale).v[nBase + col] : 0.0;
   for (uint r = rHalf; r < p.M; r += 2u) {
     if (nBase + col < p.N) {
-      float xs = F32(p.xScale).v[r];
+      float xs = (REC_INPUT != 0u) ? F32(p.xq + uint64_t(r) * uint64_t(16u + p.K)).v[0] : F32(p.xScale).v[r];
       float val = float(sOut[sg * 256u + r * 16u + col]) * xs * ws;
       F32(p.y + (uint64_t(r) * p.yStride + nBase + col) * 4u).v[0] = val;
     }

@@ -60,6 +60,11 @@ private:
   std::map<std::string, uint64_t> addr_;
   std::map<std::string, I8Mat> i8_;
   vk::Buffer kpI8_;
+  // Optional FR-Spec frequency-ranked INT8 drafter lm_head shortlist
+  vk::Buffer frHead_;
+  uint64_t frWqAddr_ = 0, frWsAddr_ = 0;
+  uint32_t frN_ = 0;
+  std::vector<uint32_t> frIds_;
   std::map<std::string, Exl3Mat> exl3_;
   vk::Buffer kv_;
   vk::Buffer scratch_;

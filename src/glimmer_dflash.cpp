@@ -75,7 +75,8 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   pipe_["gather"]       = mk("glimmer_dflash_gather_taps", sizeof(GatherPush));
   pipe_["f16gemm"]      = mk("glimmer_dflash_f16gemm", sizeof(F16GemmPush));
   pipe_["x_i8"]         = mk("glimmer_dflash_x_i8", sizeof(XQuantI8Push));
-  pipe_["i8gemm"]       = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush));
+  pipe_["i8gemm"]       = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush), {0u});
+  pipe_["i8gemm_rec"]   = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush), {1u});
   pipe_["conv"]         = mk("glimmer_dflash_conv", sizeof(ConvPush));
   pipe_["rope"]         = mk("glimmer_dflash_rope", sizeof(RopePush));
   pipe_["swa"]          = mk("glimmer_dflash_swa", sizeof(SwaPush));
@@ -231,6 +232,40 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
     }
   }
 
+  // Load optional FR-Spec frequency-ranked INT8 drafter lm_head shortlist
+  {
+    const char *envFr = std::getenv("ENGINE_DFLASH_FRSPEC");
+    bool wantFr = (!envFr || envFr[0] != '0');
+    auto frPath = (std::filesystem::is_directory(draftDir) ? draftDir : draftDir.parent_path()) / "frspec_32k_i8.bin";
+    if (wantFr && std::filesystem::exists(frPath)) {
+      int ffd = ::open(frPath.c_str(), O_RDONLY);
+      if (ffd >= 0) {
+        char magic[4] = {};
+        uint32_t hdr2[2] = {};
+        if (::pread(ffd, magic, 4, 0) == 4 && std::memcmp(magic, "FRSP", 4) == 0 &&
+            ::pread(ffd, hdr2, 8, 4) == 8 && hdr2[1] == kH && (hdr2[0] % 64u) == 0u) {
+          frN_ = hdr2[0];
+          frIds_.resize(frN_);
+          ::pread(ffd, frIds_.data(), size_t(frN_) * 4, 12);
+          std::vector<float> ws(frN_);
+          ::pread(ffd, ws.data(), size_t(frN_) * 4, 12 + size_t(frN_) * 4);
+          uint64_t wsOff = 0;
+          uint64_t wqOff = align256(uint64_t(frN_) * 4ull);
+          uint64_t wqBytes = uint64_t(frN_) * kH;
+          uint64_t frTotal = align256(wqOff + wqBytes);
+          frHead_ = gpu_.alloc(frTotal, "dflash_frspec_head");
+          weightBytes += frTotal;
+          gpu_.upload(frHead_, wsOff, ws.data(), size_t(frN_) * 4);
+          gpu_.upload_stage_fd(ffd, 12ull + uint64_t(frN_) * 8ull, frHead_, wqOff, wqBytes);
+          gpu_.upload_flush();
+          frWsAddr_ = frHead_.address + wsOff;
+          frWqAddr_ = frHead_.address + wqOff;
+        }
+        ::close(ffd);
+      }
+    }
+  }
+
   auto reg_exl3 = [&](const std::string &pfx) {
     const auto &ti = info.at(pfx + ".trellis");
     Exl3Mat m;
@@ -292,6 +327,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
 
 GlimmerDFlash::~GlimmerDFlash() {
   for (auto &b : arenas_) gpu_.free(b);
+  if (frHead_.buffer) gpu_.free(frHead_);
   if (kpI8_.buffer) gpu_.free(kpI8_);
   gpu_.free(kv_);
   gpu_.free(scratch_);
@@ -516,19 +552,35 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
   const uint64_t scoresOff = gateOff + align256(uint64_t(kM) * 256ull * 4ull);
   const uint64_t idsOff    = scoresOff + align256(uint64_t(kM) * 16ull * 4ull);
 
-  Exl3Mat head{targetHeadCore_, targetHeadSuh_, targetHeadSvh_, targetHeadN_, kH, targetHeadBits_};
-  quant_only(head, S + off_["norm"], K, S + off_["a_rec0"]);
-  if (selPred_ && selSucc_ && addr_.count("candidate_selector.hidden_projection.weight")) {
-    // Project gate[K, 256] = hidden_projection[256, 6656] @ norm[K, 6656] in parallel with head quant!
-    F16GemmPush gp{S + off_["norm"], addr_.at("candidate_selector.hidden_projection.weight"),
-                   io_.address + gateOff, K, selRank_, kH, 0u};
-    gpu_.dispatch(pipe_.at("f16gemm"), gp, selRank_ / 64u, 1u, 1u);
+  if (frN_ > 0u) {
+    Exl3Mat head{targetHeadCore_, targetHeadSuh_, targetHeadSvh_, targetHeadN_, kH, targetHeadBits_};
+    quant_only(head, S + off_["norm"], K, S + off_["a_rec0"]);
+    if (selPred_ && selSucc_ && addr_.count("candidate_selector.hidden_projection.weight")) {
+      F16GemmPush gp{S + off_["norm"], addr_.at("candidate_selector.hidden_projection.weight"),
+                     io_.address + gateOff, K, selRank_, kH, 0u};
+      gpu_.dispatch(pipe_.at("f16gemm"), gp, selRank_ / 64u, 1u, 1u);
+    }
+    gpu_.barrier();
+    I8GemmPush ip{S + off_["a_rec0"], 0ull, frWqAddr_, frWsAddr_,
+                  S + off_["draft_logits"], K, frN_, kH, frN_};
+    gpu_.dispatch(pipe_.at("i8gemm_rec"), ip, frN_ / 64u, 1u, 1u);
+    gpu_.barrier();
+    Topk16Push tp{S + off_["draft_logits"], io_.address + scoresOff, io_.address + idsOff, frN_, frN_};
+    gpu_.dispatch(pipe_.at("topk16"), tp, K, 1, 1);
+  } else {
+    Exl3Mat head{targetHeadCore_, targetHeadSuh_, targetHeadSvh_, targetHeadN_, kH, targetHeadBits_};
+    quant_only(head, S + off_["norm"], K, S + off_["a_rec0"]);
+    if (selPred_ && selSucc_ && addr_.count("candidate_selector.hidden_projection.weight")) {
+      F16GemmPush gp{S + off_["norm"], addr_.at("candidate_selector.hidden_projection.weight"),
+                     io_.address + gateOff, K, selRank_, kH, 0u};
+      gpu_.dispatch(pipe_.at("f16gemm"), gp, selRank_ / 64u, 1u, 1u);
+    }
+    gpu_.barrier();
+    gem_only(head, S + off_["a_rec0"], K, S + off_["draft_logits"], targetHeadN_, 0u, false);
+    gpu_.barrier();
+    Topk16Push tp{S + off_["draft_logits"], io_.address + scoresOff, io_.address + idsOff, draftVocab, targetHeadN_};
+    gpu_.dispatch(pipe_.at("topk16"), tp, K, 1, 1);
   }
-  gpu_.barrier();
-  gem_only(head, S + off_["a_rec0"], K, S + off_["draft_logits"], targetHeadN_, 0u, false);
-  gpu_.barrier();
-  Topk16Push tp{S + off_["draft_logits"], io_.address + scoresOff, io_.address + idsOff, draftVocab, targetHeadN_};
-  gpu_.dispatch(pipe_.at("topk16"), tp, K, 1, 1);
   gpu_.host_barrier();
   gpu_.submit_wait();
 
@@ -554,18 +606,18 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
       uint32_t best = 0;
       float bestSc = -1e30f;
       for (uint32_t c = 0; c < 16u; ++c) {
-        uint32_t cid = idsHost[r * 16u + c];
+        uint32_t cid = frN_ ? frIds_[idsHost[r * 16u + c]] : idsHost[r * 16u + c];
         const uint16_t *sRow = selSucc_ + uint64_t(cid) * selRank_;
         float dot = 0.0f;
         for (uint32_t k = 0; k < selRank_; ++k) dot += pg[k] * bf16f(sRow[k]);
         float sc = scoresHost[r * 16u + c] + dot;
         if (sc > bestSc) { bestSc = sc; best = c; }
       }
-      out[r] = idsHost[r * 16u + best];
+      out[r] = frN_ ? frIds_[idsHost[r * 16u + best]] : idsHost[r * 16u + best];
       pred = out[r];
     }
   } else {
-    for (uint32_t r = 0; r < K; ++r) out[r] = idsHost[r * 16u];
+    for (uint32_t r = 0; r < K; ++r) out[r] = frN_ ? frIds_[idsHost[r * 16u]] : idsHost[r * 16u];
   }
   return out;
 }
