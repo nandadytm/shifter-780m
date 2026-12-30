@@ -1,43 +1,46 @@
 #version 460
-// Parallel GPU argmax over K rows of [stride] floats (valid length V).
-// Grid: (K, 1, 1), local_size_x = 256 (8 waves).
+// Fast 8-wave GPU argmax over T rows of vocab logits (tie-break: lowest index).
+// Grid: (T, 1, 1), local_size_x = 256.
 #include "common.glsl"
 layout(local_size_x = 256) in;
+
 layout(push_constant, scalar) uniform P {
   uint64_t logits, outIds;
-  uint V, stride;
+  uint vocab, stride;
 } p;
+
 shared float shVal[8];
-shared uint shIdx[8];
+shared uint  shIdx[8];
 
 void main() {
-  uint row = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
-  F32 L = F32(p.logits + uint64_t(row) * uint64_t(p.stride) * 4u);
+  uint64_t row = p.logits + uint64_t(t) * uint64_t(p.stride) * 4u;
 
   float bv = -3.402823466e38;
   uint bi = 0u;
-  for (uint i = tid; i < p.V; i += 256u) {
-    float v = L.v[i];
+  for (uint i = tid; i < p.vocab; i += 256u) {
+    float v = F32(row).v[i];
     if (v > bv) { bv = v; bi = i; }
   }
-  for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
-    float ov = subgroupShuffleXor(bv, mask);
-    uint oi = subgroupShuffleXor(bi, mask);
-    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+
+  // Subgroup reduction
+  float wmax = subgroupMax(bv);
+  uint winIdx = (bv == wmax) ? bi : 0xFFFFFFFFu;
+  uint bestW = subgroupMin(winIdx);
+  if (lane == 0u) {
+    shVal[sg] = wmax;
+    shIdx[sg] = bestW;
   }
-  if (lane == 0u) { shVal[sg] = bv; shIdx[sg] = bi; }
   barrier();
+
   if (sg == 0u) {
     float v = (lane < 8u) ? shVal[lane] : -3.402823466e38;
-    uint idx = (lane < 8u) ? shIdx[lane] : 0u;
-    for (uint mask = 4u; mask >= 1u; mask >>= 1u) {
-      float ov = subgroupShuffleXor(v, mask);
-      uint oi = subgroupShuffleXor(idx, mask);
-      if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
-    }
-    if (lane == 0u) U32(p.outIds).v[row] = idx;
+    uint idx = (lane < 8u) ? shIdx[lane] : 0xFFFFFFFFu;
+    float gmax = subgroupMax(v);
+    uint gidx = subgroupMin((v == gmax) ? idx : 0xFFFFFFFFu);
+    if (lane == 0u) U32(p.outIds).v[t] = gidx;
   }
 }

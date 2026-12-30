@@ -20,7 +20,7 @@ void main() {
     uint64_t lBase = p.base + uint64_t(g) * p.layerStrideBytes;
     uint64_t vOff = uint64_t(p.nkv) * uint64_t(p.kvStride) * 256u;
     for (uint i = 1u; i < p.keep; ++i) {
-      uint srcIdx = uint((p.pathPacked >> (i * 4u)) & 0xFu);
+      uint srcIdx = uint(U8(p.pathPacked).v[i]);
       if (srcIdx == i) continue;
       uint srcPos = p.pos0 + srcIdx;
       uint dstPos = p.pos0 + i;
@@ -39,7 +39,7 @@ void main() {
     uint64_t tBase = p.base + uint64_t(g) * uint64_t(p.treeSize) * uint64_t(p.hidden) * 4u;
     uint n4 = p.hidden >> 2u;
     for (uint i = 1u; i < p.keep; ++i) {
-      uint srcIdx = uint((p.pathPacked >> (i * 4u)) & 0xFu);
+      uint srcIdx = uint(U8(p.pathPacked).v[i]);
       if (srcIdx == i) continue;
       uint64_t srcRow = tBase + uint64_t(srcIdx) * uint64_t(p.hidden) * 4u;
       uint64_t dstRow = tBase + uint64_t(i) * uint64_t(p.hidden) * 4u;

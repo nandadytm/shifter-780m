@@ -90,10 +90,12 @@ public:
   bool dspark_enabled() const { return dspark_ != nullptr; }
   bool dflash_enabled() const { return glimmerDflash_ != nullptr; }
   std::vector<uint32_t> glimmer_draft_block(uint32_t anchorTok, uint32_t K);
-  DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature);
+  DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u);
   void glimmer_verify_forward_tree(const DraftTree &tree, std::vector<std::vector<float>> &outLogits);
+  void glimmer_verify_forward_tree_zc(const DraftTree &tree, const float *&logitsMap,
+                                      uint32_t &stride, const uint32_t *&argmaxMap);
   void glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32_t treeSize,
-                                  const std::vector<float> &finalLogits);
+                                  const float *finalLogitsPtr);
   uint32_t spec_k() const { if (glimmerDflash_) return opt_.specK ? std::min<uint32_t>(opt_.specK, 15u) : 15u; return mtpEnabled_ ? opt_.specK : 0u; }
   const std::vector<uint32_t> &mtp_shortlist() const {
     return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
@@ -282,7 +284,7 @@ private:
                       bool forceRes = false);
   void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits,
                              bool allLogits = false, bool advancePos = true, bool captureTaps = false,
-                             uint64_t treeDepths = 0ull, const uint16_t *treeMasks = nullptr);
+                             const uint8_t *treeDepths = nullptr, const uint32_t *treeMasks = nullptr);
   void glimmer_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
   std::vector<float> glimmer_step(uint32_t token, int stopAfter);
@@ -337,6 +339,7 @@ private:
   bool isQwen4_ = false;
   bool isGlimmer_ = false;
   uint32_t glimmerHeadN_ = 0;
+  uint64_t glimmerArgmaxOff_ = 0;
   uint32_t glimmerSwaLayers_ = 0, glimmerFullLayers_ = 0;
   std::vector<uint32_t> glimmerKvIdx_;
   vk::Buffer glimmerVerifyLogits_;

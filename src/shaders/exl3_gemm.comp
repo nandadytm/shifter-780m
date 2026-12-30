@@ -22,7 +22,7 @@ layout(push_constant, scalar) uniform P {
 const uint TN = 128u, KS = 64u;
 const uint KP_U32 = 18u; // 72 bytes/row (0-way bank conflict!)
 const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
-const uint MT_MAX = (TM == 16u) ? 1u : ((TM == 64u) ? 2u : 4u);
+const uint MT_MAX = (TM == 16u) ? 1u : ((TM == 32u || TM == 64u) ? 2u : 4u);
 
 shared uint s_g6[8][48];
 shared uint Wp[TN * KP_U32];
@@ -91,7 +91,9 @@ void main() {
   coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][MT_MAX];
   coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc16 =
       coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-  if (TM != 16u) {
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc16b =
+      coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+  if (TM != 16u && TM != 32u) {
     [[unroll]] for (uint j = 0u; j < 2u; ++j)
       [[unroll]] for (uint i = 0u; i < MT_MAX; ++i)
         acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
@@ -270,13 +272,18 @@ void main() {
       }
     }
 
-    if (TM == 16u) {
+    if (TM == 16u || TM == 32u) {
       [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
-        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
-        coopMatLoad(a, Ap, kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a0, Ap, kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(b, Wp, (sg * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
-        acc16 = coopMatMulAdd(a, b, acc16);
+        acc16 = coopMatMulAdd(a0, b, acc16);
+        if (TM == 32u && nt > 16u) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+          coopMatLoad(a1, Ap, 16u * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+          acc16b = coopMatMulAdd(a1, b, acc16b);
+        }
       }
     } else if (mtActive > 0u) {
       [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
@@ -299,22 +306,26 @@ void main() {
   uvec2 svp = SV.v[lane];
   vec4 sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
 
-  if (TM == 16u) {
-    barrier();
-    coopMatStore(acc16, Wp, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-    barrier();
-    [[unroll]] for (uint rt = 0u; rt < 2u; ++rt) {
-      uint tokLocal = sg * 2u + rt;
-      if (tokLocal < nt) {
-        uint base = tokLocal * 128u + lane * 4u;
-        vec4 v = vec4(float(int(Wp[base+0u])), float(int(Wp[base+1u])), float(int(Wp[base+2u])), float(int(Wp[base+3u])));
-        v = v * tokSc[tokLocal] + vec4(tokBias[tokLocal]);
-        had128_wave(v, lane);
-        v *= sv;
-        uint gTok = tStart + t0 + tokLocal;
-        uint64_t outPtr = p.y + (uint64_t(gTok) * uint64_t(p.yStride) + uint64_t(p.yColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
-        if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
-        else F4(outPtr).v[lane] = v;
+  if (TM == 16u || TM == 32u) {
+    const uint nBlocks = (TM == 32u && nt > 16u) ? 2u : 1u;
+    for (uint mb = 0u; mb < nBlocks; ++mb) {
+      barrier();
+      if (mb == 0u) coopMatStore(acc16,  Wp, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      else          coopMatStore(acc16b, Wp, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+      [[unroll]] for (uint rt = 0u; rt < 2u; ++rt) {
+        uint tokLocal = mb * 16u + sg * 2u + rt;
+        if (tokLocal < nt) {
+          uint base = (sg * 2u + rt) * 128u + lane * 4u;
+          vec4 v = vec4(float(int(Wp[base+0u])), float(int(Wp[base+1u])), float(int(Wp[base+2u])), float(int(Wp[base+3u])));
+          v = v * tokSc[tokLocal] + vec4(tokBias[tokLocal]);
+          had128_wave(v, lane);
+          v *= sv;
+          uint gTok = tStart + t0 + tokLocal;
+          uint64_t outPtr = p.y + (uint64_t(gTok) * uint64_t(p.yStride) + uint64_t(p.yColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
+          if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+          else F4(outPtr).v[lane] = v;
+        }
       }
     }
   } else if (TM == 128u) {

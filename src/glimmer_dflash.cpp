@@ -378,22 +378,21 @@ void GlimmerDFlash::gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uin
   }
 }
 
-void GlimmerDFlash::append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
-                                uint32_t nRows, uint32_t pos0) {
-  if (nRows == 0u) return;
+void GlimmerDFlash::prepare_append_taps(uint32_t nRows) {
+  if (nRows >= 4u) {
+    uint32_t ch = std::min<uint32_t>(64u, nRows), zero = 0u;
+    gpu_.upload(scratch_, off_["gemm_cnt"], &ch, 4);
+    gpu_.upload(scratch_, off_["gemm_off"], &zero, 4);
+  }
+}
+
+void GlimmerDFlash::record_append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
+                                       uint32_t ch, uint32_t pos0) {
+  if (ch == 0u) return;
   const uint64_t S = scratch_.address;
   const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
   const uint64_t vOffBytes = uint64_t(kW) * kKV * 2ull;
-
-  uint32_t done = 0u;
-  while (done < nRows) {
-    uint32_t ch = std::min<uint32_t>(64u, nRows - done);
-    if (ch >= 8u) {
-      uint32_t zero = 0u;
-      gpu_.upload(scratch_, off_["gemm_cnt"], &ch, 4);
-      gpu_.upload(scratch_, off_["gemm_off"], &zero, 4);
-    }
-    gpu_.begin();
+  const uint32_t done = 0u;
     {
       GatherPush gp{tapsAddr, S + off_["taps_cat"], ch, srcStrideRows, kH, srcRowOff + done};
       gpu_.dispatch(pipe_.at("gather"), gp, (ch * 5u * kH + 255u) / 256u, 1, 1);
@@ -424,6 +423,17 @@ void GlimmerDFlash::append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint3
       gpu_.dispatch(pipe_.at("rope"), rp, kKvHeads, ch, 1);
       gpu_.barrier();
     }
+}
+
+void GlimmerDFlash::append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
+                                uint32_t nRows, uint32_t pos0) {
+  if (nRows == 0u) return;
+  uint32_t done = 0u;
+  while (done < nRows) {
+    uint32_t ch = std::min<uint32_t>(64u, nRows - done);
+    prepare_append_taps(ch);
+    gpu_.begin();
+    record_append_taps(tapsAddr, srcStrideRows, srcRowOff + done, ch, pos0 + done);
     gpu_.submit_wait();
     done += ch;
   }
@@ -633,14 +643,13 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
 }
 
 
-DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature) {
+DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature, uint32_t treeBudget) {
   DraftTree tree{};
   tree.nNodes = 1u;
   tree.toks[0] = anchorTok;
   tree.parent[0] = -1;
   tree.depth[0] = 0u;
   tree.mask[0] = 1u;
-  tree.depthsPacked = 0ull;
   if (maxDraft == 0u) return tree;
   const uint32_t K = std::min<uint32_t>(maxDraft, kM - 1u);
 
@@ -665,7 +674,8 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
     bool operator<(const Edge &o) const { return logP < o.logP; }
   };
   std::priority_queue<Edge> pq;
-  float nodeLogP[16] = {};
+  float nodeLogP[32] = {};
+  const uint32_t maxNodes = std::clamp<uint32_t>(treeBudget, 2u, 32u);
 
   auto expand = [&](uint32_t u) {
     uint32_t r = tree.depth[u];
@@ -701,7 +711,7 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
   };
 
   expand(0u);
-  while (tree.nNodes < K + 1u && !pq.empty()) {
+  while (tree.nNodes < maxNodes && !pq.empty()) {
     Edge e = pq.top();
     pq.pop();
     // Skip duplicate (parent, tok)
@@ -714,8 +724,7 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
     tree.toks[v] = e.tok;
     tree.parent[v] = int8_t(e.parent);
     tree.depth[v] = uint8_t(tree.depth[e.parent] + 1u);
-    tree.mask[v] = uint16_t(tree.mask[e.parent] | (1u << v));
-    tree.depthsPacked |= (uint64_t(tree.depth[v] & 0xFu) << (v * 4u));
+    tree.mask[v] = tree.mask[e.parent] | (1u << v);
     nodeLogP[v] = e.logP;
     expand(v);
   }

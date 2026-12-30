@@ -12,12 +12,11 @@
 namespace eng {
 
 struct DraftTree {
-  uint32_t nNodes = 0;       // 1..16 (node 0 = anchorTok)
-  uint32_t toks[16] = {};
-  int8_t   parent[16] = {};  // parent[0] = -1, 0 <= parent[i] < i
-  uint8_t  depth[16] = {};   // depth[0] = 0
-  uint16_t mask[16] = {};    // bit j set iff node j is ancestor of i or j == i
-  uint64_t depthsPacked = 0; // 16 x 4-bit depths for glimmer_attn_prep
+  uint32_t nNodes = 0;       // 1..32 (node 0 = anchorTok)
+  uint32_t toks[32] = {};
+  int8_t   parent[32] = {};  // parent[0] = -1, 0 <= parent[i] < i
+  uint8_t  depth[32] = {};   // depth[0] = 0
+  uint32_t mask[32] = {};    // bit j set iff node j is ancestor of i or j == i
 };
 
 class GlimmerDFlash {
@@ -33,8 +32,11 @@ public:
   void reset();
   void append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
                    uint32_t nRows, uint32_t pos0);
+  void prepare_append_taps(uint32_t nRows);
+  void record_append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
+                          uint32_t nRows, uint32_t pos0);
   std::vector<uint32_t> draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K);
-  DraftTree draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature);
+  DraftTree draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u);
 
 private:
   struct Exl3Mat {

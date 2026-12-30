@@ -32,7 +32,7 @@ void main() {
   uint t = gl_WorkGroupID.y;
   uint d = gl_LocalInvocationID.x;
   uint kvPos = p.pos0 + t;
-  uint pos = (p.treeDepths != 0ul) ? (p.pos0 + uint((p.treeDepths >> (t * 4u)) & 0xFul)) : kvPos;
+  uint pos = (p.treeDepths != 0ul) ? (p.pos0 + uint(U8(p.treeDepths).v[t])) : kvPos;
   uint kvSlot = (p.swaWindow > 0u) ? (kvPos % p.swaWindow) : kvPos;
 
   if (h < p.nh) {

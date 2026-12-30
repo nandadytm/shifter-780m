@@ -48,7 +48,7 @@ void main() {
   }
 
   float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
-  uint tMask = (p.treeMaskAddr != 0ul) ? uint(U16(p.treeMaskAddr).v[t]) : 0xFFFFu;
+  uint tMask = (p.treeMaskAddr != 0ul) ? U32(p.treeMaskAddr).v[t] : 0xFFFFFFFFu;
   float m = -3.402823466e38;
   float l = 0.0;
 

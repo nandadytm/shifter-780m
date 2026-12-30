@@ -518,14 +518,17 @@ int main() {
     auto pMerge = gpu.pipeline(spv / "glimmer_attn_merge.spv", sizeof(MP));
 
     // Tree: 0(d=0), 1(p=0,d=1), 2(p=0,d=1), 3(p=1,d=2), 4(p=2,d=2)
-    uint64_t depths = (0ull << 0) | (1ull << 4) | (1ull << 8) | (2ull << 12) | (2ull << 16);
-    uint16_t masks[5] = { 0x0001u, 0x0003u, 0x0005u, 0x000Bu, 0x0015u };
+    uint8_t depthsArr[5] = { 0, 1, 1, 2, 2 };
+    uint32_t masks[5] = { 0x0001u, 0x0003u, 0x0005u, 0x000Bu, 0x0015u };
+    auto bDepth = gpu.alloc(32, "tdepth");
+    gpu.upload(bDepth, 0, depthsArr, sizeof(depthsArr));
+    uint64_t depths = bDepth.address;
 
     auto bQ = gpu.alloc(qIn.size()*4, "tq"), bK = gpu.alloc(kIn.size()*4, "tk"), bV = gpu.alloc(vIn.size()*4, "tv");
     auto bG = gpu.alloc(gate.size()*4, "tg"), bQO = gpu.alloc(T*nh*hd*4, "tqo");
     auto bKC = gpu.alloc(nkv*kvStride*hd*2, "tkc"), bVC = gpu.alloc(nkv*kvStride*hd*2, "tvc");
     auto bPO = gpu.alloc(T*nh*hd*4, "tpo"), bPML = gpu.alloc(T*nh*8, "tpml"), bOut = gpu.alloc(T*nh*hd*4, "tout");
-    auto bMask = gpu.alloc(32, "tmask");
+    auto bMask = gpu.alloc(128, "tmask");
     gpu.upload(bQ, 0, qIn.data(), qIn.size()*4); gpu.upload(bK, 0, kIn.data(), kIn.size()*4);
     gpu.upload(bV, 0, vIn.data(), vIn.size()*4); gpu.upload(bG, 0, gate.data(), gate.size()*4);
     gpu.upload(bMask, 0, masks, sizeof(masks));
@@ -578,7 +581,82 @@ int main() {
     std::printf("PASTree Attn (branch [0,2,4] vs linear): maxAbsErr=%.7f\n", maxE);
     assert(maxE < 1e-5);
     gpu.free(bQ); gpu.free(bK); gpu.free(bV); gpu.free(bG); gpu.free(bQO);
-    gpu.free(bKC); gpu.free(bVC); gpu.free(bPO); gpu.free(bPML); gpu.free(bOut); gpu.free(bMask);
+    gpu.free(bKC); gpu.free(bVC); gpu.free(bPO); gpu.free(bPML); gpu.free(bOut); gpu.free(bMask); gpu.free(bDepth);
+  }
+  // Test glimmer_argmax (T=32, vocab=202048, stride=202112)
+  {
+    std::mt19937 rng(31415);
+    std::uniform_real_distribution<float> dist(-20.0f, 20.0f);
+    const uint32_t T = 32u, V = 202048u, S = 202112u;
+    std::vector<float> logits(size_t(T) * S, -1e9f);
+    std::vector<uint32_t> refIdx(T);
+    for (uint32_t t = 0; t < T; ++t) {
+      float best = -1e30f; uint32_t bi = 0;
+      for (uint32_t v = 0; v < V; ++v) {
+        float val = dist(rng);
+        logits[size_t(t) * S + v] = val;
+        if (val > best) { best = val; bi = v; }
+      }
+      refIdx[t] = bi;
+    }
+    auto bL = gpu.alloc(logits.size() * 4, "argL"), bO = gpu.alloc(T * 4, "argO");
+    gpu.upload(bL, 0, logits.data(), logits.size() * 4);
+    struct AP { uint64_t logits, outIds; uint32_t vocab, stride; };
+    auto pArg = gpu.pipeline(spv / "glimmer_argmax.spv", sizeof(AP));
+    gpu.begin();
+    AP ap{bL.address, bO.address, V, S};
+    gpu.dispatch(pArg, ap, T, 1, 1);
+    gpu.submit_wait();
+    std::vector<uint32_t> got(T);
+    gpu.download(bO, 0, got.data(), T * 4);
+    for (uint32_t t = 0; t < T; ++t) assert(got[t] == refIdx[t]);
+    std::printf("Glimmer Argmax (T=32, V=202048): EXACT MATCH\n");
+    gpu.free(bL); gpu.free(bO);
+  }
+  // Test exl3_gemm TM=32 (T=27 across both 16-row blocks)
+  {
+    std::mt19937 rng(27182);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const uint32_t bits = 25u, K = 512u, N = 256u, T = 27u, words = 20u;
+    std::vector<uint32_t> tr((K/16u)*(N/16u)*words); for (auto &w : tr) w = rng();
+    std::vector<uint16_t> suh(K), svh(N);
+    for (uint32_t i = 0; i < K; ++i) suh[i] = f32_to_f16((rng() & 1) ? 0.5f : -0.5f);
+    for (uint32_t i = 0; i < N; ++i) svh[i] = f32_to_f16((rng() & 1) ? 0.75f : -0.75f);
+    std::vector<float> X(T * K); for (auto &v : X) v = dist(rng);
+    auto W = cpu_decode_exl3(tr, suh, svh, N, K, bits);
+    std::vector<double> ref(T * N, 0.0);
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; ++k) acc += W[size_t(n)*K+k] * double(X[t*K+k]);
+        ref[t*N+n] = acc;
+      }
+    const uint32_t aStrideB = 16u + K;
+    auto bTr = gpu.alloc(tr.size()*4, "tr"), bSuh = gpu.alloc(K*2, "suh"), bSvh = gpu.alloc(N*2, "svh");
+    auto bX = gpu.alloc(X.size()*4, "x"), bRec = gpu.alloc(size_t(T)*aStrideB, "rec");
+    auto bOut = gpu.alloc(T*N*4, "out32"), bCnt = gpu.alloc(4, "c"), bOff = gpu.alloc(4, "o");
+    gpu.upload(bTr, 0, tr.data(), tr.size()*4); gpu.upload(bSuh, 0, suh.data(), K*2);
+    gpu.upload(bSvh, 0, svh.data(), N*2); gpu.upload(bX, 0, X.data(), X.size()*4);
+    uint32_t cv = T, ov = 0; gpu.upload(bCnt, 0, &cv, 4); gpu.upload(bOff, 0, &ov, 4);
+    struct QP { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
+    struct MP { uint64_t trellis, a_rec, svh, out_, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+    auto pQ = gpu.pipeline(spv / "glimmer_exl3_quant.spv", sizeof(QP), {0u, 0u, 0u});
+    auto pM32 = gpu.pipeline(spv / "exl3_gemm.spv", sizeof(MP), {bits, 32u, 0u});
+    gpu.begin();
+    QP qp{bX.address, bSuh.address, bRec.address, K, K, aStrideB, 0u};
+    gpu.dispatch(pQ, qp, T, 1, 1);
+    gpu.barrier();
+    MP mp{bTr.address, bRec.address, bSvh.address, bOut.address, bCnt.address, bOff.address, 0, K, N, 0, aStrideB, N, 0};
+    gpu.dispatch(pM32, mp, N / 128u, 1, 1);
+    gpu.submit_wait();
+    std::vector<float> got(T * N);
+    gpu.download(bOut, 0, got.data(), got.size()*4);
+    double maxE = 0.0, refN = 0.0;
+    for (uint32_t i = 0; i < T * N; ++i) { maxE = std::max(maxE, std::fabs(double(got[i]) - ref[i])); refN = std::max(refN, std::fabs(ref[i])); }
+    double rel = maxE / std::max(1.0, refN);
+    std::printf("EXL3 GEMM TM=32 (bits=25, T=27): relErr=%.6f\n", rel);
+    assert(rel < 0.03);
+    gpu.free(bTr); gpu.free(bSuh); gpu.free(bSvh); gpu.free(bX); gpu.free(bRec); gpu.free(bOut); gpu.free(bCnt); gpu.free(bOff);
   }
   std::printf("PASS glimmer_shaders_test\n");
   return 0;

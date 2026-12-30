@@ -428,7 +428,10 @@ int serve_stdio(Model &m) {
         const char *envTree = std::getenv("ENGINE_DFLASH_TREE");
         const bool dflashTreeOn = m.dflash_enabled() && (!envTree || envTree[0] != '0');
         if (!lookedUp && K > 0 && dflashTreeOn) {
-          auto tree = m.glimmer_draft_tree(tok0, K, sp.temperature);
+          uint32_t treeBudget = (sp.temperature > 0.1f) ? 32u : 16u;
+          if (const char *etn = std::getenv("ENGINE_DFLASH_TREE_N"); etn && std::atoi(etn) >= 2)
+            treeBudget = std::clamp<uint32_t>(uint32_t(std::atoi(etn)), 2u, 32u);
+          auto tree = m.glimmer_draft_tree(tok0, K, sp.temperature, treeBudget);
           if (tree.nNodes < 2u) {
             m.step(tok0);
             if (lookupOn) hist.append(tok0);
@@ -437,8 +440,14 @@ int serve_stdio(Model &m) {
                    {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
             continue;
           }
-          std::vector<std::vector<float>> tlogits;
-          m.glimmer_verify_forward_tree(tree, tlogits);
+          const float *logitsMap = nullptr;
+          const uint32_t *argmaxMap = nullptr;
+          uint32_t logitStride = 0;
+          m.glimmer_verify_forward_tree_zc(tree, logitsMap, logitStride, argmaxMap);
+          const uint32_t V = m.config().vocab;
+          const bool fastGreedy = (sp.temperature <= 0.f && sp.repetition == 1.0f && sp.presence == 0.f && !grammar);
+          std::vector<float> rowBuf;
+          if (!fastGreedy) rowBuf.resize(V);
 
           std::vector<uint32_t> path{0u};
           std::vector<uint32_t> outToks{tok0};
@@ -447,11 +456,17 @@ int serve_stdio(Model &m) {
           uint32_t curNode = 0u, accepted = 0u;
 
           while (true) {
-            auto allowV = allowAt(gstCur);
-            uint32_t emit = sample(tlogits[curNode], sp, rng, seen, ptr(allowV));
+            uint32_t emit = 0u;
+            if (fastGreedy) {
+              emit = argmaxMap[curNode];
+            } else {
+              std::memcpy(rowBuf.data(), logitsMap + uint64_t(curNode) * logitStride, size_t(V) * sizeof(float));
+              auto allowV = allowAt(gstCur);
+              emit = sample(rowBuf, sp, rng, seen, ptr(allowV));
+            }
             seen.insert(emit);
             if (stop.count(emit)) {
-              m.glimmer_verify_commit_tree(path, tree.nNodes, tlogits[curNode]);
+              m.glimmer_verify_commit_tree(path, tree.nNodes, logitsMap + uint64_t(curNode) * logitStride);
               outToks.push_back(emit);
               outConsumed.push_back(false);
               break;
@@ -477,7 +492,7 @@ int serve_stdio(Model &m) {
                 continue;
               }
             }
-            m.glimmer_verify_commit_tree(path, tree.nNodes, tlogits[curNode]);
+            m.glimmer_verify_commit_tree(path, tree.nNodes, logitsMap + uint64_t(curNode) * logitStride);
             pendingTok = emit;
             break;
           }
