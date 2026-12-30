@@ -69,6 +69,7 @@ struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
 struct MtpArgmaxP1Push { uint64_t logits, wgVal, wgSum, wgIdx; uint32_t N, stride; };
+struct Qwen4TapPush { uint64_t res, taps; uint32_t H, hc, rows, dstStrideRows, srcRowOff, tapIdx, mode; };
 struct MtpArgmaxP2Push { uint64_t wgVal, wgSum, wgIdx, outPair; uint32_t numWg; };
 
 // Qwen4-specific push structs
@@ -459,8 +460,25 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["logprob"] = mk("logprob", sizeof(LogprobPush));
   pipe_["mtp_argmax_p1"] = mk("mtp_argmax_p1", sizeof(MtpArgmaxP1Push));
   pipe_["mtp_argmax_p2"] = mk("mtp_argmax_p2", sizeof(MtpArgmaxP2Push));
+  if (std::getenv("ENGINE_QWEN4_DFLASH") || std::filesystem::exists(spv / "qwen4_dflash_tap.spv"))
+    pipe_["q4_dflash_tap"] = mk("qwen4_dflash_tap", sizeof(Qwen4TapPush));
 
   mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
+  if (const char *ed = std::getenv("ENGINE_QWEN4_DFLASH"); ed && ed[0] != '\0') {
+    const auto &hw = ck_.weight("text.output_head");
+    if (hw.codec == sq::Codec::EXL3 && pipe_.count("q4_dflash_tap")) {
+      const char *em = std::getenv("ENGINE_QWEN4_DFLASH_STREAM0");
+      qwen4TapMode_ = (em && em[0] == '1') ? 1u : 0u;
+      qwen4TapCap_ = 512u;
+      qwen4Taps_ = gpu_.alloc(uint64_t(5u) * qwen4TapCap_ * c.hidden * 4ull, "qwen4_dflash_taps");
+      qwen4Dflash_ = std::make_unique<Qwen4DFlash>(
+          gpu_, c.vocab, std::filesystem::path(ed), spv,
+          addr(hw.core), addr(hw.suh), addr(hw.svh), hw.exl3Bits, c.vocab,
+          [this](uint32_t tok, float *dst) { this->embed_token(tok, dst); });
+    } else {
+      std::fprintf(stderr, "qwen4-dflash2: skipped (requires EXL3 output_head and qwen4_dflash_tap.spv)\n");
+    }
+  }
 
   // Open optional SSD-backed PLE engram table
   if (!c.pleLayers.empty()) {
@@ -1001,6 +1019,7 @@ void Model::qwen4_ensure_qsa(uint32_t needPositions) {
 }
 
 void Model::qwen4_reset() {
+  if (qwen4Dflash_) qwen4Dflash_->reset();
   pos_ = 0;
   mropeActive_ = false;
   ropeDelta_ = 0;
@@ -2656,6 +2675,17 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
     if (i < last && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
     else if (i == last && stopAfter < 0) nextNormW = addr("text.hc_head.norm");
     qwen4_layer_decode(i, pos_, gdnIdx, attnIdx, normDone, nextNormW);
+    if (qwen4Dflash_) {
+      const auto &tl = qwen4Dflash_->tap_layers();
+      for (uint32_t ti = 0; ti < 5u; ++ti) {
+        if (i == tl[ti]) {
+          Qwen4TapPush tp{S + off_["res"], qwen4Taps_.address, H, HC, 1u, 1u, 0u, ti, qwen4TapMode_};
+          gpu_.dispatch(pipe_.at("q4_dflash_tap"), tp, (H + 255u) / 256u, 1, 1);
+          gpu_.barrier();
+          break;
+        }
+      }
+    }
     normDone = (nextNormW != 0);
     if (c.fullAttention[i]) ++attnIdx;
     else ++gdnIdx;
@@ -2681,6 +2711,8 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   }
   gpu_.host_barrier();
   gpu_.submit_wait();
+  if (qwen4Dflash_ && stopAfter < 0)
+    qwen4Dflash_->append_taps(qwen4Taps_.address, 1u, 0u, 1u, pos_);
 
   pleTokenRing_[0] = pleTokenRing_[1];
   pleTokenRing_[1] = int32_t(token);
@@ -2917,6 +2949,18 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       if (i + 1 < c.layers && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
       else if (i + 1 == c.layers) nextNormW = addr("text.hc_head.norm");
       qwen4_layer_batch(i, Tn, pos0, gdnIdx, attnIdx, normDone, nextNormW);
+      if (qwen4Dflash_) {
+        const uint32_t nTap = std::min(Tn, qwen4TapCap_);
+        const auto &tl = qwen4Dflash_->tap_layers();
+        for (uint32_t ti = 0; ti < 5u; ++ti) {
+          if (i == tl[ti]) {
+            Qwen4TapPush tp{BA + boff_["res"], qwen4Taps_.address, H, HC, nTap, nTap, Tn - nTap, ti, qwen4TapMode_};
+            gpu_.dispatch(pipe_.at("q4_dflash_tap"), tp, (nTap * H + 255u) / 256u, 1, 1);
+            gpu_.barrier();
+            break;
+          }
+        }
+      }
       normDone = (nextNormW != 0);
       if (c.fullAttention[i]) ++attnIdx;
       else ++gdnIdx;
@@ -2991,6 +3035,10 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       pleTokenRing_[0] = pleTokenRing_[1];
       pleTokenRing_[1] = int32_t(ids[c0]);
     }
+    if (qwen4Dflash_) {
+      const uint32_t nTap = std::min(Tn, qwen4TapCap_);
+      qwen4Dflash_->append_taps(qwen4Taps_.address, nTap, 0u, nTap, pos0 + (Tn - nTap));
+    }
     pos_ += Tn;
   }
 }
@@ -3048,6 +3096,17 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     if (i + 1 < c.layers && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
     else if (i + 1 == c.layers) nextNormW = addr("text.hc_head.norm");
     qwen4_layer_verify(i, Tn, pos_, gdnIdx, attnIdx, normDone, nextNormW);
+    if (qwen4Dflash_) {
+      const auto &tl = qwen4Dflash_->tap_layers();
+      for (uint32_t ti = 0; ti < 5u; ++ti) {
+        if (i == tl[ti]) {
+          Qwen4TapPush tp{batch_.address + boff_["res"], qwen4Taps_.address, H, HC, Tn, Tn, 0u, ti, qwen4TapMode_};
+          gpu_.dispatch(pipe_.at("q4_dflash_tap"), tp, (Tn * H + 255u) / 256u, 1, 1);
+          gpu_.barrier();
+          break;
+        }
+      }
+    }
     normDone = (nextNormW != 0);
     if (c.fullAttention[i]) ++attnIdx;
     else ++gdnIdx;
@@ -3186,10 +3245,17 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     pleTokenRing_[0] = pleTokenRing_[1];
     pleTokenRing_[1] = int32_t(tokens[k]);
   }
+  if (qwen4Dflash_)
+    qwen4Dflash_->append_taps(qwen4Taps_.address, lastVerifyT_, 0u, keep, pos_);
   pos_ += keep;
   if (mropeActive_) ropeCoords_.resize(pos_);
   lastLogits_ = finalLogits;
   lastVerifyT_ = 0;
+}
+
+std::vector<uint32_t> Model::qwen4_draft_block(uint32_t anchorTok, uint32_t K) {
+  if (!qwen4Dflash_) return {};
+  return qwen4Dflash_->draft_block(anchorTok, pos_, K);
 }
 
 } // namespace eng

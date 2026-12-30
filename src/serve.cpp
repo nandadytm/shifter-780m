@@ -591,8 +591,10 @@ int serve_stdio(Model &m) {
         }
         if (lookedUp) {
         } else if (K == 0) {
-        } else if (m.dspark_enabled() || m.dflash_enabled()) {
-          auto props = m.dflash_enabled() ? m.glimmer_draft_block(tok0, K) : m.dspark_draft_block(tok0, K);
+        } else if (m.dspark_enabled() || m.dflash_enabled() || m.qwen4_dflash_enabled()) {
+          auto props = m.qwen4_dflash_enabled() ? m.qwen4_draft_block(tok0, K)
+                       : (m.dflash_enabled() ? m.glimmer_draft_block(tok0, K)
+                                             : m.dspark_draft_block(tok0, K));
           for (uint32_t dtok : props) {
             ToolGrammar::State next = stAfter.back();
             if (grammar && !grammar->advance(next, dtok))

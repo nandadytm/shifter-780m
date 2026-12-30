@@ -4,6 +4,7 @@
 #include "checkpoint.hpp"
 #include "dspark.hpp"
 #include "glimmer_dflash.hpp"
+#include "qwen4_dflash.hpp"
 #include "kv_layout.hpp"
 #include "ple.hpp"
 #include "vision.hpp"
@@ -89,6 +90,8 @@ public:
   bool mtp_enabled() const { return mtpEnabled_; }
   bool dspark_enabled() const { return dspark_ != nullptr; }
   bool dflash_enabled() const { return glimmerDflash_ != nullptr; }
+  bool qwen4_dflash_enabled() const { return qwen4Dflash_ != nullptr; }
+  std::vector<uint32_t> qwen4_draft_block(uint32_t anchorTok, uint32_t K);
   std::vector<uint32_t> glimmer_draft_block(uint32_t anchorTok, uint32_t K);
   DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u, std::mt19937_64 *rng = nullptr);
   void glimmer_verify_forward_tree(const DraftTree &tree, std::vector<std::vector<float>> &outLogits);
@@ -353,6 +356,10 @@ private:
   vk::Buffer glimmerVerifyLogits_;
   vk::Buffer glimmerTaps_;
   std::unique_ptr<GlimmerDFlash> glimmerDflash_;
+  std::unique_ptr<Qwen4DFlash> qwen4Dflash_;
+  vk::Buffer qwen4Taps_;
+  uint32_t qwen4TapCap_ = 0;
+  uint32_t qwen4TapMode_ = 0;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

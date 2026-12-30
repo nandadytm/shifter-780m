@@ -275,6 +275,7 @@ Model::~Model() {
   gpu_.free(io_);
   gpu_.free(glimmerVerifyLogits_);
   gpu_.free(glimmerTaps_);
+  gpu_.free(qwen4Taps_);
   gpu_.free(batch_);
   gpu_.free(mtpShortlist_);
   gpu_.free(mtpHeadCore_);
@@ -1263,6 +1264,13 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
   if (saveKv && pos_ > 0) {
     reserve_snapshot_kv(sn.kv, pos_);
+    if (qwen4Dflash_ && qwen4Dflash_->kv_buf().buffer) {
+      uint64_t qdNeed = qwen4Dflash_->kv_buf().size;
+      if (sn.dflashKv.size < qdNeed) {
+        gpu_.free(sn.dflashKv);
+        sn.dflashKv = gpu_.alloc(qdNeed, "snapshot qwen4 dflash kv");
+      }
+    }
     if (dspark_) {
       uint64_t dNeed = dspark_->kv_snapshot_bytes(pos_);
       if (sn.dsparkKv.size < dNeed) {
@@ -1293,6 +1301,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       for (uint32_t s = 0; s < slices; ++s)
         gpu_.copy(kv_bank(bank), uint64_t(s) * sliceStride, sn.kv[bank], uint64_t(s) * sliceBytes, sliceBytes);
     }
+    if (qwen4Dflash_ && qwen4Dflash_->kv_buf().buffer && sn.dflashKv.buffer)
+      gpu_.copy(qwen4Dflash_->kv_buf(), 0, sn.dflashKv, 0, qwen4Dflash_->kv_buf().size);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1383,6 +1393,8 @@ bool Model::restore(uint32_t slot) {
       for (uint32_t s = 0; s < slices; ++s)
         gpu_.copy(sn.kv[bank], uint64_t(s) * sliceBytes, kv_bank(bank), uint64_t(s) * sliceStride, sliceBytes);
     }
+    if (qwen4Dflash_ && qwen4Dflash_->kv_buf().buffer && sn.dflashKv.buffer)
+      gpu_.copy(sn.dflashKv, 0, qwen4Dflash_->kv_buf_mut(), 0, std::min(sn.dflashKv.size, qwen4Dflash_->kv_buf().size));
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {

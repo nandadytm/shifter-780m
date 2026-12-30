@@ -14,13 +14,14 @@ void main() {
   if (i >= p.M * p.H) return;
   uint c = i % p.H;
   uint r = i / p.H;
-  uint g = c >> 4u; // H / 16 = 416 groups
-  uint dOff = r * 1664u + p.side * 832u + g;
+  uint groups = p.H >> 4u; // H / 16 (416 for Glimmer H=6656, 128 for Qwen4 H=2048)
+  uint g = c >> 4u;
+  uint dOff = r * (4u * groups) + p.side * (2u * groups) + g;
   uint bOff = p.side * 2u * p.H + c;
   float b0 = bf16_at(p.base, bOff);
   float b1 = bf16_at(p.base, bOff + p.H);
   float d0 = F32(p.delta).v[dOff];
-  float d1 = F32(p.delta).v[dOff + 416u];
+  float d1 = F32(p.delta).v[dOff + groups];
   float x0 = F32(p.x).v[i];
   float x1 = (r > 0u) ? F32(p.x).v[i - p.H] : 0.0;
   float v = (b0 + d0) * x0 + (b1 + d1) * x1;
