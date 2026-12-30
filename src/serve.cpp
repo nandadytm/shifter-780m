@@ -428,7 +428,7 @@ int serve_stdio(Model &m) {
         const char *envTree = std::getenv("ENGINE_DFLASH_TREE");
         const bool dflashTreeOn = m.dflash_enabled() && (!envTree || envTree[0] != '0');
         if (!lookedUp && K > 0 && dflashTreeOn) {
-          uint32_t treeBudget = (sp.temperature > 0.1f) ? 32u : 16u;
+          uint32_t treeBudget = 16u;
           if (const char *etn = std::getenv("ENGINE_DFLASH_TREE_N"); etn && std::atoi(etn) >= 2)
             treeBudget = std::clamp<uint32_t>(uint32_t(std::atoi(etn)), 2u, 32u);
           auto tree = m.glimmer_draft_tree(tok0, K, sp.temperature, treeBudget);
