@@ -1,0 +1,81 @@
+#version 460
+// RDNA3 16x16x16 Wave32 INT8 WMMA GEMM for DFlash-2 (kernel_projection & FR-Spec 32K lm_head).
+// Computes y[M, N] = (xq[M, K] @ wq[N, K]^T) * xScale[M] * wScale[N], M <= 16, K % 64 == 0, N % 64 == 0.
+// Grid: (N / 64, 1, 1), local_size_x = 128 (4 waves -> 64 output cols/WG, 5.75 KB LDS).
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t xq, xScale, wq, wScale, y;
+  uint M, N, K, yStride;
+} p;
+
+const uint KS = 64u;       // 64 int8 = 16 u32 per K-step
+const uint KP_U32 = 18u;   // 72 B/row (bank-conflict-free)
+shared uint sX[16u * KP_U32];
+shared uint sW[64u * KP_U32];
+shared int  sOut[4u * 256u];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;     // 0..3
+  uint lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  if (n0 >= p.N) return;
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  // sX load: 16 rows x 4 uvec4 = 64 threads (tid < 64)
+  uint xr = tid >> 2u;         // 0..15 (for tid < 64)
+  uint xq4 = tid & 3u;         // 0..3 (each uvec4 = 16 bytes)
+  bool okX = (tid < 64u) && (xr < p.M);
+
+  // sW load: 64 rows x 4 uvec4 = 256 uvec4 -> 2 rows per thread for 128 threads
+  uint wr0 = tid >> 2u;        // 0..31
+  uint wq4 = tid & 3u;         // 0..3
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    if (tid < 64u) {
+      uvec4 xv = okX ? V4(p.xq + uint64_t(xr) * p.K + k0 + xq4 * 16u).v[0] : uvec4(0u);
+      uint dx = xr * KP_U32 + xq4 * 4u;
+      sX[dx + 0u] = xv.x; sX[dx + 1u] = xv.y; sX[dx + 2u] = xv.z; sX[dx + 3u] = xv.w;
+    }
+    [[unroll]] for (uint rp = 0u; rp < 2u; ++rp) {
+      uint wr = wr0 + rp * 32u;
+      uint gn = n0 + wr;
+      uvec4 wv = (gn < p.N) ? V4(p.wq + uint64_t(gn) * p.K + k0 + wq4 * 16u).v[0] : uvec4(0u);
+      uint dw = wr * KP_U32 + wq4 * 4u;
+      sW[dw + 0u] = wv.x; sW[dw + 1u] = wv.y; sW[dw + 2u] = wv.z; sW[dw + 3u] = wv.w;
+    }
+    barrier();
+
+    [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, sX, kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, sW, (sg * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+    barrier();
+  }
+
+  coopMatStore(acc, sOut, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+
+  // Epilogue: 32 lanes write 16x16 = 256 floats (8 elements per lane)
+  uint nBase = n0 + sg * 16u;
+  uint col = lane & 15u;
+  uint rHalf = lane >> 4u; // 0 or 1
+  float ws = (nBase + col < p.N) ? F32(p.wScale).v[nBase + col] : 0.0;
+  for (uint r = rHalf; r < p.M; r += 2u) {
+    if (nBase + col < p.N) {
+      float xs = F32(p.xScale).v[r];
+      float val = float(sOut[sg * 256u + r * 16u + col]) * xs * ws;
+      F32(p.y + (uint64_t(r) * p.yStride + nBase + col) * 4u).v[0] = val;
+    }
+  }
+}

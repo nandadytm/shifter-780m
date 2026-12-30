@@ -20,8 +20,20 @@ namespace {
 struct RmsPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct QuantPush { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
 struct GemvPush { uint64_t trellis, a_rec, svh, out_, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+struct GemvBPush {
+  uint64_t trellis, a_rec, svh, out_;
+  uint32_t K, N, aStrideB, outStride, outColOff, T;
+};
 struct GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
 struct GatherPush { uint64_t taps, out_; uint32_t rows, srcStrideRows, H, srcRowOff; };
+struct XQuantI8Push {
+  uint64_t x, xq, xScale;
+  uint32_t K, pad_;
+};
+struct I8GemmPush {
+  uint64_t xq, xScale, wq, wScale, y;
+  uint32_t M, N, K, yStride;
+};
 struct F16GemmPush { uint64_t x, w, y; uint32_t M, N, K, pad_; };
 struct ConvPush { uint64_t x, delta, base, y; uint32_t M, H, side, addToY; };
 struct RopePush { uint64_t x, w, vIn, kcache, vcache; uint32_t heads, pos0, swaWindow, isContext; float eps, ropeTheta; };
@@ -62,6 +74,8 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   pipe_["quant_swig_h"] = mk("glimmer_exl3_quant", sizeof(QuantPush), {1u, 1u, 0u});
   pipe_["gather"]       = mk("glimmer_dflash_gather_taps", sizeof(GatherPush));
   pipe_["f16gemm"]      = mk("glimmer_dflash_f16gemm", sizeof(F16GemmPush));
+  pipe_["x_i8"]         = mk("glimmer_dflash_x_i8", sizeof(XQuantI8Push));
+  pipe_["i8gemm"]       = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush));
   pipe_["conv"]         = mk("glimmer_dflash_conv", sizeof(ConvPush));
   pipe_["rope"]         = mk("glimmer_dflash_rope", sizeof(RopePush));
   pipe_["swa"]          = mk("glimmer_dflash_swa", sizeof(SwaPush));
@@ -70,6 +84,10 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
     pipe_["gemv_" + std::to_string(b)] = mk("exl3_gemv", sizeof(GemvPush), {b, 0u, 0u, nWaves});
+    pipe_["gemvb8_" + std::to_string(b)]    = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 8u, 0u});
+    pipe_["gemvb8_h_" + std::to_string(b)]  = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 8u, 1u});
+    pipe_["gemvb16_" + std::to_string(b)]   = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 16u, 0u});
+    pipe_["gemvb16_h_" + std::to_string(b)] = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 16u, 1u});
     if (gpu_.info().cooperativeMatrix) {
       pipe_["gemm16_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(GemmPush), {b, 16u, 0u});
       pipe_["gemm16_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(GemmPush), {b, 16u, 1u});
@@ -110,6 +128,13 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
       continue;
     }
     if (name.size() > 5 && name.compare(name.size() - 5, 5, ".mul1") == 0) continue;
+    if (name.find("kernel_projection.weight") != std::string::npos) {
+      uint64_t o0 = v["data_offsets"][0], o1 = v["data_offsets"][1];
+      std::vector<uint64_t> sh;
+      for (auto &d : v["shape"]) sh.push_back(d.get<uint64_t>());
+      info[name] = {dataOff + o0, o1 - o0, std::move(sh)};
+      continue;
+    }
     uint64_t o0 = v["data_offsets"][0], o1 = v["data_offsets"][1];
     std::vector<uint64_t> sh;
     for (auto &d : v["shape"]) sh.push_back(d.get<uint64_t>());
@@ -140,6 +165,71 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   }
   gpu_.upload_flush();
   mmapFd_ = fd; mmapBase_ = mp; mmapSize_ = fsz;
+
+  // Quantize 10x F16 kernel_projection [1664, 6656] (221.5 MiB) -> per-row INT8 (110.7 MiB)
+  {
+    auto f16_to_f32 = [](uint16_t h) -> float {
+      uint32_t s = (uint32_t(h & 0x8000u)) << 16u;
+      uint32_t e = (h >> 10u) & 0x1Fu;
+      uint32_t m = h & 0x3FFu;
+      uint32_t u;
+      if (e == 0u) {
+        if (m == 0u) u = s;
+        else { while ((m & 0x400u) == 0u) { m <<= 1u; --e; } u = s | ((e + 113u) << 23u) | ((m & 0x3FFu) << 13u); }
+      } else if (e == 31u) {
+        u = s | 0x7F800000u | (m << 13u);
+      } else {
+        u = s | ((e + 112u) << 23u) | (m << 13u);
+      }
+      float f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    std::vector<std::string> kpNames;
+    uint64_t totalI8 = 0;
+    for (const auto &[nm, ri] : info) {
+      if (nm.find("kernel_projection.weight") != std::string::npos) {
+        kpNames.push_back(nm);
+        uint32_t N = uint32_t(ri.shape[0]), K = uint32_t(ri.shape[1]);
+        totalI8 = align256(totalI8) + align256(uint64_t(N) * K) + align256(uint64_t(N) * 4ull);
+      }
+    }
+    if (totalI8 > 0) {
+      kpI8_ = gpu_.alloc(totalI8, "dflash_kp_i8");
+      weightBytes += totalI8;
+      uint64_t curI8 = 0;
+      std::vector<int8_t> qbuf;
+      std::vector<float> sbuf;
+      for (const auto &nm : kpNames) {
+        const auto &ri = info.at(nm);
+        uint32_t N = uint32_t(ri.shape[0]), K = uint32_t(ri.shape[1]);
+        const uint16_t *src = reinterpret_cast<const uint16_t *>(base + ri.off);
+        qbuf.resize(size_t(N) * K);
+        sbuf.resize(N);
+        for (uint32_t n = 0; n < N; ++n) {
+          const uint16_t *row = src + size_t(n) * K;
+          float mx = 0.0f;
+          for (uint32_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(f16_to_f32(row[k])));
+          float sc = std::max(mx, 1e-12f) / 127.0f;
+          float inv = 1.0f / sc;
+          sbuf[n] = sc;
+          int8_t *dst = qbuf.data() + size_t(n) * K;
+          for (uint32_t k = 0; k < K; ++k) {
+            int q = int(std::lrint(f16_to_f32(row[k]) * inv));
+            dst[k] = int8_t(q < -127 ? -127 : (q > 127 ? 127 : q));
+          }
+        }
+        curI8 = align256(curI8);
+        uint64_t wqOff = curI8;
+        gpu_.upload(kpI8_, wqOff, qbuf.data(), qbuf.size());
+        curI8 += align256(qbuf.size());
+        uint64_t wsOff = curI8;
+        gpu_.upload(kpI8_, wsOff, sbuf.data(), sbuf.size() * 4ull);
+        curI8 += align256(sbuf.size() * 4ull);
+        i8_[nm] = {kpI8_.address + wqOff, kpI8_.address + wsOff, N, K};
+      }
+    }
+  }
 
   auto reg_exl3 = [&](const std::string &pfx) {
     const auto &ti = info.at(pfx + ".trellis");
@@ -179,6 +269,8 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   bump("prep",     uint64_t(kM) * kH * 4ull);
   bump("branch",   uint64_t(kAppChunk) * kH * 4ull);
   bump("delta",    uint64_t(kM) * 1664ull * 4ull);
+  bump("xq_i8",    uint64_t(kM) * kH);
+  bump("xs_i8",    uint64_t(kM) * 4ull);
   bump("q",        uint64_t(kM) * kQ * 4ull);
   bump("k",        uint64_t(kAppChunk) * kKV * 4ull);
   bump("v",        uint64_t(kAppChunk) * kKV * 4ull);
@@ -200,6 +292,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
 
 GlimmerDFlash::~GlimmerDFlash() {
   for (auto &b : arenas_) gpu_.free(b);
+  if (kpI8_.buffer) gpu_.free(kpI8_);
   gpu_.free(kv_);
   gpu_.free(scratch_);
   gpu_.free(io_);
@@ -226,7 +319,13 @@ void GlimmerDFlash::gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uin
   const std::string bs = std::to_string(m.bits);
   const std::string pfx16 = outFp16 ? "gemm16_h_" : "gemm16_";
   const std::string pfx = outFp16 ? "gemm64_h_" : "gemm64_";
-  if (T >= 4u && T <= 16u && pipe_.count(pfx16 + bs)) {
+  const std::string pfxb = (T <= 8u) ? (outFp16 ? "gemvb8_h_" : "gemvb8_")
+                                       : (outFp16 ? "gemvb16_h_" : "gemvb16_");
+  if (T >= 2u && T <= 3u && pipe_.count(pfxb + bs)) {
+    GemvBPush bp{m.core, recAddr, m.svh, outAddr,
+                 m.k, m.n, aStrideB, outStride, outColOff, T};
+    gpu_.dispatch(pipe_.at(pfxb + bs), bp, m.n / 128u, 1u, 1u);
+  } else if (T >= 4u && T <= 16u && pipe_.count(pfx16 + bs)) {
     GemmPush mp{m.core, recAddr, m.svh, outAddr,
                 scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
                 m.k, m.n, 0u, aStrideB, outStride, outColOff};
@@ -321,9 +420,12 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
       RmsPush rp{S + off_["x"], addr_.at(p + "input_layernorm.weight"), S + off_["norm"], 0ull, kH, 0u, 1e-5f};
       gpu_.dispatch(pipe_.at("rms"), rp, kM, 1, 1);
       gpu_.barrier();
-      F16GemmPush fp{S + off_["norm"], addr_.at(p + "attention_conv.kernel_projection.weight"),
-                     S + off_["delta"], kM, 1664u, kH, 0u};
-      gpu_.dispatch(pipe_.at("f16gemm"), fp, 1664u / 64u, 1u, 1u);
+      const auto &km = i8_.at(p + "attention_conv.kernel_projection.weight");
+      XQuantI8Push xp{S + off_["norm"], S + off_["xq_i8"], S + off_["xs_i8"], kH, 0u};
+      gpu_.dispatch(pipe_.at("x_i8"), xp, kM, 1u, 1u);
+      gpu_.barrier();
+      I8GemmPush ip{S + off_["xq_i8"], S + off_["xs_i8"], km.wq, km.ws, S + off_["delta"], kM, km.n, km.k, km.n};
+      gpu_.dispatch(pipe_.at("i8gemm"), ip, km.n / 64u, 1u, 1u);
       gpu_.barrier();
       ConvPush cp{S + off_["norm"], S + off_["delta"], addr_.at(p + "attention_conv.base_kernel"),
                   S + off_["prep"], kM, kH, 0u, 0u};
@@ -371,9 +473,12 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
       RmsPush rp{S + off_["x"], addr_.at(p + "post_attention_layernorm.weight"), S + off_["norm"], 0ull, kH, 0u, 1e-5f};
       gpu_.dispatch(pipe_.at("rms"), rp, kM, 1, 1);
       gpu_.barrier();
-      F16GemmPush fp{S + off_["norm"], addr_.at(p + "mlp_conv.kernel_projection.weight"),
-                     S + off_["delta"], kM, 1664u, kH, 0u};
-      gpu_.dispatch(pipe_.at("f16gemm"), fp, 1664u / 64u, 1u, 1u);
+      const auto &km = i8_.at(p + "mlp_conv.kernel_projection.weight");
+      XQuantI8Push xp{S + off_["norm"], S + off_["xq_i8"], S + off_["xs_i8"], kH, 0u};
+      gpu_.dispatch(pipe_.at("x_i8"), xp, kM, 1u, 1u);
+      gpu_.barrier();
+      I8GemmPush ip{S + off_["xq_i8"], S + off_["xs_i8"], km.wq, km.ws, S + off_["delta"], kM, km.n, km.k, km.n};
+      gpu_.dispatch(pipe_.at("i8gemm"), ip, km.n / 64u, 1u, 1u);
       gpu_.barrier();
       ConvPush cp{S + off_["norm"], S + off_["delta"], addr_.at(p + "mlp_conv.base_kernel"),
                   S + off_["prep"], kM, kH, 0u, 0u};

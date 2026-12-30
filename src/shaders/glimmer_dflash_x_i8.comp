@@ -1,0 +1,44 @@
+#version 460
+// Per-row symmetric INT8 activation quantizer for DFlash INT8 WMMA GEMM.
+// Input: FP32 x[M, K] (K multiple of 16). Output: INT8 xq[M, K] + FP32 xScale[M].
+// Grid: (M, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, xq, xScale;
+  uint K, pad_;
+} p;
+
+shared float shMax[8];
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint n4 = p.K >> 2u;
+  uint64_t xBase = p.x + uint64_t(m) * uint64_t(p.K) * 4u;
+
+  float lmax = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 v = F4(xBase).v[i];
+    lmax = max(lmax, max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+  }
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shMax[sg] = lmax;
+  barrier();
+  float amax = subgroupMax(lane < 8u ? shMax[lane] : 0.0);
+  float sc = max(amax, 1e-12) / 127.0;
+  float inv = 1.0 / sc;
+  if (tid == 0u) F32(p.xScale).v[m] = sc;
+
+  uint64_t qBase = p.xq + uint64_t(m) * uint64_t(p.K);
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 v = F4(xBase).v[i];
+    ivec4 q = clamp(ivec4(roundEven(v * inv)), ivec4(-127), ivec4(127));
+    uint pk = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8u) |
+              ((uint(q.z) & 0xFFu) << 16u) | ((uint(q.w) & 0xFFu) << 24u);
+    U32(qBase).v[i] = pk;
+  }
+}

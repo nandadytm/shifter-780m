@@ -1,0 +1,235 @@
+#version 460
+// Register-only 8-wave batched small-T EXL3 mul1 packed-INT8-dp4a GEMV (T <= 16).
+// 0 Wp LDS, 0 scratch spill (all acc[t] indexed by compile-time constants),
+// a_rec loaded once per 4 K-tiles into 1 KB LDS and broadcast to all 8 waves!
+// Grid: (N / 128, 1, 1), local_size_x = 256.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BITS = 4;      // 2, 25, 3, 35, 4, 5, 6
+layout(constant_id = 1) const uint MAX_T = 16;    // compile-time batch cap (8 or 16)
+layout(constant_id = 2) const uint OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, a_rec, svh, out_;
+  uint K, N, aStrideB, outStride, outColOff, T;
+} p;
+
+const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
+
+// Only used for BITS == 5 (40 words/wave) and BITS == 6 (48 words/wave).
+shared uint s_tile[8][48];
+// 4 K-tiles x MAX_T tokens x 4 m-groups of pre-packed int8 quads (1 KB for MAX_T=16!)
+shared int s_av[4][MAX_T][4];
+// Epilogue H128 exchange: MAX_T tokens x 128 floats (8 KB for MAX_T=16)
+shared float s_ep[MAX_T][128];
+
+void decode_quads(uint w0, uint w1, uint w2, uint w3,
+                  uint w4, uint w5, uint w6, uint w7,
+                  out int q0, out int q1) {
+  q0 = decode_mul1_i8_quad(w0, w1, w2, w3);
+  q1 = decode_mul1_i8_quad(w4, w5, w6, w7);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint sg = gl_SubgroupID;          // 0..7 (1 N-tile per wave)
+  uint lane = gl_SubgroupInvocationID;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+  uint nb = nb0 + sg;
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint nTok = min(p.T, MAX_T);
+
+  uint m = lane & 3u;               // 0..3 -> 4 K-groups of 4 elements within a 16-K tile
+  uint col0 = lane >> 2u;           // 0..7 -> cols col0 and col0+8 within the 16-col tile
+  uint shuf4 = (lane + 31u) & 31u;
+  uint clampL24 = min(lane, 23u);
+
+  // Precompute bit-extraction indices per lane
+  uint k2_i0 = 0u, k2_i1 = 0u, k2_sh = 0u;
+  if (BITS == 2u) {
+    uint t0 = lane << 3u;
+    uint bend = (t0 + 264u) * 2u;
+    uint iend = wrap_w((bend - 1u) >> 5u, 16u);
+    k2_i1 = iend;
+    k2_i0 = (iend == 0u) ? 15u : (iend - 1u);
+    k2_sh = (0u - bend) & 31u;
+  }
+  uint kh_lo7 = 0u, kh_hi7 = 0u, kh_s7 = 0u, kh_lo3 = 0u, kh_hi3 = 0u, kh_s3 = 0u;
+  if (BITS == 25u || BITS == 35u) {
+    uint KA = (BITS == 25u) ? 2u : 3u;
+    uint bits2 = 2u * KA + 1u;
+    uint words = 4u * bits2;
+    uint gspan = 18u + 3u * KA;
+    uint t0 = lane << 3u;
+    uint e7 = ((t0 >> 1u) + 4u) * bits2 + 128u * bits2;
+    uint e3 = e7 - 2u * bits2;
+    kh_hi7 = wrap_w((e7 - 1u) >> 5u, words);
+    kh_lo7 = wrap_w((e7 - gspan) >> 5u, words);
+    kh_s7  = (0u - e7) & 31u;
+    kh_hi3 = wrap_w((e3 - 1u) >> 5u, words);
+    kh_lo3 = wrap_w((e3 - gspan) >> 5u, words);
+    kh_s3  = (0u - e3) & 31u;
+  }
+  uint k3_i0 = 0u, k3_i2 = 0u, k3_s2 = 0u;
+  if (BITS == 3u) {
+    uint t0 = lane << 3u;
+    uint b1 = (t0 + 257u) * 3u;
+    k3_i0 = wrap_w((b1 - 16u) >> 5u, 24u);
+    k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
+    k3_s2 = (0u - (b1 + 21u)) & 31u;
+  }
+  uint k5_i0 = 0u, k5_i1 = 0u, k5_i2 = 0u, k5_sh = 0u;
+  if (BITS == 5u) {
+    uint t0 = lane << 3u;
+    uint b0 = (t0 + 257u) * 5u - 16u;
+    uint b2 = b0 + 51u;
+    uint iend = wrap_w((b2 - 1u) >> 5u, 40u);
+    k5_i2 = iend;
+    k5_i1 = (iend == 0u) ? 39u : (iend - 1u);
+    k5_i0 = (k5_i1 == 0u) ? 39u : (k5_i1 - 1u);
+    k5_sh = (0u - b2) & 31u;
+  }
+  uint k6_i0 = 0u, k6_i1 = 0u, k6_i2 = 0u, k6_sh = 0u;
+  if (BITS == 6u) {
+    uint t0 = lane << 3u;
+    uint bend = (t0 + 264u) * 6u;
+    uint iend = wrap_w((bend - 1u) >> 5u, 48u);
+    k6_i2 = iend;
+    k6_i1 = (iend == 0u) ? 47u : (iend - 1u);
+    k6_i0 = (k6_i1 == 0u) ? 47u : (k6_i1 - 1u);
+    k6_sh = (0u - bend) & 31u;
+  }
+
+  // Register accumulators (ONLY ever indexed by compile-time constants -> 100% SSA VGPRs!)
+  ivec2 acc[MAX_T];
+  [[unroll]] for (uint t = 0u; t < MAX_T; ++t) acc[t] = ivec2(0);
+
+  uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
+  uint64_t wTilePtr = p.trellis + uint64_t(nb * TILE_U32) * 4u;
+
+  // Threads 0..(4*MAX_T - 1) cooperatively load 4 K-tiles of a_rec into s_av
+  uint loadSub = tid / MAX_T;       // 0..3
+  uint loadTok = tid % MAX_T;       // 0..MAX_T-1
+  bool doLoadA = (tid < 4u * MAX_T) && (loadTok < nTok);
+  uint64_t aTokBase = p.a_rec + EXL3_A1_OFF + uint64_t(loadTok) * uint64_t(p.aStrideB);
+
+  for (uint kt0 = 0u; kt0 < KT; kt0 += 4u) {
+    // Load 4 K-tiles of a_rec (each 16 bytes = uvec4) once for all 8 waves
+    if (doLoadA && (kt0 + loadSub < KT)) {
+      uvec4 v = V4U(aTokBase + uint64_t((kt0 + loadSub) * 16u)).v[0];
+      // v.x = [b0,b1,b2,b3], v.y = [b4,b5,b6,b7], v.z = [b8,b9,b10,b11], v.w = [b12,b13,b14,b15]
+      // Pack (b[2m], b[2m+1], b[2m+8], b[2m+9]) for m = 0..3:
+      s_av[loadSub][loadTok][0] = int((v.x & 0xFFFFu) | ((v.z & 0xFFFFu) << 16u));
+      s_av[loadSub][loadTok][1] = int((v.x >> 16u)    | (v.z & 0xFFFF0000u));
+      s_av[loadSub][loadTok][2] = int((v.y & 0xFFFFu) | ((v.w & 0xFFFFu) << 16u));
+      s_av[loadSub][loadTok][3] = int((v.y >> 16u)    | (v.w & 0xFFFF0000u));
+    }
+    barrier();
+
+    [[unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
+      if (kt0 + sub < KT) {
+        U32 Tbuf = U32(wTilePtr);
+        wTilePtr += kTileStepBytes;
+
+        int q0, q1;
+        if (BITS == 25u || BITS == 35u) {
+          uint tw = Tbuf.v[min(lane, TILE_U32 - 1u)];
+          uint a7 = subgroupShuffle(tw, kh_lo7), b7 = subgroupShuffle(tw, kh_hi7);
+          uint t7 = uint(((uint64_t(a7) << 32ul) | uint64_t(b7)) >> kh_s7);
+          uint a3 = subgroupShuffle(tw, kh_lo3), b3 = subgroupShuffle(tw, kh_hi3);
+          uint t3 = uint(((uint64_t(a3) << 32ul) | uint64_t(b3)) >> kh_s3);
+          if (BITS == 25u) {
+            decode_quads((t3 >> 8u) & 0xFFFFu, (t3 >> 5u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+                         (t7 >> 8u) & 0xFFFFu, (t7 >> 5u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu, q0, q1);
+          } else {
+            decode_quads((t3 >> 11u) & 0xFFFFu, (t3 >> 7u) & 0xFFFFu, (t3 >> 4u) & 0xFFFFu, t3 & 0xFFFFu,
+                         (t7 >> 11u) & 0xFFFFu, (t7 >> 7u) & 0xFFFFu, (t7 >> 4u) & 0xFFFFu, t7 & 0xFFFFu, q0, q1);
+          }
+        } else if (BITS == 2u) {
+          uint tw = Tbuf.v[lane & 15u];
+          uint u0 = subgroupShuffle(tw, k2_i0), u1 = subgroupShuffle(tw, k2_i1);
+          uint lo = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k2_sh);
+          decode_quads((lo >> 14u) & 0xFFFFu, (lo >> 12u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 8u) & 0xFFFFu,
+                       (lo >> 6u)  & 0xFFFFu, (lo >> 4u)  & 0xFFFFu, (lo >> 2u)  & 0xFFFFu,  lo        & 0xFFFFu, q0, q1);
+        } else if (BITS == 3u) {
+          uint tw = Tbuf.v[clampL24];
+          uint64_t m64 = (uint64_t(subgroupShuffle(tw, k3_i0)) << 32ul) | uint64_t(subgroupShuffle(tw, k3_i2));
+          uint t7 = uint(m64 >> k3_s2);
+          uint t3 = uint(m64 >> (k3_s2 + 12u));
+          decode_quads((t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+                       (t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu, q0, q1);
+        } else if (BITS == 4u) {
+          uint b = Tbuf.v[lane];
+          uint a = subgroupShuffle(b, shuf4);
+          uint s = (b >> 20u) | (a << 12u);
+          decode_quads((s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, b >> 16u,
+                       (b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, (b >> 4u) & 0xFFFFu, b & 0xFFFFu, q0, q1);
+        } else if (BITS == 5u) {
+          s_tile[sg][lane] = Tbuf.v[lane];
+          if (lane < 8u) s_tile[sg][32u + lane] = Tbuf.v[32u + lane];
+          subgroupMemoryBarrierShared();
+          uint u0 = s_tile[sg][k5_i0], u1 = s_tile[sg][k5_i1], u2 = s_tile[sg][k5_i2];
+          uint lo  = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> k5_sh);
+          uint mid = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k5_sh);
+          uint m0  = (lo >> 20u) | (mid << 12u);
+          decode_quads((m0 >> 15u) & 0xFFFFu, (m0 >> 10u) & 0xFFFFu, (m0 >> 5u) & 0xFFFFu, m0 & 0xFFFFu,
+                       (lo >> 15u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 5u) & 0xFFFFu, lo & 0xFFFFu, q0, q1);
+        } else {
+          s_tile[sg][lane] = Tbuf.v[lane];
+          if (lane < 16u) s_tile[sg][32u + lane] = Tbuf.v[32u + lane];
+          subgroupMemoryBarrierShared();
+          uint u0 = s_tile[sg][k6_i0], u1 = s_tile[sg][k6_i1], u2 = s_tile[sg][k6_i2];
+          uint lo = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> k6_sh);
+          uint hi = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k6_sh);
+          decode_quads((hi >> 10u) & 0xFFFFu, (hi >> 4u) & 0xFFFFu,
+                       ((lo >> 30u) | (hi << 2u)) & 0xFFFFu, ((lo >> 24u) | (hi << 8u)) & 0xFFFFu,
+                       ((lo >> 18u) | (hi << 14u)) & 0xFFFFu, (lo >> 12u) & 0xFFFFu,
+                       (lo >> 6u) & 0xFFFFu, lo & 0xFFFFu, q0, q1);
+        }
+
+        // Dot decoded weight quads against all MAX_T tokens from LDS (0 VMEM loads!)
+        [[unroll]] for (uint t = 0u; t < MAX_T; ++t) {
+          int av = s_av[sub][t][m];
+          acc[t].x += dotPacked4x8EXT(q0, av);
+          acc[t].y += dotPacked4x8EXT(q1, av);
+        }
+      }
+    }
+    barrier();
+  }
+
+  // Fully unrolled epilogue: compile-time constant `t` keeps acc[MAX_T] 100% in VGPRs!
+  [[unroll]] for (uint t = 0u; t < MAX_T; ++t) {
+    if (t < nTok) {
+      ivec2 a = acc[t];
+      a += subgroupShuffleXor(a, 1u);
+      a += subgroupShuffleXor(a, 2u);
+      if (m == 0u) {
+        uint64_t aHdr = p.a_rec + uint64_t(t) * uint64_t(p.aStrideB);
+        float sc = F32(aHdr).v[0] * MUL1_I8_SCALE;
+        float bias = F32(aHdr).v[2] * MUL1_I8_BIAS;
+        s_ep[t][sg * 16u + col0]      = float(a.x) * sc + bias;
+        s_ep[t][sg * 16u + col0 + 8u] = float(a.y) * sc + bias;
+      }
+    }
+  }
+  barrier();
+
+  // Load svh once for H128 epilogue; each of 8 waves handles up to 2 tokens!
+  V2U SV = V2U(p.svh + uint64_t(nb0 * 16u) * 2u);
+  uvec2 svp = SV.v[lane];
+  vec4 sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+  uint b4 = lane * 4u;
+
+  for (uint t = sg; t < nTok; t += 8u) {
+    vec4 v = vec4(s_ep[t][b4+0u], s_ep[t][b4+1u], s_ep[t][b4+2u], s_ep[t][b4+3u]);
+    had128_wave(v, lane);
+    v *= sv;
+    uint64_t outPtr = p.out_ + (uint64_t(t) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
+    if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    else F4(outPtr).v[lane] = v;
+  }
+}

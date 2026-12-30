@@ -56,7 +56,10 @@ private:
 
   std::map<std::string, vk::Pipeline> pipe_;
   std::vector<vk::Buffer> arenas_;
+  struct I8Mat { uint64_t wq = 0, ws = 0; uint32_t n = 0, k = 0; };
   std::map<std::string, uint64_t> addr_;
+  std::map<std::string, I8Mat> i8_;
+  vk::Buffer kpI8_;
   std::map<std::string, Exl3Mat> exl3_;
   vk::Buffer kv_;
   vk::Buffer scratch_;

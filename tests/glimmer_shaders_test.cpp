@@ -130,7 +130,7 @@ static void test_exl3_gemv_and_gemm(vk::Gpu &gpu, const std::filesystem::path &s
 
   auto pQuant = gpu.pipeline(spv / "glimmer_exl3_quant.spv", sizeof(QPush), {0u, 0u, 1u});
 
-  for (uint32_t bits : {2u, 25u, 3u, 35u, 4u, 6u}) {
+  for (uint32_t bits : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     const uint32_t K = (bits == 2u) ? 6656u : 512u; // also tests large K=6656!
     const uint32_t N = 256u;
     const uint32_t T = 16u;
@@ -173,6 +173,9 @@ static void test_exl3_gemv_and_gemm(vk::Gpu &gpu, const std::filesystem::path &s
     uint32_t nWaves = (bits == 5u || bits == 6u) ? 2u : 1u;
     auto pGemv = gpu.pipeline(spv / "exl3_gemv.spv", sizeof(VPush), {bits, 1u, 0u, nWaves});
     auto pGemm = gpu.pipeline(spv / "exl3_gemm.spv", sizeof(MPush), {bits, 64u, 0u});
+    struct BPush { uint64_t trellis, a_rec, svh, out_; uint32_t K, N, aStrideB, outStride, outColOff, T; };
+    auto pGemvB = gpu.pipeline(spv / "glimmer_exl3_gemv_b.spv", sizeof(BPush), {bits, 16u, 0u});
+    auto bOutB = gpu.alloc(T * N * 4, "outB");
 
     gpu.begin();
     QPush qp{bX.address, bSuh.address, bRec.address, K, K, aStrideB, 0u};
@@ -182,9 +185,12 @@ static void test_exl3_gemv_and_gemm(vk::Gpu &gpu, const std::filesystem::path &s
     gpu.dispatch(pGemv, vp, N / 128u, 1, 1);
     MPush mp{bTr.address, bRec.address, bSvh.address, bOutM.address, bCnt.address, bOff.address, 0, K, N, 0, aStrideB, N, 0};
     gpu.dispatch(pGemm, mp, N / 128u, 1, 1);
+    BPush bp{bTr.address, bRec.address, bSvh.address, bOutB.address, K, N, aStrideB, N, 0, T};
+    gpu.dispatch(pGemvB, bp, N / 128u, 1, 1);
     gpu.submit_wait();
 
-    std::vector<float> outV(N), outM(T * N);
+    std::vector<float> outV(N), outM(T * N), outB(T * N);
+    gpu.download(bOutB, 0, outB.data(), T * N * 4);
     gpu.download(bOutV, 0, outV.data(), N * 4);
     gpu.download(bOutM, 0, outM.data(), T * N * 4);
 
@@ -200,16 +206,20 @@ static void test_exl3_gemv_and_gemm(vk::Gpu &gpu, const std::filesystem::path &s
     }
     double relV = maxErrV / std::max(1.0, refNormV);
     double relM = maxErrM / std::max(1.0, refNormM);
+    double maxErrB = 0.0;
+    for (uint32_t i = 0; i < T * N; ++i) maxErrB = std::max(maxErrB, std::fabs(double(outB[i]) - ref[i]));
+    double relB = maxErrB / std::max(1.0, refNormM);
     float recHdr[4] = {};
     gpu.download(bRec, 0, recHdr, 16);
-    std::printf("EXL3 bits=%u K=%u: q1=%.6f q2=%.6f sum=%.4f | GEMV rel=%.6f (v0=%.4f ref0=%.4f) | GEMM rel=%.6f (m0=%.4f)\n",
-                bits, K, recHdr[0], recHdr[1], recHdr[2], relV, outV[0], ref[0], relM, outM[0]);
+    std::printf("EXL3 bits=%u K=%u: q1=%.6f q2=%.6f sum=%.4f | GEMV rel=%.6f | GEMM rel=%.6f | GEMV_B rel=%.6f (b0=%.4f ref0=%.4f)\n",
+                bits, K, recHdr[0], recHdr[1], recHdr[2], relV, relM, relB, outB[0], ref[0]);
     std::fflush(stdout);
     assert(relV < 0.005);
     assert(relM < 0.03); // GEMM uses 8-bit mul1 codebook + 1-pass INT8 activation
+    assert(relB < 0.03);
 
     gpu.free(bTr); gpu.free(bSuh); gpu.free(bSvh); gpu.free(bX);
-    gpu.free(bRec); gpu.free(bOutV); gpu.free(bOutM); gpu.free(bCnt); gpu.free(bOff);
+    gpu.free(bRec); gpu.free(bOutV); gpu.free(bOutM); gpu.free(bOutB); gpu.free(bCnt); gpu.free(bOff);
   }
 }
 
@@ -283,7 +293,7 @@ static void test_attention_and_norms(vk::Gpu &gpu, const std::filesystem::path &
       gpu.barrier();
       SplitPush sp{bQOut.address, bKC.address, bVC.address, bPOut.address, bPML.address,
                    nh, nkv, t, kvStride, swaW, nSplits, smScale};
-      gpu.dispatch(pSplit, sp, nSplits, nh, 1);
+      gpu.dispatch(pSplit, sp, nSplits, nkv * ((nh / nkv + 7u) / 8u), 1);
       gpu.barrier();
       MergePush mp{bPOut.address, bPML.address, bG.address + uint64_t(t) * nh * hd * 4, bOut.address, nh, nSplits};
       gpu.dispatch(pMerge, mp, nh, 1, 1);
@@ -385,6 +395,109 @@ int main() {
   std::filesystem::path spv = "build/spv";
   test_exl3_gemv_and_gemm(gpu, spv);
   test_attention_and_norms(gpu, spv);
+  // Test glimmer_norm_quant (N_OUT=2, RESIDUAL=0) vs rmsnorm + glimmer_exl3_quant
+  {
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const uint32_t K = 6656u, T = 4u, aStrideB = 16u + K;
+    std::vector<float> X(T * K);
+    std::vector<uint16_t> wn(K), s0(K), s1(K);
+    for (auto &v : X) v = dist(rng);
+    for (uint32_t i = 0; i < K; ++i) {
+      wn[i] = f32_to_bf16(dist(rng) * 0.2f);
+      s0[i] = f32_to_f16((rng() & 1) ? 0.5f : -0.5f);
+      s1[i] = f32_to_f16((rng() & 1) ? 0.75f : -0.75f);
+    }
+    auto bX = gpu.alloc(X.size() * 4, "x"), bWn = gpu.alloc(K * 2, "wn");
+    auto bXn = gpu.alloc(X.size() * 4, "xn");
+    auto bS0 = gpu.alloc(K * 2, "s0"), bS1 = gpu.alloc(K * 2, "s1");
+    auto bRef0 = gpu.alloc(size_t(T) * aStrideB, "r0"), bRef1 = gpu.alloc(size_t(T) * aStrideB, "r1");
+    auto bGot0 = gpu.alloc(size_t(T) * aStrideB, "g0"), bGot1 = gpu.alloc(size_t(T) * aStrideB, "g1");
+    gpu.upload(bX, 0, X.data(), X.size() * 4);
+    gpu.upload(bWn, 0, wn.data(), K * 2);
+    gpu.upload(bS0, 0, s0.data(), K * 2);
+    gpu.upload(bS1, 0, s1.data(), K * 2);
+
+    struct RmsP { uint64_t x, w, y, r; uint32_t n, off; float eps; };
+    struct QP { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
+    struct NQP { uint64_t x, wn, s0, s1, s2, s3, o0, o1, o2, o3; uint32_t K, outStride, off; float eps; };
+    auto pRms = gpu.pipeline(spv / "rmsnorm.spv", sizeof(RmsP), {0u, 0u, 0u});
+    auto pQ   = gpu.pipeline(spv / "glimmer_exl3_quant.spv", sizeof(QP), {0u, 0u, 0u});
+    auto pNQ  = gpu.pipeline(spv / "glimmer_norm_quant.spv", sizeof(NQP), {2u, 0u});
+
+    gpu.begin();
+    RmsP rp{bX.address, bWn.address, bXn.address, 0ull, K, 1u, 1e-5f};
+    gpu.dispatch(pRms, rp, T, 1, 1);
+    gpu.barrier();
+    QP qp0{bXn.address, bS0.address, bRef0.address, K, K, aStrideB, 0u};
+    QP qp1{bXn.address, bS1.address, bRef1.address, K, K, aStrideB, 0u};
+    gpu.dispatch(pQ, qp0, T, 1, 1);
+    gpu.dispatch(pQ, qp1, T, 1, 1);
+    NQP nqp{bX.address, bWn.address, bS0.address, bS1.address, 0ull, 0ull,
+            bGot0.address, bGot1.address, 0ull, 0ull, K, aStrideB, 1u, 1e-5f};
+    gpu.dispatch(pNQ, nqp, T, 1, 1);
+    gpu.submit_wait();
+
+    std::vector<uint8_t> r0(T * aStrideB), g0(T * aStrideB), r1(T * aStrideB), g1(T * aStrideB);
+    gpu.download(bRef0, 0, r0.data(), r0.size()); gpu.download(bGot0, 0, g0.data(), g0.size());
+    gpu.download(bRef1, 0, r1.data(), r1.size()); gpu.download(bGot1, 0, g1.data(), g1.size());
+    int maxDiff = 0;
+    for (uint32_t t = 0; t < T; ++t) {
+      for (uint32_t k = 0; k < K; ++k) {
+        maxDiff = std::max(maxDiff, std::abs(int(int8_t(r0[t*aStrideB+16+k])) - int(int8_t(g0[t*aStrideB+16+k]))));
+        maxDiff = std::max(maxDiff, std::abs(int(int8_t(r1[t*aStrideB+16+k])) - int(int8_t(g1[t*aStrideB+16+k]))));
+      }
+    }
+    std::printf("Glimmer Norm+Quant2 (K=6656, T=4): maxInt8Diff=%d\n", maxDiff);
+    assert(maxDiff <= 1);
+    gpu.free(bX); gpu.free(bWn); gpu.free(bXn); gpu.free(bS0); gpu.free(bS1);
+    gpu.free(bRef0); gpu.free(bRef1); gpu.free(bGot0); gpu.free(bGot1);
+  }
+  // Test glimmer_dflash_x_i8 + glimmer_dflash_i8gemm (M=16, N=256, K=512)
+  {
+    std::mt19937 rng(999);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const uint32_t M = 16u, N = 256u, K = 512u;
+    std::vector<float> X(M * K), Wf(N * K), wSc(N);
+    std::vector<int8_t> Wq(N * K);
+    for (auto &v : X) v = dist(rng);
+    for (uint32_t n = 0; n < N; ++n) {
+      float mx = 0.0f;
+      for (uint32_t k = 0; k < K; ++k) { Wf[n*K+k] = dist(rng); mx = std::max(mx, std::fabs(Wf[n*K+k])); }
+      wSc[n] = std::max(mx, 1e-12f) / 127.0f;
+      for (uint32_t k = 0; k < K; ++k) Wq[n*K+k] = int8_t(std::clamp<int>(int(std::lrint(Wf[n*K+k] / wSc[n])), -127, 127));
+    }
+    auto bX = gpu.alloc(X.size()*4, "x"), bXq = gpu.alloc(M*K, "xq"), bXs = gpu.alloc(M*4, "xs");
+    auto bWq = gpu.alloc(N*K, "wq"), bWs = gpu.alloc(N*4, "ws"), bY = gpu.alloc(M*N*4, "y");
+    gpu.upload(bX, 0, X.data(), X.size()*4);
+    gpu.upload(bWq, 0, Wq.data(), Wq.size());
+    gpu.upload(bWs, 0, wSc.data(), wSc.size()*4);
+    struct XQPush { uint64_t x, xq, xs; uint32_t K, pad; };
+    struct I8Push { uint64_t xq, xs, wq, ws, y; uint32_t M, N, K, yStride; };
+    auto pXQ = gpu.pipeline(spv / "glimmer_dflash_x_i8.spv", sizeof(XQPush));
+    auto pI8 = gpu.pipeline(spv / "glimmer_dflash_i8gemm.spv", sizeof(I8Push));
+    gpu.begin();
+    XQPush xp{bX.address, bXq.address, bXs.address, K, 0u};
+    gpu.dispatch(pXQ, xp, M, 1, 1);
+    gpu.barrier();
+    I8Push ip{bXq.address, bXs.address, bWq.address, bWs.address, bY.address, M, N, K, N};
+    gpu.dispatch(pI8, ip, N / 64u, 1, 1);
+    gpu.submit_wait();
+    std::vector<float> got(M * N);
+    gpu.download(bY, 0, got.data(), got.size()*4);
+    double maxE = 0.0, refN = 0.0;
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t n = 0; n < N; ++n) {
+        double r = 0.0;
+        for (uint32_t k = 0; k < K; ++k) r += double(X[m*K+k]) * double(Wf[n*K+k]);
+        maxE = std::max(maxE, std::fabs(double(got[m*N+n]) - r));
+        refN = std::max(refN, std::fabs(r));
+      }
+    double rel = maxE / std::max(1.0, refN);
+    std::printf("DFlash INT8 WMMA (16x256x512): relErr=%.6f\n", rel);
+    assert(rel < 0.015);
+    gpu.free(bX); gpu.free(bXq); gpu.free(bXs); gpu.free(bWq); gpu.free(bWs); gpu.free(bY);
+  }
   std::printf("PASS glimmer_shaders_test\n");
   return 0;
 }
