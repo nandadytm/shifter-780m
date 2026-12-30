@@ -529,6 +529,15 @@ std::vector<uint32_t> Qwen4DFlash::draft_block(uint32_t anchorTok, uint32_t pos,
   } else {
     for (uint32_t r = 0; r < K; ++r) out[r] = idsHost[r * 16u];
   }
+  static int dbgCnt = 0;
+  if (const char *ed = std::getenv("ENGINE_QWEN4_DFLASH_DEBUG"); ed && ed[0] == '1' && dbgCnt < 6) {
+    ++dbgCnt;
+    std::fprintf(stderr, "q4df[%d] pos=%u K=%u anchor=%u out=[", dbgCnt, pos, K, anchorTok);
+    for (uint32_t r = 0; r < K; ++r) std::fprintf(stderr, "%s%u(s=%.2f)", r ? "," : "", out[r], scoresHost[r * 16u]);
+    std::fprintf(stderr, "] top0=[");
+    for (uint32_t r = 0; r < K; ++r) std::fprintf(stderr, "%s%u", r ? "," : "", idsHost[r * 16u]);
+    std::fprintf(stderr, "]\n");
+  }
   return out;
 }
 
