@@ -170,6 +170,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
     for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
       pipe_["g_gemm16_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 0u});
       pipe_["g_gemm16_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 1u});
+      pipe_["g_gemm16pp_" + std::to_string(b)]  = mk("glimmer_exl3_gemm16_pp", sizeof(Exl3Gemm256Push), {b, 0u});
+      pipe_["g_gemm16pp_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm16_pp", sizeof(Exl3Gemm256Push), {b, 1u});
       pipe_["g_gemm32_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 32u, 0u});
       pipe_["g_gemm32_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 32u, 1u});
       pipe_["g_gemm64_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 0u});
@@ -408,6 +410,11 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
     Exl3GemvBPush bp{addr(w.core), recAddr, addr(w.svh), outAddr,
                      K, N, aStrideB, outStride, outColOff, T};
     gpu_.dispatch(pipe_.at(pfxb + bs), bp, N / 128u, 1u, 1u);
+  } else if (!useRes && T >= 4u && T <= 16u && pipe_.count((outFp16 ? "g_gemm16pp_h_" : "g_gemm16pp_") + bs) &&
+             (std::getenv("ENGINE_GLIMMER_PP16") && std::getenv("ENGINE_GLIMMER_PP16")[0] == '1')) {
+    Exl3Gemm256Push gp{addr(w.core), recAddr, addr(w.svh), outAddr,
+                       K, N, T, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at((outFp16 ? "g_gemm16pp_h_" : "g_gemm16pp_") + bs), gp, N / 128u, 1u, 1u);
   } else if (T >= 4u && T <= 16u && pipe_.count(pfx16 + bs)) {
     Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
@@ -468,7 +475,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
                                   const vk::Buffer *extOutBuf, uint64_t extOutOff,
                                   const uint32_t *absPos,
                                   uint64_t lazyScoreOut, uint32_t lazyScoreN, uint32_t lazyScoreTail,
-                                  uint32_t tapTailN) {
+                                  uint32_t tapTailN, bool skipLogitCap) {
   const auto &c = ck_.config();
   if (pos_ + T > opt_.capacity)
     throw sq::Error("Glimmer KV cache capacity exceeded (" + std::to_string(pos_ + T) + " > " +
@@ -687,9 +694,11 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     glimmer_gem_only("text.output_head", S + off_["a_rec0"], T, glimmerVerifyLogits_.address, glimmerHeadN_, 0u, headRes, false);
     gpu_.barrier();
     {
-      LogitCapPush cp{glimmerVerifyLogits_.address, glimmerHeadN_, c.vocab, c.outputMultiplier, c.logitSoftcap};
-      gpu_.dispatch(pipe_.at("g_logit_cap"), cp, (glimmerHeadN_ + 255u) / 256u, T, 1);
-      gpu_.barrier();
+      if (!skipLogitCap) {
+        LogitCapPush cp{glimmerVerifyLogits_.address, glimmerHeadN_, c.vocab, c.outputMultiplier, c.logitSoftcap};
+        gpu_.dispatch(pipe_.at("g_logit_cap"), cp, (glimmerHeadN_ + 255u) / 256u, T, 1);
+        gpu_.barrier();
+      }
       ArgmaxPush ap{glimmerVerifyLogits_.address, glimmerVerifyLogits_.address + glimmerArgmaxOff_,
                     c.vocab, glimmerHeadN_};
       gpu_.dispatch(pipe_.at("g_argmax"), ap, T, 1, 1);
@@ -767,12 +776,12 @@ DraftTree Model::glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float
 }
 
 void Model::glimmer_verify_forward_tree_zc(const DraftTree &tree, const float *&logitsMap,
-                                           uint32_t &stride, const uint32_t *&argmaxMap) {
+                                           uint32_t &stride, const uint32_t *&argmaxMap, bool skipLogitCap) {
   const uint32_t T = tree.nNodes;
   if (T < 2u || T > 32u)
     throw sq::Error("glimmer_verify_forward_tree_zc: T=" + std::to_string(T) + " must be in [2, 32]");
   glimmer_forward_chunk(tree.toks, T, false, /*allLogits=*/true, /*advancePos=*/false,
-                        /*captureTaps=*/true, tree.depth, tree.mask);
+                        /*captureTaps=*/true, tree.depth, tree.mask, 0u, 0u, nullptr, 0ull, nullptr, 0ull, nullptr, 0ull, 0u, 0u, 0u, skipLogitCap);
   const uint8_t *baseB = static_cast<const uint8_t *>(glimmerVerifyLogits_.map);
   logitsMap = reinterpret_cast<const float *>(baseB);
   stride = glimmerHeadN_;

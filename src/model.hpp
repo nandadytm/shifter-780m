@@ -93,7 +93,7 @@ public:
   DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u);
   void glimmer_verify_forward_tree(const DraftTree &tree, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_forward_tree_zc(const DraftTree &tree, const float *&logitsMap,
-                                      uint32_t &stride, const uint32_t *&argmaxMap);
+                                      uint32_t &stride, const uint32_t *&argmaxMap, bool skipLogitCap = false);
   void glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32_t treeSize,
                                   const float *finalLogitsPtr);
   uint32_t spec_k() const { if (glimmerDflash_) return opt_.specK ? std::min<uint32_t>(opt_.specK, 15u) : 15u; return mtpEnabled_ ? opt_.specK : 0u; }
@@ -290,7 +290,7 @@ private:
                              const vk::Buffer *extOutBuf = nullptr, uint64_t extOutOff = 0ull,
                              const uint32_t *absPos = nullptr,
                              uint64_t lazyScoreOut = 0ull, uint32_t lazyScoreN = 0u, uint32_t lazyScoreTail = 0u,
-                             uint32_t tapTailN = 0u);
+                             uint32_t tapTailN = 0u, bool skipLogitCap = false);
   void glimmer_prefill_lazy(const std::vector<uint32_t> &ids);
   void glimmer_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);

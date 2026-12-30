@@ -25,6 +25,10 @@ struct GemvBPush {
   uint64_t trellis, a_rec, svh, out_;
   uint32_t K, N, aStrideB, outStride, outColOff, T;
 };
+struct Gemm16PPPush {
+  uint64_t trellis, a_rec, svh, y;
+  uint32_t K, N, T, aStrideB, yStride, yColOff;
+};
 struct GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
 struct GatherPush { uint64_t taps, out_; uint32_t rows, srcStrideRows, H, srcRowOff; };
 struct XQuantI8Push {
@@ -93,6 +97,8 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
     if (gpu_.info().cooperativeMatrix) {
       pipe_["gemm16_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(GemmPush), {b, 16u, 0u});
       pipe_["gemm16_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(GemmPush), {b, 16u, 1u});
+      pipe_["gemm16pp_" + std::to_string(b)]   = mk("glimmer_exl3_gemm16_pp", sizeof(Gemm16PPPush), {b, 0u});
+      pipe_["gemm16pp_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm16_pp", sizeof(Gemm16PPPush), {b, 1u});
       pipe_["gemm64_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(GemmPush), {b, 64u, 0u});
       pipe_["gemm64_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(GemmPush), {b, 64u, 1u});
     }
@@ -362,6 +368,11 @@ void GlimmerDFlash::gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uin
     GemvBPush bp{m.core, recAddr, m.svh, outAddr,
                  m.k, m.n, aStrideB, outStride, outColOff, T};
     gpu_.dispatch(pipe_.at(pfxb + bs), bp, m.n / 128u, 1u, 1u);
+  } else if (T >= 4u && T <= 16u && pipe_.count((outFp16 ? "gemm16pp_h_" : "gemm16pp_") + bs) &&
+             (std::getenv("ENGINE_GLIMMER_PP16") && std::getenv("ENGINE_GLIMMER_PP16")[0] == '1')) {
+    Gemm16PPPush gp{m.core, recAddr, m.svh, outAddr,
+                    m.k, m.n, T, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at((outFp16 ? "gemm16pp_h_" : "gemm16pp_") + bs), gp, m.n / 128u, 1u, 1u);
   } else if (T >= 4u && T <= 16u && pipe_.count(pfx16 + bs)) {
     GemmPush mp{m.core, recAddr, m.svh, outAddr,
                 scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,

@@ -26,8 +26,21 @@ uint decode_mul1_i8_byte(uint w) {
 
 // Unsigned [0..255] equivalent of decode_mul1_i8_byte (XOR packed uint with 0x80808080u to get signed int8).
 // Folds +3u into v_dot4_u32_u8 and eliminates per-byte -509 and & 0xFFu masks!
+uint mul1_hash16(uint w) {
+  return (w * 0xDCD12Du) + ((w * 0x83u) << 24u);
+}
+
+uint sh32(uint hi, uint lo, uint s) {
+  return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
+}
+
 uint decode_mul1_u8_byte(uint w) {
   uint p = mul1_hash(w);
+  return (dotPacked4x8EXT(p, 0x01010101u) + 3u) >> 2u;
+}
+
+uint decode_mul1_u8_byte16(uint w) {
+  uint p = mul1_hash16(w);
   return (dotPacked4x8EXT(p, 0x01010101u) + 3u) >> 2u;
 }
 

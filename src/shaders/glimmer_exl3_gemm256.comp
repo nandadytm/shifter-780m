@@ -29,10 +29,10 @@ shared float tokBias[TM];
 void store_i8_quads(uint buf, uint w0, uint w1, uint w2, uint w3,
                     uint w4, uint w5, uint w6, uint w7,
                     uint sg, uint lane, uint ktLocal) {
-  uint p01 = decode_mul1_u8_byte(w0) | (decode_mul1_u8_byte(w1) << 8u);
-  uint p23 = decode_mul1_u8_byte(w2) | (decode_mul1_u8_byte(w3) << 8u);
-  uint p45 = decode_mul1_u8_byte(w4) | (decode_mul1_u8_byte(w5) << 8u);
-  uint p67 = decode_mul1_u8_byte(w6) | (decode_mul1_u8_byte(w7) << 8u);
+  uint p01 = decode_mul1_u8_byte16(w0) | (decode_mul1_u8_byte16(w1) << 8u);
+  uint p23 = decode_mul1_u8_byte16(w2) | (decode_mul1_u8_byte16(w3) << 8u);
+  uint p45 = decode_mul1_u8_byte16(w4) | (decode_mul1_u8_byte16(w5) << 8u);
+  uint p67 = decode_mul1_u8_byte16(w6) | (decode_mul1_u8_byte16(w7) << 8u);
 
   uint q01 = subgroupShuffleXor(p01, 1u);
   uint q23 = subgroupShuffleXor(p23, 1u);
@@ -165,9 +165,9 @@ void main() {
       [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
         if (BITS == 25u || BITS == 35u) {
           uint a7 = subgroupShuffle(ntw[kti], kh_lo7), b7 = subgroupShuffle(ntw[kti], kh_hi7);
-          uint t7 = uint(((uint64_t(a7) << 32ul) | uint64_t(b7)) >> kh_s7);
+          uint t7 = sh32(a7, b7, kh_s7);
           uint a3 = subgroupShuffle(ntw[kti], kh_lo3), b3 = subgroupShuffle(ntw[kti], kh_hi3);
-          uint t3 = uint(((uint64_t(a3) << 32ul) | uint64_t(b3)) >> kh_s3);
+          uint t3 = sh32(a3, b3, kh_s3);
           if (BITS == 25u)
             store_i8_quads(curBuf, (t3>>8u)&0xFFFFu, (t3>>5u)&0xFFFFu, (t3>>3u)&0xFFFFu, t3&0xFFFFu,
                            (t7>>8u)&0xFFFFu, (t7>>5u)&0xFFFFu, (t7>>3u)&0xFFFFu, t7&0xFFFFu, sg, lane, kti);
@@ -176,7 +176,7 @@ void main() {
                            (t7>>11u)&0xFFFFu, (t7>>7u)&0xFFFFu, (t7>>4u)&0xFFFFu, t7&0xFFFFu, sg, lane, kti);
         } else if (BITS == 2u) {
           uint u0 = subgroupShuffle(ntw[kti], k2_i0), u1 = subgroupShuffle(ntw[kti], k2_i1);
-          uint lo = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k2_sh);
+          uint lo = sh32(u0, u1, k2_sh);
           store_i8_quads(curBuf, (lo>>14u)&0xFFFFu, (lo>>12u)&0xFFFFu, (lo>>10u)&0xFFFFu, (lo>>8u)&0xFFFFu,
                          (lo>>6u)&0xFFFFu, (lo>>4u)&0xFFFFu, (lo>>2u)&0xFFFFu, lo&0xFFFFu, sg, lane, kti);
         } else if (BITS == 4u) {

@@ -440,12 +440,12 @@ int serve_stdio(Model &m) {
                    {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
             continue;
           }
+          const uint32_t V = m.config().vocab;
+          const bool fastGreedy = (sp.temperature <= 0.f && sp.repetition == 1.0f && sp.presence == 0.f && !grammar);
           const float *logitsMap = nullptr;
           const uint32_t *argmaxMap = nullptr;
           uint32_t logitStride = 0;
-          m.glimmer_verify_forward_tree_zc(tree, logitsMap, logitStride, argmaxMap);
-          const uint32_t V = m.config().vocab;
-          const bool fastGreedy = (sp.temperature <= 0.f && sp.repetition == 1.0f && sp.presence == 0.f && !grammar);
+          m.glimmer_verify_forward_tree_zc(tree, logitsMap, logitStride, argmaxMap, fastGreedy);
           std::vector<float> rowBuf;
           if (!fastGreedy) rowBuf.resize(V);
 
@@ -466,7 +466,7 @@ int serve_stdio(Model &m) {
             }
             seen.insert(emit);
             if (stop.count(emit)) {
-              m.glimmer_verify_commit_tree(path, tree.nNodes, logitsMap + uint64_t(curNode) * logitStride);
+              m.glimmer_verify_commit_tree(path, tree.nNodes, fastGreedy ? nullptr : (logitsMap + uint64_t(curNode) * logitStride));
               outToks.push_back(emit);
               outConsumed.push_back(false);
               break;
@@ -492,7 +492,7 @@ int serve_stdio(Model &m) {
                 continue;
               }
             }
-            m.glimmer_verify_commit_tree(path, tree.nNodes, logitsMap + uint64_t(curNode) * logitStride);
+            m.glimmer_verify_commit_tree(path, tree.nNodes, fastGreedy ? nullptr : (logitsMap + uint64_t(curNode) * logitStride));
             pendingTok = emit;
             break;
           }
