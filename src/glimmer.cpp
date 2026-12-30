@@ -399,7 +399,7 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
     gpu_.dispatch(pipe_.at(pfx32 + bs), mp, N / 128u, 1u, 1u);
   } else if (!useRes && T >= 512u && uint64_t(K) * uint64_t(N) <= uint64_t(ck_.config().sharedFf) * uint64_t(ck_.config().hidden) &&
              pipe_.count("g_deq_i8_" + bs) && pipe_.count(outFp16 ? "g_prefill_i8_h" : "g_prefill_i8") &&
-             (!std::getenv("ENGINE_GLIMMER_DEQ_PREFILL") || std::getenv("ENGINE_GLIMMER_DEQ_PREFILL")[0] != '0')) {
+             (std::getenv("ENGINE_GLIMMER_DEQ_PREFILL") && std::getenv("ENGINE_GLIMMER_DEQ_PREFILL")[0] == '1')) {
     Exl3DeqPush dp{addr(w.core), scratch_.address + off_["deq_w"], K, N};
     gpu_.dispatch(pipe_.at("g_deq_i8_" + bs), dp, N / 128u, K / 64u, 1u);
     gpu_.barrier();
