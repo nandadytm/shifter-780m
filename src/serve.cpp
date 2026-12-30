@@ -431,7 +431,7 @@ int serve_stdio(Model &m) {
           uint32_t treeBudget = 16u;
           if (const char *etn = std::getenv("ENGINE_DFLASH_TREE_N"); etn && std::atoi(etn) >= 2)
             treeBudget = std::clamp<uint32_t>(uint32_t(std::atoi(etn)), 2u, 32u);
-          auto tree = m.glimmer_draft_tree(tok0, K, sp.temperature, treeBudget);
+          auto tree = m.glimmer_draft_tree(tok0, K, sp.temperature, treeBudget, &rng);
           if (tree.nNodes < 2u) {
             m.step(tok0);
             if (lookupOn) hist.append(tok0);
@@ -455,15 +455,110 @@ int serve_stdio(Model &m) {
           ToolGrammar::State gstCur = stAfter[0];
           uint32_t curNode = 0u, accepted = 0u;
 
+          std::uniform_real_distribution<double> u01(0.0, 1.0);
           while (true) {
             uint32_t emit = 0u;
-            if (fastGreedy) {
-              emit = argmaxMap[curNode];
-            } else {
+            int acceptedChild = -1;
+            ToolGrammar::State acceptedGst = gstCur;
+
+            if (tree.isStochastic && tree.nCand[curNode] > 0u) {
+              // Exact lossless Sequoia RRSw (Algorithm 1, NeurIPS 2024)
               std::memcpy(rowBuf.data(), logitsMap + uint64_t(curNode) * logitStride, size_t(V) * sizeof(float));
               auto allowV = allowAt(gstCur);
-              emit = sample(rowBuf, sp, rng, seen, ptr(allowV));
+              SparseDist pDist = sample_dist(rowBuf, {}, sp, seen, ptr(allowV));
+              if (pDist.items.empty()) pDist = sample_dist(rowBuf, {}, sp, seen);
+
+              // Collect ordered children of curNode (in the exact order sampled without replacement!)
+              int children[16];
+              uint32_t nCh = 0u;
+              if (outToks.size() < maxNew) {
+                for (uint32_t c = curNode + 1u; c < tree.nNodes && nCh < 16u; ++c) {
+                  if (tree.parent[c] == int8_t(curNode)) children[nCh++] = int(c);
+                }
+              }
+
+              uint32_t usedMask = 0u;
+              double remQ = 1.0;
+              bool rejectedAny = false;
+              for (uint32_t ci = 0u; ci < nCh; ++ci) {
+                uint32_t cNode = uint32_t(children[ci]);
+                uint32_t cTok = tree.toks[cNode];
+                uint32_t slot = tree.childSlot[cNode];
+                double q_i = (remQ > 1e-12) ? (double(tree.candQ[curNode][slot]) / remQ) : 0.0;
+                double p_i = 0.0;
+                for (const auto &kv : pDist.items) {
+                  if (kv.first == cTok) { p_i = kv.second; break; }
+                }
+                double r = u01(rng);
+                if (q_i > 0.0 && r * q_i < p_i) {
+                  if (stop.count(cTok)) {
+                    emit = cTok;
+                    acceptedChild = -1;
+                    break;
+                  }
+                  ToolGrammar::State nextGst = gstCur;
+                  if (!grammar || grammar->advance(nextGst, cTok)) {
+                    emit = cTok;
+                    acceptedChild = int(cNode);
+                    acceptedGst = std::move(nextGst);
+                    break;
+                  }
+                }
+                // Rejected: update exact residual target distribution p_next(x) = max(0, p(x) - q_curr(x)) / R
+                rejectedAny = true;
+                double invRemQ = (remQ > 1e-12) ? (1.0 / remQ) : 0.0;
+                double sumR = 0.0;
+                for (auto &kv : pDist.items) {
+                  double qk = 0.0;
+                  uint32_t tok = kv.first;
+                  for (uint32_t k = 0u; k < tree.nCand[curNode]; ++k) {
+                    if (!(usedMask & (1u << k)) && tree.candTok[curNode][k] == tok) {
+                      qk = double(tree.candQ[curNode][k]) * invRemQ;
+                      break;
+                    }
+                  }
+                  kv.second = std::max(0.0, kv.second - qk);
+                  sumR += kv.second;
+                }
+                if (sumR > 1e-12) {
+                  double invS = 1.0 / sumR;
+                  for (auto &kv : pDist.items) kv.second *= invS;
+                } else {
+                  // Residual mass is numerically zero; re-draw from unmodified pDist on fallback
+                  pDist = sample_dist(rowBuf, {}, sp, seen, ptr(allowV));
+                  if (pDist.items.empty()) pDist = sample_dist(rowBuf, {}, sp, seen);
+                }
+                usedMask |= (1u << slot);
+                remQ -= double(tree.candQ[curNode][slot]);
+              }
+              if (acceptedChild < 0 && emit == 0u && (nCh == 0u || rejectedAny)) {
+                emit = draw_dist(pDist, rng);
+              } else if (acceptedChild < 0 && emit == 0u) {
+                emit = draw_dist(pDist, rng);
+              }
+              (void)rejectedAny;
+            } else {
+              if (fastGreedy) {
+                emit = argmaxMap[curNode];
+              } else {
+                std::memcpy(rowBuf.data(), logitsMap + uint64_t(curNode) * logitStride, size_t(V) * sizeof(float));
+                auto allowV = allowAt(gstCur);
+                emit = sample(rowBuf, sp, rng, seen, ptr(allowV));
+              }
+              if (!stop.count(emit) && outToks.size() < maxNew) {
+                for (uint32_t c = curNode + 1u; c < tree.nNodes; ++c) {
+                  if (tree.parent[c] == int8_t(curNode) && tree.toks[c] == emit) {
+                    ToolGrammar::State nextGst = gstCur;
+                    if (!grammar || grammar->advance(nextGst, emit)) {
+                      acceptedChild = int(c);
+                      acceptedGst = std::move(nextGst);
+                    }
+                    break;
+                  }
+                }
+              }
             }
+
             seen.insert(emit);
             if (stop.count(emit)) {
               m.glimmer_verify_commit_tree(path, tree.nNodes, fastGreedy ? nullptr : (logitsMap + uint64_t(curNode) * logitStride));
@@ -471,26 +566,14 @@ int serve_stdio(Model &m) {
               outConsumed.push_back(false);
               break;
             }
-            int child = -1;
-            if (outToks.size() < maxNew) {
-              for (uint32_t c = curNode + 1u; c < tree.nNodes; ++c) {
-                if (tree.parent[c] == int8_t(curNode) && tree.toks[c] == emit) {
-                  child = int(c);
-                  break;
-                }
-              }
-            }
-            if (child >= 0) {
-              ToolGrammar::State nextGst = gstCur;
-              if (!grammar || grammar->advance(nextGst, emit)) {
-                ++accepted;
-                path.push_back(uint32_t(child));
-                outToks.push_back(emit);
-                outConsumed.push_back(true);
-                gstCur = std::move(nextGst);
-                curNode = uint32_t(child);
-                continue;
-              }
+            if (acceptedChild >= 0) {
+              ++accepted;
+              path.push_back(uint32_t(acceptedChild));
+              outToks.push_back(emit);
+              outConsumed.push_back(true);
+              gstCur = std::move(acceptedGst);
+              curNode = uint32_t(acceptedChild);
+              continue;
             }
             m.glimmer_verify_commit_tree(path, tree.nNodes, fastGreedy ? nullptr : (logitsMap + uint64_t(curNode) * logitStride));
             pendingTok = emit;

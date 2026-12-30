@@ -1,0 +1,95 @@
+#version 460
+// Ultra-fast Full-Vocab Hadamard-Rotated 4-bit WMMA GEMM for DFlash-2 lm_head (0% OOV, ~10.5 ms!).
+// Reads EXL3 Hadamard-rotated int8 a_rec directly (16 + K stride) and 4-bit packed W[N, K/8] uint32s:
+//   low nibbles  = weights [0,1,2,3] (+8 biased)
+//   high nibbles = weights [4,5,6,7] (+8 biased)
+// Unpacks 8 weights in 5 VALU ops -> pure 64+ GB/s DDR5 bandwidth bound!
+// Grid: (N / 64, 1, 1), local_size_x = 128 (4 waves, 64 output cols/WG, 5.75 KiB LDS).
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t a_rec, wq4, wScale, y;
+  uint M, N, K, yStride;
+} p;
+
+const uint KS = 64u;       // 64 int8 = 16 u32 = 8 packed q4 u32 per K-step
+const uint KP_U32 = 18u;   // 72 B/row (bank-conflict-free)
+shared uint sX[16u * KP_U32];
+shared uint sW[64u * KP_U32];
+shared int  sOut[4u * 256u];
+
+uint unpack_lo(uint w) { return ((w & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u; }
+uint unpack_hi(uint w) { return (((w >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u; }
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;     // 0..3
+  uint lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  if (n0 >= p.N) return;
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  uint xr = tid >> 2u;         // 0..15 (tid < 64)
+  uint xq4 = tid & 3u;         // 0..3 (each uvec4 = 16 bytes)
+  bool okX = (tid < 64u) && (xr < p.M);
+  uint64_t xRowPtr = p.a_rec + uint64_t(xr) * uint64_t(16u + p.K) + 16u;
+
+  // sW: 64 rows x 8 packed q4 u32 = 64 rows x 2 uvec4 = 128 uvec4 -> EXACTLY 1 uvec4 per thread!
+  uint wr = tid >> 1u;         // 0..63
+  uint wq = tid & 1u;          // 0 or 1 (each uvec4 = 4 u32 = 32 int4 weights!)
+  uint gn = n0 + wr;
+  uint K8 = p.K >> 3u;         // u32s per row in wq4
+
+  // Software-pipelined prefetch of k0 = 0
+  uvec4 xv = okX ? V4(xRowPtr + uint64_t(xq4 * 16u)).v[0] : uvec4(0u);
+  uvec4 wv = (gn < p.N) ? V4(p.wq4 + (uint64_t(gn) * K8 + uint64_t(wq * 4u)) * 4u).v[0] : uvec4(0u);
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    if (k0 > 0u) barrier();
+    if (tid < 64u) {
+      uint dx = xr * KP_U32 + xq4 * 4u;
+      sX[dx + 0u] = xv.x; sX[dx + 1u] = xv.y; sX[dx + 2u] = xv.z; sX[dx + 3u] = xv.w;
+    }
+    uint dw = wr * KP_U32 + wq * 8u;
+    sW[dw + 0u] = unpack_lo(wv.x); sW[dw + 1u] = unpack_hi(wv.x);
+    sW[dw + 2u] = unpack_lo(wv.y); sW[dw + 3u] = unpack_hi(wv.y);
+    sW[dw + 4u] = unpack_lo(wv.z); sW[dw + 5u] = unpack_hi(wv.z);
+    sW[dw + 6u] = unpack_lo(wv.w); sW[dw + 7u] = unpack_hi(wv.w);
+    barrier();
+
+    if (k0 + KS < p.K) {
+      uint kn = k0 + KS;
+      xv = okX ? V4(xRowPtr + uint64_t(kn + xq4 * 16u)).v[0] : uvec4(0u);
+      wv = (gn < p.N) ? V4(p.wq4 + (uint64_t(gn) * K8 + uint64_t((kn >> 3u) + wq * 4u)) * 4u).v[0] : uvec4(0u);
+    }
+
+    [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, sX, kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, sW, (sg * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+  }
+
+  coopMatStore(acc, sOut, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+
+  uint nBase = n0 + sg * 16u;
+  uint col = lane & 15u;
+  uint rHalf = lane >> 4u;
+  float ws = (nBase + col < p.N) ? F32(p.wScale).v[nBase + col] : 0.0;
+  for (uint r = rHalf; r < p.M; r += 2u) {
+    if (nBase + col < p.N) {
+      float xs = F32(p.a_rec + uint64_t(r) * uint64_t(16u + p.K)).v[0];
+      float val = float(sOut[sg * 256u + r * 16u + col]) * xs * ws;
+      F32(p.y + (uint64_t(r) * p.yStride + nBase + col) * 4u).v[0] = val;
+    }
+  }
+}

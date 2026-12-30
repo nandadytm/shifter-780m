@@ -90,7 +90,7 @@ public:
   bool dspark_enabled() const { return dspark_ != nullptr; }
   bool dflash_enabled() const { return glimmerDflash_ != nullptr; }
   std::vector<uint32_t> glimmer_draft_block(uint32_t anchorTok, uint32_t K);
-  DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u);
+  DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u, std::mt19937_64 *rng = nullptr);
   void glimmer_verify_forward_tree(const DraftTree &tree, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_forward_tree_zc(const DraftTree &tree, const float *&logitsMap,
                                       uint32_t &stride, const uint32_t *&argmaxMap, bool skipLogitCap = false);

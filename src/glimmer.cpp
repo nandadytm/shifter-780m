@@ -767,12 +767,12 @@ std::vector<uint32_t> Model::glimmer_draft_block(uint32_t anchorTok, uint32_t K)
   return glimmerDflash_->draft_block(anchorTok, pos_, K);
 }
 
-DraftTree Model::glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget) {
+DraftTree Model::glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature, uint32_t treeBudget, std::mt19937_64 *rng) {
   if (!glimmerDflash_) {
     DraftTree t{}; t.nNodes = 1; t.toks[0] = anchorTok; t.parent[0] = -1; t.mask[0] = 1;
     return t;
   }
-  return glimmerDflash_->draft_tree(anchorTok, pos_, maxDraft, temperature, treeBudget);
+  return glimmerDflash_->draft_tree(anchorTok, pos_, maxDraft, temperature, treeBudget, rng);
 }
 
 void Model::glimmer_verify_forward_tree_zc(const DraftTree &tree, const float *&logitsMap,

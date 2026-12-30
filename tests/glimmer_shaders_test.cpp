@@ -801,6 +801,63 @@ int main() {
     }
     std::printf("Glimmer EXL3 GEMM16_PP (all 7 bitrates, T=11 & T=16, ping-pong LDS + reg-only 5/6b): BIT-EXACT MATCH\n");
   }
+  // Test glimmer_dflash_q4gemm (M=16, N=256, K=512) vs CPU reference
+  {
+    std::mt19937 rng(4444);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const uint32_t M = 16u, N = 256u, K = 512u, K8 = K / 8u, aStrideB = 16u + K;
+    std::vector<uint8_t> rec(size_t(M) * aStrideB, 0);
+    std::vector<float> xSc(M);
+    std::vector<int8_t> Xq(size_t(M) * K);
+    for (uint32_t m = 0; m < M; ++m) {
+      xSc[m] = 0.02f + 0.01f * float(m & 3u);
+      std::memcpy(&rec[m * aStrideB], &xSc[m], 4);
+      for (uint32_t k = 0; k < K; ++k) {
+        int q = int(rng() % 201u) - 100;
+        Xq[m * K + k] = int8_t(q);
+        rec[m * aStrideB + 16 + k] = uint8_t(q);
+      }
+    }
+    std::vector<uint32_t> Wq4(size_t(N) * K8, 0u);
+    std::vector<int8_t> Wref(size_t(N) * K);
+    std::vector<float> wSc(N);
+    for (uint32_t n = 0; n < N; ++n) {
+      wSc[n] = 0.05f + 0.01f * float(n & 7u);
+      for (uint32_t g = 0; g < K8; ++g) {
+        uint32_t word = 0u;
+        for (uint32_t j = 0; j < 4u; ++j) {
+          int q0 = int(rng() % 15u) - 7;
+          int q1 = int(rng() % 15u) - 7;
+          Wref[n * K + g * 8u + j] = int8_t(q0);
+          Wref[n * K + g * 8u + 4u + j] = int8_t(q1);
+          word |= uint32_t(q0 + 8) << (j * 8u);
+          word |= uint32_t(q1 + 8) << (j * 8u + 4u);
+        }
+        Wq4[n * K8 + g] = word;
+      }
+    }
+    auto bRec = gpu.alloc(rec.size(), "rec"), bW = gpu.alloc(Wq4.size()*4, "wq4"), bWs = gpu.alloc(N*4, "ws"), bY = gpu.alloc(M*N*4, "y");
+    gpu.upload(bRec, 0, rec.data(), rec.size()); gpu.upload(bW, 0, Wq4.data(), Wq4.size()*4); gpu.upload(bWs, 0, wSc.data(), N*4);
+    struct Q4P { uint64_t a_rec, wq4, ws, y; uint32_t M, N, K, yStride; };
+    auto pQ4 = gpu.pipeline(spv / "glimmer_dflash_q4gemm.spv", sizeof(Q4P));
+    gpu.begin();
+    Q4P qp{bRec.address, bW.address, bWs.address, bY.address, M, N, K, N};
+    gpu.dispatch(pQ4, qp, N / 64u, 1, 1);
+    gpu.submit_wait();
+    std::vector<float> got(M * N);
+    gpu.download(bY, 0, got.data(), got.size()*4);
+    double maxE = 0.0;
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t n = 0; n < N; ++n) {
+        int acc = 0;
+        for (uint32_t k = 0; k < K; ++k) acc += int(Xq[m*K+k]) * int(Wref[n*K+k]);
+        double ref = double(acc) * double(xSc[m]) * double(wSc[n]);
+        maxE = std::max(maxE, std::fabs(double(got[m*N+n]) - ref));
+      }
+    std::printf("DFlash Q4 WMMA (16x256x512): maxAbsErr=%.7f\n", maxE);
+    assert(maxE < 1e-4);
+    gpu.free(bRec); gpu.free(bW); gpu.free(bWs); gpu.free(bY);
+  }
   std::printf("PASS glimmer_shaders_test\n");
   return 0;
 }

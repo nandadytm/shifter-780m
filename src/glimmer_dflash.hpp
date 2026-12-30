@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <random>
 #include <vector>
 
 namespace eng {
@@ -17,6 +18,12 @@ struct DraftTree {
   int8_t   parent[32] = {};  // parent[0] = -1, 0 <= parent[i] < i
   uint8_t  depth[32] = {};   // depth[0] = 0
   uint32_t mask[32] = {};    // bit j set iff node j is ancestor of i or j == i
+  // Sequoia RRSw metadata (populated when isStochastic == true for T > 0)
+  bool     isStochastic = false;
+  uint8_t  childSlot[32] = {};     // slot in parent's top-16 candidates
+  uint32_t candTok[32][16] = {};   // top-16 candidate token IDs per node
+  float    candQ[32][16] = {};     // calibrated draft probs summing to 1.0 over top-16
+  uint8_t  nCand[32] = {};         // number of valid candidates (<= 16)
 };
 
 class GlimmerDFlash {
@@ -36,7 +43,7 @@ public:
   void record_append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
                           uint32_t nRows, uint32_t pos0);
   std::vector<uint32_t> draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K);
-  DraftTree draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u);
+  DraftTree draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature, uint32_t treeBudget = 32u, std::mt19937_64 *rng = nullptr);
 
 private:
   struct Exl3Mat {
@@ -76,6 +83,9 @@ private:
   vk::Buffer kpI8_;
   // Optional FR-Spec frequency-ranked INT8 drafter lm_head shortlist
   vk::Buffer frHead_;
+  vk::Buffer q4Head_;
+  uint64_t q4WAddr_ = 0, q4SAddr_ = 0;
+  uint32_t q4N_ = 0;
   uint64_t frWqAddr_ = 0, frWsAddr_ = 0;
   uint32_t frN_ = 0;
   std::vector<uint32_t> frIds_;

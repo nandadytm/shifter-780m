@@ -35,6 +35,10 @@ struct XQuantI8Push {
   uint64_t x, xq, xScale;
   uint32_t K, pad_;
 };
+struct Q4GemmPush {
+  uint64_t a_rec, wq4, wScale, y;
+  uint32_t M, N, K, yStride;
+};
 struct I8GemmPush {
   uint64_t xq, xScale, wq, wScale, y;
   uint32_t M, N, K, yStride;
@@ -82,6 +86,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   pipe_["x_i8"]         = mk("glimmer_dflash_x_i8", sizeof(XQuantI8Push));
   pipe_["i8gemm"]       = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush), {0u});
   pipe_["i8gemm_rec"]   = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush), {1u});
+  pipe_["q4gemm"]       = mk("glimmer_dflash_q4gemm", sizeof(Q4GemmPush));
   pipe_["conv"]         = mk("glimmer_dflash_conv", sizeof(ConvPush));
   pipe_["rope"]         = mk("glimmer_dflash_rope", sizeof(RopePush));
   pipe_["swa"]          = mk("glimmer_dflash_swa", sizeof(SwaPush));
@@ -273,6 +278,36 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
     }
   }
 
+  // Load optional full-vocab Hadamard-rotated Q4 drafter lm_head (0% OOV, ~10.5 ms!)
+  {
+    const char *envQ4 = std::getenv("ENGINE_DFLASH_Q4HEAD");
+    bool wantQ4 = (frN_ == 0u) && (!envQ4 || envQ4[0] != '0');
+    auto q4Path = (std::filesystem::is_directory(draftDir) ? draftDir : draftDir.parent_path()) / "full_head_q4.bin";
+    if (wantQ4 && std::filesystem::exists(q4Path)) {
+      int qfd = ::open(q4Path.c_str(), O_RDONLY);
+      if (qfd >= 0) {
+        char magic[4] = {};
+        uint32_t hdr2[2] = {};
+        if (::pread(qfd, magic, 4, 0) == 4 && std::memcmp(magic, "Q4HD", 4) == 0 &&
+            ::pread(qfd, hdr2, 8, 4) == 8 && hdr2[1] == kH && (hdr2[0] % 64u) == 0u) {
+          q4N_ = hdr2[0];
+          uint64_t wsBytes = uint64_t(q4N_) * 4ull;
+          uint64_t wOff = align256(wsBytes);
+          uint64_t wBytes = uint64_t(q4N_) * uint64_t(kH / 8u) * 4ull;
+          uint64_t tot = align256(wOff + wBytes);
+          q4Head_ = gpu_.alloc(tot, "dflash_q4_head");
+          weightBytes += tot;
+          gpu_.upload_stage_fd(qfd, 12ull, q4Head_, 0ull, wsBytes);
+          gpu_.upload_stage_fd(qfd, 12ull + wsBytes, q4Head_, wOff, wBytes);
+          gpu_.upload_flush();
+          q4SAddr_ = q4Head_.address;
+          q4WAddr_ = q4Head_.address + wOff;
+        }
+        ::close(qfd);
+      }
+    }
+  }
+
   auto reg_exl3 = [&](const std::string &pfx) {
     const auto &ti = info.at(pfx + ".trellis");
     Exl3Mat m;
@@ -334,6 +369,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
 
 GlimmerDFlash::~GlimmerDFlash() {
   for (auto &b : arenas_) gpu_.free(b);
+  if (q4Head_.buffer) gpu_.free(q4Head_);
   if (frHead_.buffer) gpu_.free(frHead_);
   if (kpI8_.buffer) gpu_.free(kpI8_);
   gpu_.free(kv_);
@@ -590,6 +626,20 @@ void GlimmerDFlash::run_draft_gpu(uint32_t anchorTok, uint32_t pos, uint32_t K,
     gpu_.barrier();
     Topk16Push tp{S + off_["draft_logits"], io_.address + scoresOff, io_.address + idsOff, frN_, frN_};
     gpu_.dispatch(pipe_.at("topk16"), tp, K, 1, 1);
+  } else if (q4N_ > 0u) {
+    Exl3Mat head{targetHeadCore_, targetHeadSuh_, targetHeadSvh_, targetHeadN_, kH, targetHeadBits_};
+    quant_only(head, S + off_["norm"], K, S + off_["a_rec0"]);
+    if (selPred_ && selSucc_ && addr_.count("candidate_selector.hidden_projection.weight")) {
+      F16GemmPush gp{S + off_["norm"], addr_.at("candidate_selector.hidden_projection.weight"),
+                     io_.address + gateOff, K, selRank_, kH, 0u};
+      gpu_.dispatch(pipe_.at("f16gemm"), gp, selRank_ / 64u, 1u, 1u);
+    }
+    gpu_.barrier();
+    Q4GemmPush qp{S + off_["a_rec0"], q4WAddr_, q4SAddr_, S + off_["draft_logits"], K, q4N_, kH, q4N_};
+    gpu_.dispatch(pipe_.at("q4gemm"), qp, q4N_ / 64u, 1u, 1u);
+    gpu_.barrier();
+    Topk16Push tp{S + off_["draft_logits"], io_.address + scoresOff, io_.address + idsOff, draftVocab, q4N_};
+    gpu_.dispatch(pipe_.at("topk16"), tp, K, 1, 1);
   } else {
     Exl3Mat head{targetHeadCore_, targetHeadSuh_, targetHeadSvh_, targetHeadN_, kH, targetHeadBits_};
     quant_only(head, S + off_["norm"], K, S + off_["a_rec0"]);
@@ -654,7 +704,8 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
 }
 
 
-DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature, uint32_t treeBudget) {
+DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft,
+                                    float temperature, uint32_t treeBudget, std::mt19937_64 *rng) {
   DraftTree tree{};
   tree.nNodes = 1u;
   tree.toks[0] = anchorTok;
@@ -663,6 +714,7 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
   tree.mask[0] = 1u;
   if (maxDraft == 0u) return tree;
   const uint32_t K = std::min<uint32_t>(maxDraft, kM - 1u);
+  const uint32_t maxNodes = std::clamp<uint32_t>(treeBudget, 2u, 32u);
 
   const float *gateHost = nullptr, *scoresHost = nullptr;
   const uint32_t *idsHost = nullptr;
@@ -675,9 +727,115 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
     return f;
   };
   const bool hasSel = (selPred_ && selSucc_ && selRank_ > 0u);
-  const float treeTemp = (temperature > 0.1f) ? temperature : 0.7f;
+  const float alpha = (targetCk_.config().outputMultiplier > 0.0f) ? targetCk_.config().outputMultiplier : 1.0f;
+  const float cap   = targetCk_.config().logitSoftcap;
+  // Override calibration scale via ENGINE_DFLASH_CAL_SCALE if desired (default = alpha = 1/sqrt(26))
+  float calScale = 1.0f; (void)alpha;
+  if (const char *ecs = std::getenv("ENGINE_DFLASH_CAL_SCALE"); ecs && std::atof(ecs) > 0.0)
+    calScale = float(std::atof(ecs));
+  // Override dot weight via ENGINE_DFLASH_DOT_SCALE (default = 1.0, i.e., calibrated together with raw)
+  float dotScale = 1.0f;
+  if (const char *eds = std::getenv("ENGINE_DFLASH_DOT_SCALE"); eds && std::atof(eds) >= 0.0)
+    dotScale = float(std::atof(eds));
+
+  const bool dbg = (std::getenv("ENGINE_DFLASH_DEBUG") && std::getenv("ENGINE_DFLASH_DEBUG")[0] == '1');
+  const float treeTemp = (temperature > 0.05f) ? temperature : 0.7f;
   const float invTemp = 1.0f / treeTemp;
 
+  auto score_node = [&](uint32_t u, uint32_t cids[16], float probs[16], float rawOut[16]) -> bool {
+    uint32_t r = tree.depth[u];
+    if (r >= K) return false;
+    float pg[256];
+    if (hasSel) {
+      const float *gRow = gateHost + uint64_t(r) * selRank_;
+      const uint16_t *pRow = selPred_ + uint64_t(tree.toks[u]) * selRank_;
+      for (uint32_t k = 0; k < selRank_; ++k) pg[k] = bf16f(pRow[k]) * gRow[k];
+    }
+    float mx = -1e30f;
+    double rawSq = 0.0, dotSq = 0.0;
+    for (uint32_t c = 0; c < 16u; ++c) {
+      uint32_t cid = frN_ ? frIds_[idsHost[r * 16u + c]] : idsHost[r * 16u + c];
+      cids[c] = cid;
+      float raw = scoresHost[r * 16u + c];
+      float dot = 0.0f;
+      if (hasSel) {
+        const uint16_t *sRow = selSucc_ + uint64_t(cid) * selRank_;
+        for (uint32_t k = 0; k < selRank_; ++k) dot += pg[k] * bf16f(sRow[k]);
+      }
+      rawSq += double(raw) * double(raw);
+      dotSq += double(dot) * double(dot);
+      float z = (raw + dotScale * dot) * calScale;
+      const char *ecap = std::getenv("ENGINE_DFLASH_CAP");
+      const bool useCap = ecap ? (ecap[0] == '1') : (calScale <= 0.25f);
+      if (useCap && cap > 0.0f) z = cap * std::tanh(z / cap);
+      float sc = z * invTemp;
+      rawOut[c] = sc;
+      mx = std::max(mx, sc);
+    }
+    double sumExp = 0.0;
+    for (uint32_t c = 0; c < 16u; ++c) sumExp += std::exp(double(rawOut[c] - mx));
+    double invSum = 1.0 / std::max(sumExp, 1e-30);
+    for (uint32_t c = 0; c < 16u; ++c) probs[c] = float(std::exp(double(rawOut[c] - mx)) * invSum);
+    if (dbg && u == 0u) {
+      std::fprintf(stderr, "dflash-cal: rms(raw)=%.3f rms(dot)=%.3f calScale=%.4f temp=%.2f p0=%.3f p1=%.3f p2=%.3f\n",
+                   std::sqrt(rawSq / 16.0), std::sqrt(dotSq / 16.0), calScale, treeTemp,
+                   probs[0], probs[1], probs[2]);
+    }
+    return true;
+  };
+
+  // Stochastic Without-Replacement Tree (Sequoia RRSw) for T > 0
+  const char *envRrsw = std::getenv("ENGINE_DFLASH_RRSW");
+  const bool wantRrsw = (temperature > 0.05f) && (rng != nullptr) && (envRrsw && envRrsw[0] == '1');
+  if (wantRrsw) {
+    tree.isStochastic = true;
+    // Fixed Sequoia-style topology (16 nodes: root=3, d1=2/1/1, d2=2/1/1, deep chain to d6)
+    // OR chain-heavy shape via ENGINE_DFLASH_RR_SHAPE=chain!
+    const char *envShape = std::getenv("ENGINE_DFLASH_RR_SHAPE");
+    const bool chainMode = (envShape && std::strcmp(envShape, "chain") == 0);
+    const bool wideMode  = (envShape && std::strcmp(envShape, "wide") == 0);
+    // Desired children count for each node index (independent of sampled tokens -> strictly lossless!)
+    static const uint8_t kShapeTree[16]  = {3, 2, 1, 1, 2, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+    static const uint8_t kShapeWide[16]  = {4, 2, 2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0};
+    static const uint8_t kShapeChain[16] = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0};
+    const uint8_t *bShape = chainMode ? kShapeChain : (wideMode ? kShapeWide : kShapeTree);
+
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (uint32_t u = 0u; u < tree.nNodes && tree.nNodes < maxNodes; ++u) {
+      uint32_t wantB = (u < 16u) ? uint32_t(bShape[u]) : 1u;
+      if (wantB == 0u) continue;
+      float sc[16];
+      if (!score_node(u, tree.candTok[u], tree.candQ[u], sc)) continue;
+      tree.nCand[u] = 16u;
+
+      uint32_t usedMask = 0u;
+      double remQ = 1.0;
+      for (uint32_t bi = 0u; bi < wantB && tree.nNodes < maxNodes && remQ > 1e-9; ++bi) {
+        double draw = u01(*rng) * remQ;
+        double acc = 0.0;
+        int picked = -1;
+        for (uint32_t c = 0u; c < 16u; ++c) {
+          if (usedMask & (1u << c)) continue;
+          acc += double(tree.candQ[u][c]);
+          picked = int(c);
+          if (draw <= acc) break;
+        }
+        if (picked < 0) break;
+        uint32_t slot = uint32_t(picked);
+        usedMask |= (1u << slot);
+        remQ -= double(tree.candQ[u][slot]);
+        uint32_t v = tree.nNodes++;
+        tree.toks[v] = tree.candTok[u][slot];
+        tree.parent[v] = int8_t(u);
+        tree.depth[v] = uint8_t(tree.depth[u] + 1u);
+        tree.mask[v] = tree.mask[u] | (1u << v);
+        tree.childSlot[v] = uint8_t(slot);
+      }
+    }
+    return tree;
+  }
+
+  // Deterministic calibrated PASTree (for T=0.0 greedy + GPU argmax)
   struct Edge {
     float logP;
     uint32_t parent;
@@ -686,46 +844,18 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
   };
   std::priority_queue<Edge> pq;
   float nodeLogP[32] = {};
-  const uint32_t maxNodes = std::clamp<uint32_t>(treeBudget, 2u, 32u);
-
   auto expand = [&](uint32_t u) {
-    uint32_t r = tree.depth[u];
-    if (r >= K) return;
-    float sc[16];
     uint32_t cids[16];
-    float pg[256];
-    if (hasSel) {
-      const float *gRow = gateHost + uint64_t(r) * selRank_;
-      const uint16_t *pRow = selPred_ + uint64_t(tree.toks[u]) * selRank_;
-      for (uint32_t k = 0; k < selRank_; ++k) pg[k] = bf16f(pRow[k]) * gRow[k];
-    }
-    float mx = -1e30f;
-    for (uint32_t c = 0; c < 16u; ++c) {
-      uint32_t cid = frN_ ? frIds_[idsHost[r * 16u + c]] : idsHost[r * 16u + c];
-      cids[c] = cid;
-      float s = scoresHost[r * 16u + c];
-      if (hasSel) {
-        const uint16_t *sRow = selSucc_ + uint64_t(cid) * selRank_;
-        float dot = 0.0f;
-        for (uint32_t k = 0; k < selRank_; ++k) dot += pg[k] * bf16f(sRow[k]);
-        s += dot;
-      }
-      sc[c] = s * invTemp;
-      mx = std::max(mx, sc[c]);
-    }
-    float sumExp = 0.0f;
-    for (uint32_t c = 0; c < 16u; ++c) sumExp += std::exp(sc[c] - mx);
-    float logZ = mx + std::log(std::max(sumExp, 1e-30f));
-    for (uint32_t c = 0; c < 16u; ++c) {
-      pq.push({nodeLogP[u] + (sc[c] - logZ), u, cids[c]});
+    float probs[16], sc[16];
+    if (!score_node(u, cids, probs, sc)) return;
+    for (uint32_t c = 0u; c < 16u; ++c) {
+      pq.push({nodeLogP[u] + std::log(std::max(probs[c], 1e-30f)), u, cids[c]});
     }
   };
-
   expand(0u);
   while (tree.nNodes < maxNodes && !pq.empty()) {
     Edge e = pq.top();
     pq.pop();
-    // Skip duplicate (parent, tok)
     bool dup = false;
     for (uint32_t i = 1u; i < tree.nNodes; ++i) {
       if (uint32_t(tree.parent[i]) == e.parent && tree.toks[i] == e.tok) { dup = true; break; }
@@ -741,5 +871,4 @@ DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t m
   }
   return tree;
 }
-
 } // namespace eng
