@@ -14,7 +14,8 @@ const float MUL1_I8_SCALE = 4.0 * 0.00676727294921875;
 const float MUL1_I8_BIAS = 0.231689453125 * 0.00676727294921875;
 
 uint mul1_hash(uint w) {
-  return (w & 0xFFFFu) * 0x83DCD12Du;
+  uint su = w & 0xFFFFu;
+  return (su * 0xDCD12Du) + ((su * 0x83u) << 24u);
 }
 
 uint decode_mul1_i8_byte(uint w) {
