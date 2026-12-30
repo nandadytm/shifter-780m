@@ -119,17 +119,38 @@ class MultiSlotScheduler:
                 if self._stop:
                     return
 
-                # 1. Admit queued jobs into free slots
+                # 1. Admit queued jobs into free slots if the shared dynamic KV pool fits
+                def _need_pages(job):
+                    # Reserve prompt + currently consumed tokens (never block on open-ended max_tokens == capacity).
+                    used_tok = max(job.prompt_len, job.prefill_idx + job.generated)
+                    return min(self._pages_total, (max(1, used_tok) + 511) // 512)
+
                 for s in range(self.num_slots):
-                    if self._slots[s] is None and self._pending:
-                        j = self._pending.popleft()
-                        if j.cancelled:
-                            j.q.put(("done", "stop"))
-                            continue
-                        self._task_seq += 1
-                        j.task_id = self._task_seq
-                        j.slot = s
-                        self._slots[s] = j
+                    if self._slots[s] is not None or not self._pending:
+                        continue
+                    while self._pending and self._pending[0].cancelled:
+                        cj = self._pending.popleft()
+                        cj.q.put(("done", "stop"))
+                    if not self._pending:
+                        break
+                    cand = self._pending[0]
+                    prompt_pages = (max(1, cand.prompt_len) + 511) // 512
+                    if prompt_pages > self._pages_total:
+                        self._pending.popleft()
+                        cand.q.put(("error", ValueError(
+                            f"prompt requires {prompt_pages} pages, exceeds pool ({self._pages_total})")))
+                        continue
+                    active_count = sum(1 for a in self._slots if a is not None)
+                    reserved = sum(_need_pages(a) for a in self._slots if a is not None)
+                    need = _need_pages(cand)
+                    if active_count > 0 and reserved + need > self._pages_total:
+                        # Defer admission cleanly until active slot(s) free pages (no mid-prefill OOM).
+                        break
+                    j = self._pending.popleft()
+                    self._task_seq += 1
+                    j.task_id = self._task_seq
+                    j.slot = s
+                    self._slots[s] = j
 
                 # 2. Drop cancelled active jobs before launching GPU work
                 cancelled = [(s, self._slots[s]) for s in range(self.num_slots)
