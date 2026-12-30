@@ -114,6 +114,7 @@ public:
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
+  bool is_glimmer() const { return isGlimmer_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
@@ -261,6 +262,15 @@ private:
   void qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                bool useShortlist, bool gpuArgmax);
   std::vector<float> qwen4_step(uint32_t token, int stopAfter);
+  // ---- Muse-Glimmer 1.5 dense EXL3, see glimmer.cpp
+  void glimmer_init(const std::filesystem::path &spv);
+  void glimmer_upload_weights();
+  void glimmer_reset();
+  void glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
+                      uint32_t outStride, uint32_t outColOff = 0, bool swiglu = false, uint32_t inStride = 0);
+  void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits);
+  std::vector<float> glimmer_step(uint32_t token, int stopAfter);
+  void glimmer_prefill(const std::vector<uint32_t> &ids);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);
@@ -309,6 +319,10 @@ private:
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
+  bool isGlimmer_ = false;
+  uint32_t glimmerHeadN_ = 0;
+  uint32_t glimmerSwaLayers_ = 0, glimmerFullLayers_ = 0;
+  std::vector<uint32_t> glimmerKvIdx_;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

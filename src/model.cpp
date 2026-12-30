@@ -77,11 +77,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     qwen4_init(spv);
     return;
   }
-  if (c.modelType == "muse_glimmer_text") {
-    throw sq::Error("muse_glimmer_text checkpoint loaded (" + std::to_string(c.layers) +
-                    " layers, hidden=" + std::to_string(c.hidden) +
-                    ", vocab=" + std::to_string(c.vocab) +
-                    "); Glimmer GPU runner is not yet implemented (Phase 2)");
+  isGlimmer_ = (c.modelType == "muse_glimmer_text");
+  if (isGlimmer_) {
+    glimmer_init(spv);
+    return;
   }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
@@ -600,6 +599,10 @@ uint64_t Model::kv_bytes_per_position() const {
 void Model::reset() {
   if (isQwen4_) {
     qwen4_reset();
+    return;
+  }
+  if (isGlimmer_) {
+    glimmer_reset();
     return;
   }
   pos_ = 0;
@@ -1578,6 +1581,8 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     return inkling_step(token, stopAfter);
   if (isQwen4_)
     return qwen4_step(token, stopAfter);
+  if (isGlimmer_)
+    return glimmer_step(token, stopAfter);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");

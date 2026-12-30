@@ -1,0 +1,70 @@
+#version 460
+// Muse-Glimmer split-K online-softmax attention (hd=128, FP16 KV cache, SWA or Global).
+// One wave32 per workgroup handles 1 (qHead, t, split): each lane holds 4 dims (d = lane + 32*j).
+// Grid: (nSplits, nh, T), local_size_x = 32.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 32) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIn, kcache, vcache, partOut, partML;
+  uint nh, nkv, pos0, kvStride, swaWindow, nSplits;
+  float scale; // 1 / sqrt(128) = 0.08838834764831845
+} p;
+
+void main() {
+  uint sp = gl_WorkGroupID.x;
+  uint h  = gl_WorkGroupID.y;
+  uint t  = gl_WorkGroupID.z;
+  uint lane = gl_LocalInvocationID.x;
+
+  uint pos = p.pos0 + t;
+  uint kStart = (p.swaWindow > 0u && pos + 1u > p.swaWindow) ? (pos + 1u - p.swaWindow) : 0u;
+  uint kEnd = pos + 1u;
+  uint kLen = kEnd - kStart;
+
+  uint chunk = (kLen + p.nSplits - 1u) / p.nSplits;
+  uint s0 = kStart + sp * chunk;
+  uint s1 = min(kEnd, s0 + chunk);
+
+  uint kvh = h / (p.nh / p.nkv);
+  uint64_t qBase = p.qIn + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u;
+  float q[4];
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) q[j] = F32(qBase).v[lane + j * 32u];
+
+  float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  float m = -3.402823466e38;
+  float l = 0.0;
+
+  uint64_t kcHead = p.kcache + uint64_t(kvh) * p.kvStride * 256u;
+  uint64_t vcHead = p.vcache + uint64_t(kvh) * p.kvStride * 256u;
+
+  for (uint kp = s0; kp < s1; ++kp) {
+    uint slot = (p.swaWindow > 0u) ? (kp % p.swaWindow) : kp;
+    uint64_t kPtr = kcHead + uint64_t(slot) * 256u;
+    uint64_t vPtr = vcHead + uint64_t(slot) * 256u;
+    float dotp = 0.0;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      dotp += q[j] * float(F16(kPtr).v[lane + j * 32u]);
+    }
+    dotp = subgroupAdd(dotp) * p.scale;
+    float mNew = max(m, dotp);
+    float a = (l > 0.0) ? exp(m - mNew) : 0.0;
+    float b = exp(dotp - mNew);
+    m = mNew;
+    l = l * a + b;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      acc[j] = acc[j] * a + float(F16(vPtr).v[lane + j * 32u]) * b;
+    }
+  }
+
+  uint partIdx = (t * p.nh + h) * p.nSplits + sp;
+  if (lane == 0u) {
+    F32(p.partML).v[partIdx * 2u + 0u] = m;
+    F32(p.partML).v[partIdx * 2u + 1u] = l;
+  }
+  uint64_t outPtr = p.partOut + uint64_t(partIdx) * 512u;
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    F32(outPtr).v[lane + j * 32u] = acc[j];
+  }
+}

@@ -1,0 +1,45 @@
+#version 460
+// Merge split-K partials and multiply by sigmoid(attnGate).
+// Grid: (nh, T, 1), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t partOut, partML, attnGate, out_;
+  uint nh, nSplits;
+} p;
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+
+  uint baseIdx = (t * p.nh + h) * p.nSplits;
+  float mMax = -3.402823466e38;
+  for (uint sp = 0u; sp < p.nSplits; ++sp) {
+    float l = F32(p.partML).v[(baseIdx + sp) * 2u + 1u];
+    if (l > 0.0) {
+      float m = F32(p.partML).v[(baseIdx + sp) * 2u + 0u];
+      mMax = max(mMax, m);
+    }
+  }
+
+  float acc = 0.0;
+  float lTot = 0.0;
+  for (uint sp = 0u; sp < p.nSplits; ++sp) {
+    float l = F32(p.partML).v[(baseIdx + sp) * 2u + 1u];
+    if (l > 0.0) {
+      float m = F32(p.partML).v[(baseIdx + sp) * 2u + 0u];
+      float w = exp(m - mMax);
+      lTot += l * w;
+      acc += F32(p.partOut + uint64_t(baseIdx + sp) * 512u).v[d] * w;
+    }
+  }
+  float val = (lTot > 0.0) ? (acc / lTot) : 0.0;
+  uint outIdx = t * (p.nh * 128u) + h * 128u + d;
+  if (p.attnGate != uint64_t(0)) {
+    float g = F32(p.attnGate).v[outIdx];
+    val *= 1.0 / (1.0 + exp(-g));
+  }
+  F32(p.out_).v[outIdx] = val;
+}

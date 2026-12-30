@@ -1,0 +1,74 @@
+#version 460
+// Muse-Glimmer attention prep (hd=128):
+//   h in [0, nh)            : Q = rms_norm(qIn, eps) * qkScale -> split-half RoPE (if ropeTheta > 0) -> qOut (FP32)
+//   h in [nh, nh+nkv)       : K = rms_norm(kIn, eps)           -> split-half RoPE (if ropeTheta > 0) -> kcache (FP16)
+//   h in [nh+nkv, nh+2*nkv) : V = vIn -> vcache (FP16)
+// Grid: (nh + 2*nkv, T, 1), local_size_x = 128.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIn, kIn, vIn, qOut, kcache, vcache;
+  uint nh, nkv, pos0, kvStride, swaWindow;
+  float eps, qkScale, ropeTheta;
+} p;
+
+shared float s_vals[128];
+shared float s_red[4];
+
+float block_sum(float v) {
+  v = subgroupAdd(v);
+  if (subgroupElect()) s_red[gl_SubgroupID] = v;
+  barrier();
+  float s = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+  barrier();
+  return s;
+}
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint pos = p.pos0 + t;
+  uint kvSlot = (p.swaWindow > 0u) ? (pos % p.swaWindow) : pos;
+
+  if (h < p.nh) {
+    float v = F32(p.qIn + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u).v[d];
+    float inv = inversesqrt(block_sum(v * v) / 128.0 + p.eps);
+    v = v * inv * p.qkScale;
+    if (p.ropeTheta > 0.0) {
+      s_vals[d] = v;
+      barrier();
+      uint pair = d & 63u;
+      float angle = float(pos) * pow(p.ropeTheta, -float(pair) / 64.0);
+      float cs = cos(angle), sn = sin(angle);
+      float x0 = s_vals[pair], x1 = s_vals[pair + 64u];
+      v = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    }
+    F32(p.qOut + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u).v[d] = v;
+    return;
+  }
+
+  if (h < p.nh + p.nkv) {
+    uint kvh = h - p.nh;
+    float v = F32(p.kIn + (uint64_t(t) * (p.nkv * 128u) + kvh * 128u) * 4u).v[d];
+    float inv = inversesqrt(block_sum(v * v) / 128.0 + p.eps);
+    v = v * inv;
+    if (p.ropeTheta > 0.0) {
+      s_vals[d] = v;
+      barrier();
+      uint pair = d & 63u;
+      float angle = float(pos) * pow(p.ropeTheta, -float(pair) / 64.0);
+      float cs = cos(angle), sn = sin(angle);
+      float x0 = s_vals[pair], x1 = s_vals[pair + 64u];
+      v = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    }
+    F16(p.kcache + (uint64_t(kvh) * p.kvStride + kvSlot) * 256u).v[d] = float16_t(v);
+    return;
+  }
+
+  uint vh = h - p.nh - p.nkv;
+  float v = F32(p.vIn + (uint64_t(t) * (p.nkv * 128u) + vh * 128u) * 4u).v[d];
+  F16(p.vcache + (uint64_t(vh) * p.kvStride + kvSlot) * 256u).v[d] = float16_t(v);
+}

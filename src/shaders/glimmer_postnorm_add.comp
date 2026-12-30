@@ -1,0 +1,41 @@
+#version 460
+// x[row] += rms_norm(branch[row], eps) * (w + offset).
+// Grid: (T, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, branch, w;
+  uint n, offset;
+  float eps;
+} p;
+
+shared float red[8];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint n4 = p.n >> 2u;
+  F4 X4 = F4(p.x + uint64_t(row) * p.n * 4u);
+  F4 B4 = F4(p.branch + uint64_t(row) * p.n * 4u);
+  V2U W2 = V2U(p.w);
+
+  float s = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 b = B4.v[i];
+    s += dot(b, b);
+  }
+  s = subgroupAdd(s);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float tot = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
+  float inv = inversesqrt(tot / float(p.n) + p.eps);
+  float off = float(p.offset);
+
+  for (uint i = tid; i < n4; i += 256u) {
+    uvec2 bw = W2.v[i];
+    vec4 wv = vec4(uintBitsToFloat(bw.x << 16), uintBitsToFloat(bw.x & 0xFFFF0000u),
+                   uintBitsToFloat(bw.y << 16), uintBitsToFloat(bw.y & 0xFFFF0000u));
+    X4.v[i] += B4.v[i] * inv * (wv + vec4(off));
+  }
+}

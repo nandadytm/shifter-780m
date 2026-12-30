@@ -813,7 +813,13 @@ void Checkpoint::load_exl3_glimmer(const std::filesystem::path &dir, const void 
 
   // 2. Final norm + output head
   reg_bf16_mmap("model.language_model.norm.weight", "text.final_norm", "text/final_norm", k.hidden);
-  reg_exl3_linear("lm_head", "text.output_head", k.vocab, k.hidden);
+  {
+    const auto &tr = st.at("lm_head.trellis");
+    uint64_t headN = tr.shape.size() == 3 ? (tr.shape[1] * 16u) : uint64_t(k.vocab);
+    if (headN != k.vocab && headN != ((uint64_t(k.vocab) + 127u) / 128u) * 128u)
+      throw Error("EXL3 Glimmer lm_head N mismatch: got " + std::to_string(headN));
+    reg_exl3_linear("lm_head", "text.output_head", headN, k.hidden);
+  }
 
   // 3. Per-layer norms (4x BF16) + 8x native EXL3 projections
   const uint64_t Q = uint64_t(k.heads) * k.headDim;
