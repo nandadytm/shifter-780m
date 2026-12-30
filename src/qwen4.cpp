@@ -464,21 +464,6 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["q4_dflash_tap"] = mk("qwen4_dflash_tap", sizeof(Qwen4TapPush));
 
   mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
-  if (const char *ed = std::getenv("ENGINE_QWEN4_DFLASH"); ed && ed[0] != '\0') {
-    const auto &hw = ck_.weight("text.output_head");
-    if (hw.codec == sq::Codec::EXL3 && pipe_.count("q4_dflash_tap")) {
-      const char *em = std::getenv("ENGINE_QWEN4_DFLASH_STREAM0");
-      qwen4TapMode_ = (em && em[0] == '1') ? 1u : 0u;
-      qwen4TapCap_ = 512u;
-      qwen4Taps_ = gpu_.alloc(uint64_t(5u) * qwen4TapCap_ * c.hidden * 4ull, "qwen4_dflash_taps");
-      qwen4Dflash_ = std::make_unique<Qwen4DFlash>(
-          gpu_, c.vocab, std::filesystem::path(ed), spv,
-          addr(hw.core), addr(hw.suh), addr(hw.svh), hw.exl3Bits, c.vocab,
-          [this](uint32_t tok, float *dst) { this->embed_token(tok, dst); });
-    } else {
-      std::fprintf(stderr, "qwen4-dflash2: skipped (requires EXL3 output_head and qwen4_dflash_tap.spv)\n");
-    }
-  }
 
   // Open optional SSD-backed PLE engram table
   if (!c.pleLayers.empty()) {
@@ -631,6 +616,21 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     embed_ = ck_.tensor(emb.core).data;
     embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
     embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  }
+  if (const char *ed = std::getenv("ENGINE_QWEN4_DFLASH"); ed && ed[0] != '\0') {
+    const auto &hw = ck_.weight("text.output_head");
+    if (hw.codec == sq::Codec::EXL3 && pipe_.count("q4_dflash_tap")) {
+      const char *em = std::getenv("ENGINE_QWEN4_DFLASH_STREAM0");
+      qwen4TapMode_ = (em && em[0] == '1') ? 1u : 0u;
+      qwen4TapCap_ = 512u;
+      qwen4Taps_ = gpu_.alloc(uint64_t(5u) * qwen4TapCap_ * c.hidden * 4ull, "qwen4_dflash_taps");
+      qwen4Dflash_ = std::make_unique<Qwen4DFlash>(
+          gpu_, c.vocab, std::filesystem::path(ed), spv,
+          addr(hw.core), addr(hw.suh), addr(hw.svh), hw.exl3Bits, c.vocab,
+          [this](uint32_t tok, float *dst) { this->embed_token(tok, dst); });
+    } else {
+      std::fprintf(stderr, "qwen4-dflash2: skipped (requires EXL3 output_head and qwen4_dflash_tap.spv)\n");
+    }
   }
   auto tReset = std::chrono::steady_clock::now();
   qwen4_reset();
