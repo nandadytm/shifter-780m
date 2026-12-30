@@ -77,6 +77,12 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     qwen4_init(spv);
     return;
   }
+  if (c.modelType == "muse_glimmer_text") {
+    throw sq::Error("muse_glimmer_text checkpoint loaded (" + std::to_string(c.layers) +
+                    " layers, hidden=" + std::to_string(c.hidden) +
+                    ", vocab=" + std::to_string(c.vocab) +
+                    "); Glimmer GPU runner is not yet implemented (Phase 2)");
+  }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };

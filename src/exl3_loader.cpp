@@ -651,6 +651,211 @@ static uint32_t native_exl3_bits(const StTensor &tr, const std::string &name, ui
   return uint32_t(w / 16u);
 }
 
+
+static uint32_t glimmer_exl3_bits(const StTensor &tr, const std::string &name, uint64_t N, uint64_t K) {
+  if (tr.shape.size() != 3 || tr.shape[0] != K / 16u || tr.shape[1] != N / 16u)
+    throw Error("EXL3 Glimmer tensor " + name + " has an unexpected trellis shape");
+  const uint64_t w = tr.shape[2];
+  if (w % 16u != 0 || w / 16u < 2u || w / 16u > 8u)
+    throw Error("EXL3 Glimmer tensor " + name + ": " + std::to_string(double(w) / 16.0) +
+                " bits per weight; only integer 2..8 bits are supported");
+  return uint32_t(w / 16u);
+}
+
+void Checkpoint::load_exl3_glimmer(const std::filesystem::path &dir, const void *cfgJson, const void *tcJson) {
+  auto tStart = std::chrono::steady_clock::now();
+  (void)cfgJson;
+  const json &tc = *static_cast<const json *>(tcJson);
+  Config &k = config_;
+
+  k.hidden = tc["hidden_size"];
+  k.layers = tc["num_hidden_layers"];
+  k.heads = tc["num_attention_heads"];
+  k.kvHeads = tc["num_key_value_heads"];
+  k.headDim = tc["head_dim"];
+  k.rotaryDim = k.headDim;
+  k.sharedFf = tc["intermediate_size"];
+  k.vocab = tc["vocab_size"];
+  k.swaWindow = tc.value("sliding_window", 2048u);
+  k.eps = tc.value("rms_norm_eps", 1e-5f);
+  k.postNormEps = tc.value("post_norm_eps", 1e-8f);
+  k.outputMultiplier = tc.value("output_multiplier", 1.0f);
+  k.logitSoftcap = tc.value("final_logit_softcapping", 0.0f);
+  k.qkScaleFactor = tc.value("qk_scale_factor", 1.0f);
+
+  k.fullAttention.clear();
+  k.isSwa.clear();
+  for (const auto &lt : tc["layer_types"]) {
+    bool isFull = (lt == "full_attention");
+    k.fullAttention.push_back(isFull);
+    k.isSwa.push_back(!isFull);
+  }
+  if (k.fullAttention.size() != k.layers)
+    throw Error("EXL3 Glimmer layer_types length mismatch");
+
+  k.layerRopeTheta.clear();
+  k.ropeTheta = 0.0f;
+  for (const auto &th : tc["layer_rope_theta"]) {
+    float v = th.get<float>();
+    k.layerRopeTheta.push_back(v);
+    if (v > 0.0f && k.ropeTheta == 0.0f) k.ropeTheta = v;
+  }
+  if (k.layerRopeTheta.size() != k.layers)
+    throw Error("EXL3 Glimmer layer_rope_theta length mismatch");
+
+  // Open and mmap all safetensors shards listed in model.safetensors.index.json
+  const auto idxPath = dir / "model.safetensors.index.json";
+  json idx = json::parse(std::ifstream(idxPath));
+  std::set<std::string> shardFiles;
+  for (auto &[name, fn] : idx["weight_map"].items()) {
+    // Only need shards that hold language_model or lm_head tensors; skip vision-only shards if any
+    if (name.rfind("model.vision_", 0) == 0) continue;
+    shardFiles.insert(fn.get<std::string>());
+  }
+
+  StStore st;
+  size_ = 0;
+  for (const auto &fn : shardFiles) {
+    auto p = dir / fn;
+    int fd = ::open(p.c_str(), O_RDONLY);
+    if (fd < 0) throw Error("EXL3 Glimmer cannot open shard " + p.string());
+    struct stat sb {};
+    fstat(fd, &sb);
+    std::size_t sz = std::size_t(sb.st_size);
+    void *m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+      ::close(fd);
+      throw Error("EXL3 Glimmer mmap failed for " + p.string());
+    }
+    const uint8_t *base = static_cast<const uint8_t *>(m);
+    shards_.push_back({fd, base, sz});
+    size_ += sz;
+
+    uint64_t hdrLen = 0;
+    std::memcpy(&hdrLen, base, 8);
+    json hdr = json::parse(base + 8, base + 8 + hdrLen);
+    const uint8_t *dataBase = base + 8 + hdrLen;
+    for (auto &[name, info] : hdr.items()) {
+      if (name == "__metadata__") continue;
+      if (name.rfind("model.vision_", 0) == 0) continue;
+      uint64_t o0 = info["data_offsets"][0], o1 = info["data_offsets"][1];
+      StTensor t;
+      t.data = dataBase + o0;
+      t.size = std::size_t(o1 - o0);
+      t.dtype = info["dtype"].get<std::string>();
+      for (auto &d : info["shape"]) t.shape.push_back(d.get<uint64_t>());
+      st.tensors[name] = std::move(t);
+    }
+  }
+
+  uint64_t textBytes = 0;
+  std::map<uint32_t, uint32_t> bitCounts;
+
+  auto reg_bf16_mmap = [&](const std::string &hfName, const std::string &wname,
+                           const std::string &paramName, uint64_t expectedLen) {
+    const auto &t = st.at(hfName);
+    if (t.dtype != "BF16")
+      throw Error("EXL3 Glimmer tensor " + hfName + " expected BF16, got " + t.dtype);
+    if (t.size != expectedLen * 2u)
+      throw Error("EXL3 Glimmer tensor " + hfName + " size mismatch");
+    direct_[wname] = {t.data, t.size};
+    Weight w;
+    w.name = wname;
+    w.codec = Codec::BF16;
+    w.n = 1;
+    w.k = expectedLen;
+    w.core = wname;
+    weights_[wname] = std::move(w);
+    paramTensor_[paramName] = wname;
+    textBytes += t.size;
+  };
+
+  auto reg_exl3_linear = [&](const std::string &hfPrefix, const std::string &wname, uint64_t N, uint64_t K) {
+    const auto &tr = st.at(hfPrefix + ".trellis");
+    const auto &su = st.at(hfPrefix + ".suh");
+    const auto &sv = st.at(hfPrefix + ".svh");
+    if (su.size != K * 2u || sv.size != N * 2u)
+      throw Error("EXL3 Glimmer suh/svh size mismatch for " + hfPrefix);
+    const uint32_t bits = glimmer_exl3_bits(tr, hfPrefix, N, K);
+    direct_[wname + ".trellis"] = {tr.data, tr.size};
+    direct_[wname + ".suh"] = {su.data, su.size};
+    direct_[wname + ".svh"] = {sv.data, sv.size};
+    Weight w;
+    w.name = wname;
+    w.codec = Codec::EXL3;
+    w.n = N;
+    w.k = K;
+    w.exl3Bits = bits;
+    w.core = wname + ".trellis";
+    w.suh = wname + ".suh";
+    w.svh = wname + ".svh";
+    weights_[wname] = std::move(w);
+    bitCounts[bits]++;
+    textBytes += tr.size + su.size + sv.size;
+  };
+
+  // 1. Token embeddings (zero-copy mmap'd BF16)
+  {
+    const auto &ew = st.at("model.language_model.embed_tokens.weight");
+    if (ew.dtype != "BF16")
+      throw Error("EXL3 Glimmer embed_tokens.weight expected BF16, got " + ew.dtype);
+    if (ew.shape.size() != 2 || ew.shape[0] != k.vocab || ew.shape[1] != k.hidden)
+      throw Error("EXL3 Glimmer embed_tokens.weight shape mismatch");
+    exl3EmbedBf16_ = reinterpret_cast<const uint16_t *>(ew.data);
+    textBytes += ew.size;
+    Weight w;
+    w.name = "text.token_embedding";
+    w.codec = Codec::EXL3;
+    w.n = k.vocab;
+    w.k = k.hidden;
+    weights_["text.token_embedding"] = std::move(w);
+  }
+
+  // 2. Final norm + output head
+  reg_bf16_mmap("model.language_model.norm.weight", "text.final_norm", "text/final_norm", k.hidden);
+  reg_exl3_linear("lm_head", "text.output_head", k.vocab, k.hidden);
+
+  // 3. Per-layer norms (4x BF16) + 8x native EXL3 projections
+  const uint64_t Q = uint64_t(k.heads) * k.headDim;
+  const uint64_t KV = uint64_t(k.kvHeads) * k.headDim;
+  const uint64_t H = k.hidden;
+  const uint64_t F = k.sharedFf;
+
+  for (uint32_t L = 0; L < k.layers; ++L) {
+    const std::string hfP = "model.language_model.layers." + std::to_string(L) + ".";
+    const std::string shP = "text.layers." + std::to_string(L) + ".";
+    const std::string pmP = "text/layers/" + std::to_string(L) + "/";
+
+    reg_bf16_mmap(hfP + "input_layernorm.weight", shP + "input_layernorm", pmP + "input_layernorm", H);
+    reg_bf16_mmap(hfP + "post_attention_layernorm.weight", shP + "post_attention_layernorm",
+                  pmP + "post_attention_layernorm", H);
+    reg_bf16_mmap(hfP + "pre_feedforward_layernorm.weight", shP + "pre_feedforward_layernorm",
+                  pmP + "pre_feedforward_layernorm", H);
+    reg_bf16_mmap(hfP + "post_feedforward_layernorm.weight", shP + "post_feedforward_layernorm",
+                  pmP + "post_feedforward_layernorm", H);
+
+    reg_exl3_linear(hfP + "self_attn.q_proj", shP + "attn_q", Q, H);
+    reg_exl3_linear(hfP + "self_attn.k_proj", shP + "attn_k", KV, H);
+    reg_exl3_linear(hfP + "self_attn.v_proj", shP + "attn_v", KV, H);
+    reg_exl3_linear(hfP + "self_attn.o_proj", shP + "attn_o", H, Q);
+    reg_exl3_linear(hfP + "self_attn.gate_proj", shP + "attn_gate", Q, H);
+    reg_exl3_linear(hfP + "mlp.gate_proj", shP + "mlp_gate", F, H);
+    reg_exl3_linear(hfP + "mlp.up_proj", shP + "mlp_up", F, H);
+    reg_exl3_linear(hfP + "mlp.down_proj", shP + "mlp_down", H, F);
+  }
+
+  std::string bitSummary;
+  for (auto &[b, cnt] : bitCounts) {
+    if (!bitSummary.empty()) bitSummary += ", ";
+    bitSummary += std::to_string(b) + "b:" + std::to_string(cnt);
+  }
+  double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  std::fprintf(stderr,
+               "exl3-glimmer: loaded %s (%u layers, hidden=%u, ff=%u, vocab=%u, exl3=[%s], text=%.2f GiB) in %.3f s\n",
+               dir.filename().c_str(), k.layers, k.hidden, k.sharedFf, k.vocab, bitSummary.c_str(),
+               double(textBytes) / (1024.0 * 1024.0 * 1024.0), sec);
+}
+
 void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   auto tStart = std::chrono::steady_clock::now();
   isExl3_ = true;
@@ -664,8 +869,8 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   const json &tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
   Config &k = config_;
   k.modelType = tc.value("model_type", "qwen4_moe_text");
-  if (k.modelType != "qwen4_moe_text")
-    throw Error("EXL3 loader currently supports qwen4_moe_text (got " + k.modelType + ")");
+  if (k.modelType != "qwen4_moe_text" && k.modelType != "muse_glimmer_text")
+    throw Error("EXL3 loader supports qwen4_moe_text and muse_glimmer_text (got " + k.modelType + ")");
   // The trellis decoders implement only the mul1 codebook: another codebook (e.g. mcg) loads fine
   // and silently produces garbage, so refuse it here.
   {
@@ -677,6 +882,11 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
       std::fprintf(stderr, "exl3: warning: config.json names no codebook; assuming mul1\n");
     else if (cb != "mul1")
       throw Error("EXL3 codebook '" + cb + "' is not supported (only mul1): " + dir.string());
+  }
+
+  if (k.modelType == "muse_glimmer_text") {
+    load_exl3_glimmer(dir, &cfg, &tc);
+    return;
   }
 
   k.hidden = tc["hidden_size"];

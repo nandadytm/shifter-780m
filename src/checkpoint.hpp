@@ -68,7 +68,12 @@ struct Config {
   float eps = 0, ropeTheta = 0, qkClip = 0, relClip = 0, logScaleAlpha = 0;
   float situBeta = 0, situLinearBeta = 0, routeScale = 1.0f, logitSoftcap = 0;
   std::vector<bool> fullAttention; // per layer
-  std::vector<bool> isSwa;         // per layer (Inkling 2)
+  std::vector<bool> isSwa;         // per layer (Inkling 2 / Muse-Glimmer)
+  // Muse-Glimmer fields
+  float postNormEps = 0.0f;
+  float qkScaleFactor = 1.0f;
+  float outputMultiplier = 1.0f;
+  std::vector<float> layerRopeTheta; // per layer (0.0f = NoPE)
   // Qwen4 fields
   uint32_t hcCount = 0, hcLowrank = 0;
   uint32_t indexerHeads = 0, indexerHeadDim = 0, indexerBudget = 0, indexerPool = 0;
@@ -136,6 +141,7 @@ private:
   void parse_header();
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
+  void load_exl3_glimmer(const std::filesystem::path &dir, const void *cfgJson, const void *tcJson);
   void load_mtp_into(const void *stStore); // sq::StStore (defined in exl3_loader.cpp)
 
   struct MappedFile {
