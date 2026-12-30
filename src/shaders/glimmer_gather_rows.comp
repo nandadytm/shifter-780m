@@ -1,0 +1,23 @@
+#version 460
+// Gather kept token hidden states for LazyLLM prefill: dst[i, :] = src[idx[i], :].
+// Grid: (nKeep, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t src, dst, idxAddr;
+  uint nKeep, H;
+} p;
+
+void main() {
+  uint i = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  if (i >= p.nKeep) return;
+  uint sRow = U32(p.idxAddr).v[i];
+  uint n4 = p.H >> 2u;
+  uint64_t sPtr = p.src + uint64_t(sRow) * uint64_t(p.H) * 4u;
+  uint64_t dPtr = p.dst + uint64_t(i) * uint64_t(p.H) * 4u;
+  for (uint k = tid; k < n4; k += 256u) {
+    F4(dPtr).v[k] = F4(sPtr).v[k];
+  }
+}

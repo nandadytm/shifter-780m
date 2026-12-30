@@ -1,0 +1,49 @@
+#version 460
+// LazyLLM token importance scorer at Global NoPE attention layer (hd=128, nkv=2, nh=32).
+// Grid: (N, 1, 1), local_size_x = 128 (1 WG per prompt token k, 4 waves).
+// Computes imp[k] = max_{q in [0..nTail-1], h in [0..nh-1]} (Q_tail[q, h] . K_cache[k, h/G]).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qTail, kcache, outImp;
+  uint N, nTail, nh, nkv, kvStride, qFp16;
+} p;
+
+shared float shRed[4];
+
+float dot128(float prod) {
+  float s = subgroupAdd(prod);
+  if (subgroupElect()) shRed[gl_SubgroupID] = s;
+  barrier();
+  float tot = shRed[0] + shRed[1] + shRed[2] + shRed[3];
+  barrier();
+  return tot;
+}
+
+void main() {
+  uint k = gl_WorkGroupID.x;
+  uint d = gl_LocalInvocationID.x;
+  if (k >= p.N) return;
+
+  // Load K[k, 0] and K[k, 1] once into registers (nkv == 2 for Muse-Glimmer)
+  float k0 = float(F16(p.kcache + uint64_t(k) * 256u).v[d]);
+  float k1 = (p.nkv > 1u) ? float(F16(p.kcache + (uint64_t(p.kvStride) + uint64_t(k)) * 256u).v[d]) : k0;
+  uint G = p.nh / p.nkv;
+
+  float best = -3.402823466e38;
+  for (uint qt = 0u; qt < p.nTail; ++qt) {
+    for (uint h = 0u; h < p.nh; ++h) {
+      float qv;
+      if (p.qFp16 != 0u)
+        qv = float(F16(p.qTail + (uint64_t(qt) * (p.nh * 128u) + h * 128u) * 2u).v[d]);
+      else
+        qv = F32(p.qTail + (uint64_t(qt) * (p.nh * 128u) + h * 128u) * 4u).v[d];
+      float kv = (h < G) ? k0 : k1;
+      float sc = dot128(qv * kv);
+      best = max(best, sc);
+    }
+  }
+  if (d == 0u) F32(p.outImp).v[k] = best;
+}

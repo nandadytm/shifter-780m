@@ -284,7 +284,13 @@ private:
                       bool forceRes = false);
   void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits,
                              bool allLogits = false, bool advancePos = true, bool captureTaps = false,
-                             const uint8_t *treeDepths = nullptr, const uint32_t *treeMasks = nullptr);
+                             const uint8_t *treeDepths = nullptr, const uint32_t *treeMasks = nullptr,
+                             uint32_t layerStart = 0u, uint32_t layerEnd = 0u,
+                             const vk::Buffer *extInBuf = nullptr, uint64_t extInOff = 0ull,
+                             const vk::Buffer *extOutBuf = nullptr, uint64_t extOutOff = 0ull,
+                             const uint32_t *absPos = nullptr,
+                             uint64_t lazyScoreOut = 0ull, uint32_t lazyScoreN = 0u, uint32_t lazyScoreTail = 0u);
+  void glimmer_prefill_lazy(const std::vector<uint32_t> &ids);
   void glimmer_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
   std::vector<float> glimmer_step(uint32_t token, int stopAfter);
@@ -342,6 +348,7 @@ private:
   uint64_t glimmerArgmaxOff_ = 0;
   uint32_t glimmerSwaLayers_ = 0, glimmerFullLayers_ = 0;
   std::vector<uint32_t> glimmerKvIdx_;
+  std::vector<uint32_t> glimmerLayerKvLen_;
   vk::Buffer glimmerVerifyLogits_;
   vk::Buffer glimmerTaps_;
   std::unique_ptr<GlimmerDFlash> glimmerDflash_;

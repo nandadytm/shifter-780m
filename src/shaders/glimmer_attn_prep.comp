@@ -8,6 +8,7 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint Q_FP16 = 0;
+layout(constant_id = 1) const uint ABS_POS = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kIn, vIn, qOut, kcache, vcache, treeDepths;
@@ -32,7 +33,7 @@ void main() {
   uint t = gl_WorkGroupID.y;
   uint d = gl_LocalInvocationID.x;
   uint kvPos = p.pos0 + t;
-  uint pos = (p.treeDepths != 0ul) ? (p.pos0 + uint(U8(p.treeDepths).v[t])) : kvPos;
+  uint pos = (ABS_POS != 0u) ? U32(p.treeDepths).v[t] : ((p.treeDepths != 0ul) ? (p.pos0 + uint(U8(p.treeDepths).v[t])) : kvPos);
   uint kvSlot = (p.swaWindow > 0u) ? (kvPos % p.swaWindow) : kvPos;
 
   if (h < p.nh) {
