@@ -840,11 +840,11 @@ void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   const uint32_t N = uint32_t(ids.size());
-  uint32_t pruneL = 7u;
+  uint32_t pruneL = 11u;
   if (const char *el = std::getenv("ENGINE_GLIMMER_LAZY_LAYER"); el && std::atoi(el) > 0)
     pruneL = std::min<uint32_t>(uint32_t(std::atoi(el)), c.layers - 2u);
   while (pruneL < c.layers - 1u && !c.fullAttention[pruneL]) ++pruneL;
-  float keepRatio = 0.18f;
+  float keepRatio = 0.22f;
   if (const char *ek = std::getenv("ENGINE_GLIMMER_LAZY_KEEP"); ek && std::atof(ek) > 0.0)
     keepRatio = std::clamp<float>(float(std::atof(ek)), 0.05f, 0.90f);
 
@@ -879,8 +879,8 @@ void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
     for (uint32_t m = 0; m < midCount; ++m) {
       uint32_t idx = midStart + m;
       float sm = imp[idx];
-      uint32_t lo = (idx > midStart + 4u) ? (idx - 4u) : midStart;
-      uint32_t hi = std::min(midEnd - 1u, idx + 4u);
+      uint32_t lo = (idx > midStart + 8u) ? (idx - 8u) : midStart;
+      uint32_t hi = std::min(midEnd - 1u, idx + 8u);
       for (uint32_t j = lo; j <= hi; ++j) sm = std::max(sm, imp[j]);
       scored[m] = {sm, idx};
     }
