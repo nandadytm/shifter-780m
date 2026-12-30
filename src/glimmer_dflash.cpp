@@ -236,7 +236,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   // Load optional FR-Spec frequency-ranked INT8 drafter lm_head shortlist
   {
     const char *envFr = std::getenv("ENGINE_DFLASH_FRSPEC");
-    bool wantFr = (!envFr || envFr[0] != '0');
+    bool wantFr = (envFr && envFr[0] == '1');
     auto frPath = (std::filesystem::is_directory(draftDir) ? draftDir : draftDir.parent_path()) / "frspec_32k_i8.bin";
     if (wantFr && std::filesystem::exists(frPath)) {
       int ffd = ::open(frPath.c_str(), O_RDONLY);
