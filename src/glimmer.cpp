@@ -874,8 +874,16 @@ void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
     uint32_t midStart = nSinks, midEnd = N - nTailKeep;
     uint32_t midCount = midEnd - midStart;
     uint32_t midKeep = std::max<uint32_t>(1u, uint32_t(std::ceil(double(midCount) * keepRatio)));
+    // Radius-4 max-pool smoothing so multi-token spans (needles, identifiers, numbers) stay contiguous!
     std::vector<std::pair<float, uint32_t>> scored(midCount);
-    for (uint32_t m = 0; m < midCount; ++m) scored[m] = {imp[midStart + m], midStart + m};
+    for (uint32_t m = 0; m < midCount; ++m) {
+      uint32_t idx = midStart + m;
+      float sm = imp[idx];
+      uint32_t lo = (idx > midStart + 4u) ? (idx - 4u) : midStart;
+      uint32_t hi = std::min(midEnd - 1u, idx + 4u);
+      for (uint32_t j = lo; j <= hi; ++j) sm = std::max(sm, imp[j]);
+      scored[m] = {sm, idx};
+    }
     std::nth_element(scored.begin(), scored.begin() + midKeep, scored.end(),
                      [](const auto &a, const auto &b) { return a.first > b.first; });
     for (uint32_t m = 0; m < midKeep; ++m) keepIdx.push_back(scored[m].second);
