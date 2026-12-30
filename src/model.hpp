@@ -90,6 +90,10 @@ public:
   bool dspark_enabled() const { return dspark_ != nullptr; }
   bool dflash_enabled() const { return glimmerDflash_ != nullptr; }
   std::vector<uint32_t> glimmer_draft_block(uint32_t anchorTok, uint32_t K);
+  DraftTree glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature);
+  void glimmer_verify_forward_tree(const DraftTree &tree, std::vector<std::vector<float>> &outLogits);
+  void glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32_t treeSize,
+                                  const std::vector<float> &finalLogits);
   uint32_t spec_k() const { if (glimmerDflash_) return opt_.specK ? std::min<uint32_t>(opt_.specK, 15u) : 15u; return mtpEnabled_ ? opt_.specK : 0u; }
   const std::vector<uint32_t> &mtp_shortlist() const {
     return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
@@ -277,7 +281,8 @@ private:
                       uint32_t outStride, uint32_t outColOff = 0, bool swiglu = false, uint32_t inStride = 0,
                       bool forceRes = false);
   void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits,
-                             bool allLogits = false, bool advancePos = true, bool captureTaps = false);
+                             bool allLogits = false, bool advancePos = true, bool captureTaps = false,
+                             uint64_t treeDepths = 0ull, const uint16_t *treeMasks = nullptr);
   void glimmer_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
   void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
   std::vector<float> glimmer_step(uint32_t token, int stopAfter);

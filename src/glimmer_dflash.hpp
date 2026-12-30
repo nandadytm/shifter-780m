@@ -11,6 +11,15 @@
 
 namespace eng {
 
+struct DraftTree {
+  uint32_t nNodes = 0;       // 1..16 (node 0 = anchorTok)
+  uint32_t toks[16] = {};
+  int8_t   parent[16] = {};  // parent[0] = -1, 0 <= parent[i] < i
+  uint8_t  depth[16] = {};   // depth[0] = 0
+  uint16_t mask[16] = {};    // bit j set iff node j is ancestor of i or j == i
+  uint64_t depthsPacked = 0; // 16 x 4-bit depths for glimmer_attn_prep
+};
+
 class GlimmerDFlash {
 public:
   GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
@@ -25,6 +34,7 @@ public:
   void append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
                    uint32_t nRows, uint32_t pos0);
   std::vector<uint32_t> draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K);
+  DraftTree draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature);
 
 private:
   struct Exl3Mat {
@@ -33,6 +43,8 @@ private:
   };
   void quant_only(const Exl3Mat &m, uint64_t inAddr, uint32_t T, uint64_t recAddr,
                   bool swiglu = false, uint32_t inStride = 0, bool inFp16 = false);
+  void run_draft_gpu(uint32_t anchorTok, uint32_t pos, uint32_t K,
+                     const float *&gateHost, const float *&scoresHost, const uint32_t *&idsHost);
   void gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uint64_t outAddr,
                 uint32_t outStride, uint32_t outColOff = 0, bool outFp16 = false);
 

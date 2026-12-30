@@ -425,6 +425,71 @@ int serve_stdio(Model &m) {
           }
           lookedUp = batch.size() > 1;
         }
+        const char *envTree = std::getenv("ENGINE_DFLASH_TREE");
+        const bool dflashTreeOn = m.dflash_enabled() && (!envTree || envTree[0] != '0');
+        if (!lookedUp && K > 0 && dflashTreeOn) {
+          auto tree = m.glimmer_draft_tree(tok0, K, sp.temperature);
+          if (tree.nNodes < 2u) {
+            m.step(tok0);
+            if (lookupOn) hist.append(tok0);
+            gst = stAfter[0];
+            reply({{"toks", {tok0}}, {"consumed", {true}},
+                   {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+            continue;
+          }
+          std::vector<std::vector<float>> tlogits;
+          m.glimmer_verify_forward_tree(tree, tlogits);
+
+          std::vector<uint32_t> path{0u};
+          std::vector<uint32_t> outToks{tok0};
+          std::vector<bool> outConsumed{true};
+          ToolGrammar::State gstCur = stAfter[0];
+          uint32_t curNode = 0u, accepted = 0u;
+
+          while (true) {
+            auto allowV = allowAt(gstCur);
+            uint32_t emit = sample(tlogits[curNode], sp, rng, seen, ptr(allowV));
+            seen.insert(emit);
+            if (stop.count(emit)) {
+              m.glimmer_verify_commit_tree(path, tree.nNodes, tlogits[curNode]);
+              outToks.push_back(emit);
+              outConsumed.push_back(false);
+              break;
+            }
+            int child = -1;
+            if (outToks.size() < maxNew) {
+              for (uint32_t c = curNode + 1u; c < tree.nNodes; ++c) {
+                if (tree.parent[c] == int8_t(curNode) && tree.toks[c] == emit) {
+                  child = int(c);
+                  break;
+                }
+              }
+            }
+            if (child >= 0) {
+              ToolGrammar::State nextGst = gstCur;
+              if (!grammar || grammar->advance(nextGst, emit)) {
+                ++accepted;
+                path.push_back(uint32_t(child));
+                outToks.push_back(emit);
+                outConsumed.push_back(true);
+                gstCur = std::move(nextGst);
+                curNode = uint32_t(child);
+                continue;
+              }
+            }
+            m.glimmer_verify_commit_tree(path, tree.nNodes, tlogits[curNode]);
+            pendingTok = emit;
+            break;
+          }
+          gst = std::move(gstCur);
+          if (lookupOn)
+            for (uint32_t i = 0; i < path.size(); ++i)
+              hist.append(outToks[i]);
+          reply({{"toks", outToks}, {"consumed", outConsumed},
+                 {"pos", m.position()}, {"drafted", tree.nNodes - 1u}, {"accepted", accepted},
+                 {"lookup", 0}});
+          continue;
+        }
         if (lookedUp) {
         } else if (K == 0) {
         } else if (m.dspark_enabled() || m.dflash_enabled()) {

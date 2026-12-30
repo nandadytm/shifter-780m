@@ -234,8 +234,8 @@ static void test_attention_and_norms(vk::Gpu &gpu, const std::filesystem::path &
   for (auto &v : vIn) v = dist(rng);
   for (auto &v : gate) v = dist(rng);
 
-  struct PrepPush { uint64_t qIn, kIn, vIn, qOut, kc, vc; uint32_t nh, nkv, pos0, kvStride, swaWindow; float eps, qkScale, ropeTheta; };
-  struct SplitPush { uint64_t qIn, kc, vc, pOut, pML; uint32_t nh, nkv, pos0, kvStride, swaWindow, nSplits; float scale; };
+  struct PrepPush { uint64_t qIn, kIn, vIn, qOut, kc, vc, treeDepths; uint32_t nh, nkv, pos0, kvStride, swaWindow; float eps, qkScale, ropeTheta; };
+  struct SplitPush { uint64_t qIn, kc, vc, pOut, pML, treeMaskAddr; uint32_t nh, nkv, pos0, kvStride, swaWindow, nSplits; float scale; };
   struct MergePush { uint64_t pOut, pML, gate, out_; uint32_t nh, nSplits; };
 
   auto pPrep  = gpu.pipeline(spv / "glimmer_attn_prep.spv", sizeof(PrepPush));
@@ -287,11 +287,11 @@ static void test_attention_and_norms(vk::Gpu &gpu, const std::filesystem::path &
     for (uint32_t t = 0; t < T; ++t) {
       gpu.begin();
       PrepPush pp{bQ.address + uint64_t(t) * nh * hd * 4, bK.address + uint64_t(t) * nkv * hd * 4,
-                  bV.address + uint64_t(t) * nkv * hd * 4, bQOut.address, bKC.address, bVC.address,
+                  bV.address + uint64_t(t) * nkv * hd * 4, bQOut.address, bKC.address, bVC.address, 0ull,
                   nh, nkv, t, kvStride, swaW, eps, qkScale, theta};
       gpu.dispatch(pPrep, pp, nh + 2 * nkv, 1, 1);
       gpu.barrier();
-      SplitPush sp{bQOut.address, bKC.address, bVC.address, bPOut.address, bPML.address,
+      SplitPush sp{bQOut.address, bKC.address, bVC.address, bPOut.address, bPML.address, 0ull,
                    nh, nkv, t, kvStride, swaW, nSplits, smScale};
       gpu.dispatch(pSplit, sp, nSplits, nkv * ((nh / nkv + 7u) / 8u), 1);
       gpu.barrier();
@@ -497,6 +497,88 @@ int main() {
     std::printf("DFlash INT8 WMMA (16x256x512): relErr=%.6f\n", rel);
     assert(rel < 0.015);
     gpu.free(bX); gpu.free(bXq); gpu.free(bXs); gpu.free(bWq); gpu.free(bWs); gpu.free(bY);
+  }
+  // Test PASTree attention (branching 5-node tree: 0->{1,2}, 1->3, 2->4) vs exact linear path [0,2,4]!
+  {
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const uint32_t nh = 32, nkv = 2, hd = 128, T = 5, kvStride = 32, swaW = 32;
+    const float eps = 1e-5f, qkScale = 3.87f, theta = 500000.0f, smScale = 1.0f / std::sqrt(128.0f);
+    std::vector<float> qIn(T*nh*hd), kIn(T*nkv*hd), vIn(T*nkv*hd), gate(T*nh*hd);
+    for (auto &v : qIn) v = dist(rng);
+    for (auto &v : kIn) v = dist(rng);
+    for (auto &v : vIn) v = dist(rng);
+    for (auto &v : gate) v = dist(rng);
+
+    struct PP { uint64_t qIn, kIn, vIn, qOut, kc, vc, treeDepths; uint32_t nh, nkv, pos0, kvStride, swaWindow; float eps, qkScale, ropeTheta; };
+    struct SP { uint64_t qIn, kc, vc, pOut, pML, treeMaskAddr; uint32_t nh, nkv, pos0, kvStride, swaWindow, nSplits; float scale; };
+    struct MP { uint64_t pOut, pML, gate, out_; uint32_t nh, nSplits; };
+    auto pPrep = gpu.pipeline(spv / "glimmer_attn_prep.spv", sizeof(PP));
+    auto pSplit = gpu.pipeline(spv / "glimmer_attn_split.spv", sizeof(SP));
+    auto pMerge = gpu.pipeline(spv / "glimmer_attn_merge.spv", sizeof(MP));
+
+    // Tree: 0(d=0), 1(p=0,d=1), 2(p=0,d=1), 3(p=1,d=2), 4(p=2,d=2)
+    uint64_t depths = (0ull << 0) | (1ull << 4) | (1ull << 8) | (2ull << 12) | (2ull << 16);
+    uint16_t masks[5] = { 0x0001u, 0x0003u, 0x0005u, 0x000Bu, 0x0015u };
+
+    auto bQ = gpu.alloc(qIn.size()*4, "tq"), bK = gpu.alloc(kIn.size()*4, "tk"), bV = gpu.alloc(vIn.size()*4, "tv");
+    auto bG = gpu.alloc(gate.size()*4, "tg"), bQO = gpu.alloc(T*nh*hd*4, "tqo");
+    auto bKC = gpu.alloc(nkv*kvStride*hd*2, "tkc"), bVC = gpu.alloc(nkv*kvStride*hd*2, "tvc");
+    auto bPO = gpu.alloc(T*nh*hd*4, "tpo"), bPML = gpu.alloc(T*nh*8, "tpml"), bOut = gpu.alloc(T*nh*hd*4, "tout");
+    auto bMask = gpu.alloc(32, "tmask");
+    gpu.upload(bQ, 0, qIn.data(), qIn.size()*4); gpu.upload(bK, 0, kIn.data(), kIn.size()*4);
+    gpu.upload(bV, 0, vIn.data(), vIn.size()*4); gpu.upload(bG, 0, gate.data(), gate.size()*4);
+    gpu.upload(bMask, 0, masks, sizeof(masks));
+
+    gpu.begin();
+    PP pp{bQ.address, bK.address, bV.address, bQO.address, bKC.address, bVC.address, depths,
+          nh, nkv, 0u, kvStride, swaW, eps, qkScale, theta};
+    gpu.dispatch(pPrep, pp, nh + 2*nkv, T, 1);
+    gpu.barrier();
+    SP sp{bQO.address, bKC.address, bVC.address, bPO.address, bPML.address, bMask.address,
+          nh, nkv, 0u, kvStride, swaW, 1u, smScale};
+    gpu.dispatch(pSplit, sp, 1u, nkv * ((nh/nkv + 7u)/8u), T);
+    gpu.barrier();
+    MP mp{bPO.address, bPML.address, bG.address, bOut.address, nh, 1u};
+    gpu.dispatch(pMerge, mp, nh, T, 1);
+    gpu.submit_wait();
+    std::vector<float> treeOut(T * nh * hd);
+    gpu.download(bOut, 0, treeOut.data(), treeOut.size()*4);
+
+    // Run linear path [0, 2, 4] separately as ground truth
+    std::vector<float> qL(3*nh*hd), kL(3*nkv*hd), vL(3*nkv*hd), gL(3*nh*hd);
+    uint32_t path[3] = {0, 2, 4};
+    for (uint32_t i = 0; i < 3; ++i) {
+      std::memcpy(&qL[i*nh*hd], &qIn[path[i]*nh*hd], nh*hd*4);
+      std::memcpy(&kL[i*nkv*hd], &kIn[path[i]*nkv*hd], nkv*hd*4);
+      std::memcpy(&vL[i*nkv*hd], &vIn[path[i]*nkv*hd], nkv*hd*4);
+      std::memcpy(&gL[i*nh*hd], &gate[path[i]*nh*hd], nh*hd*4);
+    }
+    gpu.upload(bQ, 0, qL.data(), qL.size()*4); gpu.upload(bK, 0, kL.data(), kL.size()*4);
+    gpu.upload(bV, 0, vL.data(), vL.size()*4); gpu.upload(bG, 0, gL.data(), gL.size()*4);
+    gpu.begin();
+    PP ppL{bQ.address, bK.address, bV.address, bQO.address, bKC.address, bVC.address, 0ull,
+           nh, nkv, 0u, kvStride, swaW, eps, qkScale, theta};
+    gpu.dispatch(pPrep, ppL, nh + 2*nkv, 3, 1);
+    gpu.barrier();
+    SP spL{bQO.address, bKC.address, bVC.address, bPO.address, bPML.address, 0ull,
+           nh, nkv, 0u, kvStride, swaW, 1u, smScale};
+    gpu.dispatch(pSplit, spL, 1u, nkv * ((nh/nkv + 7u)/8u), 3);
+    gpu.barrier();
+    MP mpL{bPO.address, bPML.address, bG.address, bOut.address, nh, 1u};
+    gpu.dispatch(pMerge, mpL, nh, 3, 1);
+    gpu.submit_wait();
+    std::vector<float> linOut(3 * nh * hd);
+    gpu.download(bOut, 0, linOut.data(), linOut.size()*4);
+
+    double maxE = 0.0;
+    for (uint32_t i = 0; i < 3; ++i)
+      for (uint32_t j = 0; j < nh * hd; ++j)
+        maxE = std::max(maxE, std::fabs(double(treeOut[path[i]*nh*hd + j]) - double(linOut[i*nh*hd + j])));
+    std::printf("PASTree Attn (branch [0,2,4] vs linear): maxAbsErr=%.7f\n", maxE);
+    assert(maxE < 1e-5);
+    gpu.free(bQ); gpu.free(bK); gpu.free(bV); gpu.free(bG); gpu.free(bQO);
+    gpu.free(bKC); gpu.free(bVC); gpu.free(bPO); gpu.free(bPML); gpu.free(bOut); gpu.free(bMask);
   }
   std::printf("PASS glimmer_shaders_test\n");
   return 0;

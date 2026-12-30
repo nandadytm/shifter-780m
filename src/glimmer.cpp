@@ -53,12 +53,12 @@ struct Exl3GemmPush {
   uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff;
 };
 struct AttnPrepPush {
-  uint64_t qIn, kIn, vIn, qOut, kcache, vcache;
+  uint64_t qIn, kIn, vIn, qOut, kcache, vcache, treeDepths;
   uint32_t nh, nkv, pos0, kvStride, swaWindow;
   float eps, qkScale, ropeTheta;
 };
 struct AttnSplitPush {
-  uint64_t qIn, kcache, vcache, partOut, partML;
+  uint64_t qIn, kcache, vcache, partOut, partML, treeMaskAddr;
   uint32_t nh, nkv, pos0, kvStride, swaWindow, nSplits;
   float scale;
 };
@@ -70,6 +70,10 @@ struct AttnFaPush {
   uint64_t qh, kcache, vcache, gate, out_;
   uint32_t nh, nkv, pos0, kvStride, T, swaWindow;
   float scale;
+};
+struct KvCompactPush {
+  uint64_t base, layerStrideBytes, pathPacked;
+  uint32_t pos0, keep, nkv, kvStride, swaWindow, treeSize, hidden;
 };
 struct LogitCapPush {
   uint64_t x;
@@ -118,6 +122,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   pipe_["g_attn_split"]     = mk("glimmer_attn_split", sizeof(AttnSplitPush));
   pipe_["g_attn_merge"]     = mk("glimmer_attn_merge", sizeof(AttnMergePush));
   pipe_["g_logit_cap"]      = mk("glimmer_logit_cap", sizeof(LogitCapPush));
+  pipe_["g_kv_compact_kv"]   = mk("glimmer_kv_compact", sizeof(KvCompactPush), {0u});
+  pipe_["g_kv_compact_taps"] = mk("glimmer_kv_compact", sizeof(KvCompactPush), {1u});
 
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
@@ -190,6 +196,7 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   bump("part_ml",  uint64_t(16u) * c.heads * kGlimmerMaxSplits * 8ull);
   bump("gemm_cnt", 16ull);
   bump("gemm_off", 16ull);
+  bump("tree_mask", 256ull);
   scratch_ = gpu_.alloc(cur, "glimmer_scratch");
 
   const uint64_t embBytes = align256(uint64_t(kGlimmerChunkT) * H * 4ull);
@@ -390,7 +397,8 @@ void Model::glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T
 }
 
 void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits,
-                                  bool allLogits, bool advancePos, bool captureTaps) {
+                                  bool allLogits, bool advancePos, bool captureTaps,
+                                  uint64_t treeDepths, const uint16_t *treeMasks) {
   const auto &c = ck_.config();
   if (pos_ + T > opt_.capacity)
     throw sq::Error("Glimmer KV cache capacity exceeded (" + std::to_string(pos_ + T) + " > " +
@@ -404,7 +412,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   const uint64_t swaLayerBytes = uint64_t(2u) * c.kvHeads * c.swaWindow * c.headDim * 2ull;
   const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * c.headDim * 2ull;
   const bool bodyRes = (T < 8u) && glimmer_body_res();
-  const bool useFa = (T >= 16u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
+  const bool useFa = (treeMasks == nullptr) && (T >= 16u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
 
   float *embDst = reinterpret_cast<float *>(io_.map);
   for (uint32_t t = 0; t < T; ++t) {
@@ -416,6 +424,9 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     uint32_t zero = 0u;
     gpu_.upload(scratch_, off_["gemm_cnt"], &T, 4);
     gpu_.upload(scratch_, off_["gemm_off"], &zero, 4);
+  }
+  if (treeMasks != nullptr) {
+    gpu_.upload(scratch_, off_["tree_mask"], treeMasks, size_t(T) * sizeof(uint16_t));
   }
 
   gpu_.begin();
@@ -463,7 +474,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     // 3. QK-norm + conditional split-half RoPE + KV cache store
     {
       AttnPrepPush pp{S + off_["q"], S + off_["k"], S + off_["v"], S + off_["q_rot"],
-                      kCacheAddr, vCacheAddr, c.heads, c.kvHeads, pos0, kvStride, swaW,
+                      kCacheAddr, vCacheAddr, treeDepths, c.heads, c.kvHeads, pos0, kvStride, swaW,
                       c.eps, c.qkScaleFactor, c.layerRopeTheta[L]};
       gpu_.dispatch(pipe_.at(useFa ? "g_attn_prep_f16" : "g_attn_prep"), pp, c.heads + 2u * c.kvHeads, T, 1);
       gpu_.barrier();
@@ -484,6 +495,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       }
       AttnSplitPush sp{S + off_["q_rot"], kCacheAddr, vCacheAddr,
                        S + off_["part_out"], S + off_["part_ml"],
+                       treeMasks ? (S + off_["tree_mask"]) : 0ull,
                        c.heads, c.kvHeads, pos0, kvStride, swaW, nSplits,
                        1.0f / std::sqrt(float(c.headDim))};
       uint32_t gBlocks = std::max(1u, (c.heads / c.kvHeads) / 8u);
@@ -621,6 +633,68 @@ void Model::glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t 
 std::vector<uint32_t> Model::glimmer_draft_block(uint32_t anchorTok, uint32_t K) {
   if (!glimmerDflash_) return {};
   return glimmerDflash_->draft_block(anchorTok, pos_, K);
+}
+
+DraftTree Model::glimmer_draft_tree(uint32_t anchorTok, uint32_t maxDraft, float temperature) {
+  if (!glimmerDflash_) {
+    DraftTree t{}; t.nNodes = 1; t.toks[0] = anchorTok; t.parent[0] = -1; t.mask[0] = 1;
+    return t;
+  }
+  return glimmerDflash_->draft_tree(anchorTok, pos_, maxDraft, temperature);
+}
+
+void Model::glimmer_verify_forward_tree(const DraftTree &tree, std::vector<std::vector<float>> &outLogits) {
+  const uint32_t T = tree.nNodes;
+  if (T < 2u || T > 16u)
+    throw sq::Error("glimmer_verify_forward_tree: T=" + std::to_string(T) + " must be in [2, 16]");
+  glimmer_forward_chunk(tree.toks, T, false, /*allLogits=*/true, /*advancePos=*/false,
+                        /*captureTaps=*/true, tree.depthsPacked, tree.mask);
+  const uint32_t V = ck_.config().vocab;
+  outLogits.resize(T);
+  const float *base = reinterpret_cast<const float *>(glimmerVerifyLogits_.map);
+  for (uint32_t t = 0; t < T; ++t) {
+    outLogits[t].resize(V);
+    std::memcpy(outLogits[t].data(), base + uint64_t(t) * glimmerHeadN_, size_t(V) * sizeof(float));
+  }
+}
+
+void Model::glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32_t treeSize,
+                                       const std::vector<float> &finalLogits) {
+  const uint32_t keep = uint32_t(path.size());
+  if (keep == 0u || keep > treeSize)
+    throw sq::Error("glimmer_verify_commit_tree: bad keep=" + std::to_string(keep));
+  bool needCompact = false;
+  uint64_t pathPacked = 0ull;
+  for (uint32_t i = 0; i < keep; ++i) {
+    if (path[i] != i) needCompact = true;
+    pathPacked |= (uint64_t(path[i] & 0xFu) << (i * 4u));
+  }
+  if (needCompact) {
+    const auto &c = ck_.config();
+    const uint64_t swaLayerBytes  = 2ull * c.kvHeads * c.swaWindow * c.headDim * 2ull;
+    const uint64_t fullLayerBytes = 2ull * c.kvHeads * opt_.capacity * c.headDim * 2ull;
+    gpu_.begin();
+    if (glimmerSwaLayers_ > 0u) {
+      KvCompactPush kp{kv_.address, swaLayerBytes, pathPacked,
+                       pos_, keep, c.kvHeads, c.swaWindow, c.swaWindow, treeSize, c.hidden};
+      gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, glimmerSwaLayers_, 1u, 1u);
+    }
+    if (glimmerFullLayers_ > 0u) {
+      KvCompactPush kp{kvExtra_[0].address, fullLayerBytes, pathPacked,
+                       pos_, keep, c.kvHeads, opt_.capacity, 0u, treeSize, c.hidden};
+      gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, glimmerFullLayers_, 1u, 1u);
+    }
+    if (glimmerDflash_ && glimmerTaps_.buffer) {
+      KvCompactPush kp{glimmerTaps_.address, 0ull, pathPacked,
+                       pos_, keep, c.kvHeads, 0u, 0u, treeSize, c.hidden};
+      gpu_.dispatch(pipe_.at("g_kv_compact_taps"), kp, 5u, 1u, 1u);
+    }
+    gpu_.submit_wait();
+  }
+  if (glimmerDflash_)
+    glimmerDflash_->append_taps(glimmerTaps_.address, treeSize, 0u, keep, pos_);
+  pos_ += keep;
+  lastLogits_ = finalLogits;
 }
 
 std::vector<float> Model::glimmer_step(uint32_t token, int stopAfter) {

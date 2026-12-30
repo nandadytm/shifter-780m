@@ -1,0 +1,52 @@
+#version 460
+// In-place KV cache & hidden-tap compaction for accepted PASTree path (path[i] >= i guaranteed!).
+// Mode 0: compact KV layers. Grid: (nLayers, 1, 1), local_size_x = 128 (hd=128).
+// Mode 1: compact 5 hidden taps. Grid: (5, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MODE = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t base, layerStrideBytes, pathPacked;
+  uint pos0, keep, nkv, kvStride, swaWindow, treeSize, hidden;
+} p;
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+
+  if (MODE == 0u) {
+    // Compact layer g's K and V caches for i = 1..keep-1 (i=0 is always root path[0]=0)
+    uint64_t lBase = p.base + uint64_t(g) * p.layerStrideBytes;
+    uint64_t vOff = uint64_t(p.nkv) * uint64_t(p.kvStride) * 256u;
+    for (uint i = 1u; i < p.keep; ++i) {
+      uint srcIdx = uint((p.pathPacked >> (i * 4u)) & 0xFu);
+      if (srcIdx == i) continue;
+      uint srcPos = p.pos0 + srcIdx;
+      uint dstPos = p.pos0 + i;
+      uint srcSlot = (p.swaWindow > 0u) ? (srcPos % p.swaWindow) : srcPos;
+      uint dstSlot = (p.swaWindow > 0u) ? (dstPos % p.swaWindow) : dstPos;
+      for (uint h = 0u; h < p.nkv; ++h) {
+        uint64_t kh = lBase + uint64_t(h) * uint64_t(p.kvStride) * 256u;
+        F16(kh + uint64_t(dstSlot) * 256u).v[tid] = F16(kh + uint64_t(srcSlot) * 256u).v[tid];
+        uint64_t vh = kh + vOff;
+        F16(vh + uint64_t(dstSlot) * 256u).v[tid] = F16(vh + uint64_t(srcSlot) * 256u).v[tid];
+      }
+      barrier();
+    }
+  } else {
+    // Compact tap g's [treeSize, hidden] FP32 rows in-place
+    uint64_t tBase = p.base + uint64_t(g) * uint64_t(p.treeSize) * uint64_t(p.hidden) * 4u;
+    uint n4 = p.hidden >> 2u;
+    for (uint i = 1u; i < p.keep; ++i) {
+      uint srcIdx = uint((p.pathPacked >> (i * 4u)) & 0xFu);
+      if (srcIdx == i) continue;
+      uint64_t srcRow = tBase + uint64_t(srcIdx) * uint64_t(p.hidden) * 4u;
+      uint64_t dstRow = tBase + uint64_t(i) * uint64_t(p.hidden) * 4u;
+      for (uint k = tid; k < n4; k += 128u) {
+        F4(dstRow).v[k] = F4(srcRow).v[k];
+      }
+      barrier();
+    }
+  }
+}

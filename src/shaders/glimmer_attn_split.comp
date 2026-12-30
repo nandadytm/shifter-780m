@@ -8,7 +8,7 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t qIn, kcache, vcache, partOut, partML;
+  uint64_t qIn, kcache, vcache, partOut, partML, treeMaskAddr;
   uint nh, nkv, pos0, kvStride, swaWindow, nSplits;
   float scale;
 } p;
@@ -48,6 +48,7 @@ void main() {
   }
 
   float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  uint tMask = (p.treeMaskAddr != 0ul) ? uint(U16(p.treeMaskAddr).v[t]) : 0xFFFFu;
   float m = -3.402823466e38;
   float l = 0.0;
 
@@ -76,6 +77,8 @@ void main() {
 
     if (hActive) {
       for (uint u = 0u; u < nStep; ++u) {
+        uint kp = kp0 + u;
+        if (p.treeMaskAddr != 0ul && kp >= p.pos0 && (((tMask >> (kp - p.pos0)) & 1u) == 0u)) continue;
         float dotp = 0.0;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) dotp += q[j] * float(sK[u][lane + j * 32u]);
         dotp = subgroupAdd(dotp) * p.scale;

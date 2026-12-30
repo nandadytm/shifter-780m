@@ -1,3 +1,4 @@
+#include <queue>
 // DFlash-2 EXL3 5-layer non-causal block drafter for Muse-Glimmer 1.5 30B (pure Vulkan RDNA3).
 #include "glimmer_dflash.hpp"
 
@@ -428,8 +429,9 @@ void GlimmerDFlash::append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint3
   }
 }
 
-std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K) {
-  if (K == 0u) return {};
+void GlimmerDFlash::run_draft_gpu(uint32_t anchorTok, uint32_t pos, uint32_t K,
+                                  const float *&gateHost, const float *&scoresHost, const uint32_t *&idsHost) {
+  if (K == 0u) { gateHost = nullptr; scoresHost = nullptr; idsHost = nullptr; return; }
   K = std::min<uint32_t>(K, 15u);
   const uint64_t S = scratch_.address;
   const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
@@ -585,9 +587,17 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
   gpu_.submit_wait();
 
   const uint8_t *ioBase = static_cast<const uint8_t *>(io_.map);
-  const float *gateHost   = reinterpret_cast<const float *>(ioBase + gateOff);
-  const float *scoresHost = reinterpret_cast<const float *>(ioBase + scoresOff);
-  const uint32_t *idsHost = reinterpret_cast<const uint32_t *>(ioBase + idsOff);
+  gateHost   = reinterpret_cast<const float *>(ioBase + gateOff);
+  scoresHost = reinterpret_cast<const float *>(ioBase + scoresOff);
+  idsHost    = reinterpret_cast<const uint32_t *>(ioBase + idsOff);
+}
+
+std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K) {
+  if (K == 0u) return {};
+  K = std::min<uint32_t>(K, kM - 1u);
+  const float *gateHost = nullptr, *scoresHost = nullptr;
+  const uint32_t *idsHost = nullptr;
+  run_draft_gpu(anchorTok, pos, K, gateHost, scoresHost, idsHost);
 
   std::vector<uint32_t> out(K);
   if (selPred_ && selSucc_ && selRank_ > 0u) {
@@ -620,6 +630,96 @@ std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t po
     for (uint32_t r = 0; r < K; ++r) out[r] = frN_ ? frIds_[idsHost[r * 16u]] : idsHost[r * 16u];
   }
   return out;
+}
+
+
+DraftTree GlimmerDFlash::draft_tree(uint32_t anchorTok, uint32_t pos, uint32_t maxDraft, float temperature) {
+  DraftTree tree{};
+  tree.nNodes = 1u;
+  tree.toks[0] = anchorTok;
+  tree.parent[0] = -1;
+  tree.depth[0] = 0u;
+  tree.mask[0] = 1u;
+  tree.depthsPacked = 0ull;
+  if (maxDraft == 0u) return tree;
+  const uint32_t K = std::min<uint32_t>(maxDraft, kM - 1u);
+
+  const float *gateHost = nullptr, *scoresHost = nullptr;
+  const uint32_t *idsHost = nullptr;
+  run_draft_gpu(anchorTok, pos, K, gateHost, scoresHost, idsHost);
+
+  auto bf16f = [](uint16_t h) -> float {
+    uint32_t u = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  const bool hasSel = (selPred_ && selSucc_ && selRank_ > 0u);
+  const float treeTemp = (temperature > 0.1f) ? temperature : 0.7f;
+  const float invTemp = 1.0f / treeTemp;
+
+  struct Edge {
+    float logP;
+    uint32_t parent;
+    uint32_t tok;
+    bool operator<(const Edge &o) const { return logP < o.logP; }
+  };
+  std::priority_queue<Edge> pq;
+  float nodeLogP[16] = {};
+
+  auto expand = [&](uint32_t u) {
+    uint32_t r = tree.depth[u];
+    if (r >= K) return;
+    float sc[16];
+    uint32_t cids[16];
+    float pg[256];
+    if (hasSel) {
+      const float *gRow = gateHost + uint64_t(r) * selRank_;
+      const uint16_t *pRow = selPred_ + uint64_t(tree.toks[u]) * selRank_;
+      for (uint32_t k = 0; k < selRank_; ++k) pg[k] = bf16f(pRow[k]) * gRow[k];
+    }
+    float mx = -1e30f;
+    for (uint32_t c = 0; c < 16u; ++c) {
+      uint32_t cid = frN_ ? frIds_[idsHost[r * 16u + c]] : idsHost[r * 16u + c];
+      cids[c] = cid;
+      float s = scoresHost[r * 16u + c];
+      if (hasSel) {
+        const uint16_t *sRow = selSucc_ + uint64_t(cid) * selRank_;
+        float dot = 0.0f;
+        for (uint32_t k = 0; k < selRank_; ++k) dot += pg[k] * bf16f(sRow[k]);
+        s += dot;
+      }
+      sc[c] = s * invTemp;
+      mx = std::max(mx, sc[c]);
+    }
+    float sumExp = 0.0f;
+    for (uint32_t c = 0; c < 16u; ++c) sumExp += std::exp(sc[c] - mx);
+    float logZ = mx + std::log(std::max(sumExp, 1e-30f));
+    for (uint32_t c = 0; c < 16u; ++c) {
+      pq.push({nodeLogP[u] + (sc[c] - logZ), u, cids[c]});
+    }
+  };
+
+  expand(0u);
+  while (tree.nNodes < K + 1u && !pq.empty()) {
+    Edge e = pq.top();
+    pq.pop();
+    // Skip duplicate (parent, tok)
+    bool dup = false;
+    for (uint32_t i = 1u; i < tree.nNodes; ++i) {
+      if (uint32_t(tree.parent[i]) == e.parent && tree.toks[i] == e.tok) { dup = true; break; }
+    }
+    if (dup) continue;
+    uint32_t v = tree.nNodes++;
+    tree.toks[v] = e.tok;
+    tree.parent[v] = int8_t(e.parent);
+    tree.depth[v] = uint8_t(tree.depth[e.parent] + 1u);
+    tree.mask[v] = uint16_t(tree.mask[e.parent] | (1u << v));
+    tree.depthsPacked |= (uint64_t(tree.depth[v] & 0xFu) << (v * 4u));
+    nodeLogP[v] = e.logP;
+    expand(v);
+  }
+  return tree;
 }
 
 } // namespace eng
