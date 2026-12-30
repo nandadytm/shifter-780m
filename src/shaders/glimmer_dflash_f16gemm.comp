@@ -1,0 +1,29 @@
+#version 460
+// Batched FP16 weight GEMV/GEMM for DFlash-2 conv kernel_projection: Y[M, N] = X[M, K] * W_f16[N, K]^T.
+// Each workgroup computes 4 output rows n0..n0+3 for 1 token m (or 1 row per wave).
+// Grid: ((N + 3) / 4, M, 1), local_size_x = 128 (4 waves, 1 output channel per wave).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, y;
+  uint M, N, K, pad_;
+} p;
+void main() {
+  uint n = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  uint m = gl_WorkGroupID.y;
+  uint lane = gl_SubgroupInvocationID;
+  if (n >= p.N || m >= p.M) return;
+
+  uint k4 = p.K >> 2u;
+  F4 X4 = F4(p.x + uint64_t(m) * p.K * 4u);
+  V2U W2 = V2U(p.w + uint64_t(n) * p.K * 2u);
+  float acc = 0.0;
+  for (uint i = lane; i < k4; i += 32u) {
+    vec4 xv = X4.v[i];
+    uvec2 wp = W2.v[i];
+    vec4 wv = vec4(unpackHalf2x16(wp.x), unpackHalf2x16(wp.y));
+    acc += dot(xv, wv);
+  }
+  acc = subgroupAdd(acc);
+  if (lane == 0u) F32(p.y + (uint64_t(m) * p.N + n) * 4u).v[0] = acc;
+}

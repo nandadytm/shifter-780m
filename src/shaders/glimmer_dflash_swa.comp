@@ -1,0 +1,85 @@
+#version 460
+// DFlash-2 joint SWA attention: query (r, h) attends to [max(0, pos+r-W+1)..pos-1] in FP16 ring + all M noise rows.
+// 8 waves (256 threads) stream every 8th key position, then merge online softmax in LDS.
+// Grid: (nh, M, 1), local_size_x = 256.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kNoise, vNoise, kcache, vcache, out_;
+  uint nh, nkv, M, pos, swaWindow;
+  float scale;
+} p;
+
+shared float s_acc[8][128];
+shared float s_m[8];
+shared float s_d[8];
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint r = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint w = gl_SubgroupID; // 0..7
+
+  uint kvh = h / (p.nh / p.nkv);
+  uint qOff = (r * p.nh + h) * 128u + lane;
+  float qv[4], yv[4];
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    qv[j] = F32(p.q).v[qOff + j * 32u];
+    yv[j] = 0.0;
+  }
+
+  uint lo = (p.pos + r + 1u > p.swaWindow) ? (p.pos + r + 1u - p.swaWindow) : 0u;
+  uint hi = p.pos + p.M;
+  float mx = -3.402823466e38;
+  float den = 0.0;
+
+  for (uint kp = lo + w; kp < hi; kp += 8u) {
+    float dotp = 0.0;
+    float vv[4];
+    if (kp < p.pos) {
+      uint slot = kp % p.swaWindow;
+      uint cOff = (slot * p.nkv + kvh) * 128u + lane;
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        dotp += qv[j] * float(F16(p.kcache).v[cOff + j * 32u]);
+        vv[j] = float(F16(p.vcache).v[cOff + j * 32u]);
+      }
+    } else {
+      uint nr = kp - p.pos;
+      uint nOff = (nr * p.nkv + kvh) * 128u + lane;
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        dotp += qv[j] * F32(p.kNoise).v[nOff + j * 32u];
+        vv[j] = F32(p.vNoise).v[nOff + j * 32u];
+      }
+    }
+    dotp = subgroupAdd(dotp) * p.scale;
+    float nmx = max(mx, dotp);
+    float old = (den > 0.0) ? exp(mx - nmx) : 0.0;
+    float add = exp(dotp - nmx);
+    den = den * old + add;
+    mx = nmx;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) yv[j] = yv[j] * old + add * vv[j];
+  }
+
+  if (lane == 0u) {
+    s_m[w] = mx;
+    s_d[w] = den;
+  }
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) s_acc[w][lane + j * 32u] = yv[j];
+  barrier();
+
+  if (tid < 128u) {
+    float gmx = -3.402823466e38;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) if (s_d[i] > 0.0) gmx = max(gmx, s_m[i]);
+    float val = 0.0, gden = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+      if (s_d[i] > 0.0) {
+        float sc = exp(s_m[i] - gmx);
+        val += sc * s_acc[i][tid];
+        gden += sc * s_d[i];
+      }
+    }
+    F32(p.out_).v[(r * p.nh + h) * 128u + tid] = (gden > 0.0) ? (val / gden) : 0.0;
+  }
+}

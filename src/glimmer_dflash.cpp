@@ -1,0 +1,410 @@
+// DFlash-2 EXL3 5-layer non-causal block drafter for Muse-Glimmer 1.5 30B (pure Vulkan RDNA3).
+#include "glimmer_dflash.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using json = nlohmann::json;
+
+namespace {
+
+struct RmsPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
+struct QuantPush { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
+struct GemvPush { uint64_t trellis, a_rec, svh, out_, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+struct GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
+struct GatherPush { uint64_t taps, out_; uint32_t rows, srcStrideRows, H, srcRowOff; };
+struct F16GemmPush { uint64_t x, w, y; uint32_t M, N, K, pad_; };
+struct ConvPush { uint64_t x, delta, base, y; uint32_t M, H, side, addToY; };
+struct RopePush { uint64_t x, w, vIn, kcache, vcache; uint32_t heads, pos0, swaWindow, isContext; float eps, ropeTheta; };
+struct SwaPush { uint64_t q, kNoise, vNoise, kcache, vcache, out_; uint32_t nh, nkv, M, pos, swaWindow; float scale; };
+
+static uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
+
+static uint32_t parse_exl3_bits(uint64_t w16) {
+  if (w16 == 40u) return 25u;
+  if (w16 == 56u) return 35u;
+  if (w16 % 16u == 0u && w16 / 16u >= 2u && w16 / 16u <= 8u) return uint32_t(w16 / 16u);
+  throw sq::Error("DFlash-2 unsupported EXL3 trellis width " + std::to_string(w16));
+}
+
+} // namespace
+
+namespace eng {
+
+GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
+                             const std::filesystem::path &draftDir,
+                             const std::filesystem::path &spv,
+                             uint64_t targetHeadCore, uint64_t targetHeadSuh, uint64_t targetHeadSvh,
+                             uint32_t targetHeadBits, uint32_t targetHeadN,
+                             const vk::Buffer &verifyLogitsHost)
+    : gpu_(gpu), targetCk_(targetCk),
+      targetHeadCore_(targetHeadCore), targetHeadSuh_(targetHeadSuh), targetHeadSvh_(targetHeadSvh),
+      targetHeadBits_(targetHeadBits), targetHeadN_(targetHeadN),
+      verifyLogitsHost_(verifyLogitsHost) {
+  auto t0 = std::chrono::steady_clock::now();
+
+  auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
+    return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
+  };
+
+  pipe_["rms"]          = mk("rmsnorm", sizeof(RmsPush), {0u, 0u, 0u});
+  pipe_["quant_r0"]     = mk("glimmer_exl3_quant", sizeof(QuantPush), {0u, 0u, 0u});
+  pipe_["quant_swig_h"] = mk("glimmer_exl3_quant", sizeof(QuantPush), {1u, 1u, 0u});
+  pipe_["gather"]       = mk("glimmer_dflash_gather_taps", sizeof(GatherPush));
+  pipe_["f16gemm"]      = mk("glimmer_dflash_f16gemm", sizeof(F16GemmPush));
+  pipe_["conv"]         = mk("glimmer_dflash_conv", sizeof(ConvPush));
+  pipe_["rope"]         = mk("glimmer_dflash_rope", sizeof(RopePush));
+  pipe_["swa"]          = mk("glimmer_dflash_swa", sizeof(SwaPush));
+
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+    uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
+    pipe_["gemv_" + std::to_string(b)] = mk("exl3_gemv", sizeof(GemvPush), {b, 0u, 0u, nWaves});
+    if (gpu_.info().cooperativeMatrix) {
+      pipe_["gemm64_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(GemmPush), {b, 64u, 0u});
+      pipe_["gemm64_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(GemmPush), {b, 64u, 1u});
+    }
+  }
+
+  auto sfPath = std::filesystem::is_directory(draftDir) ? (draftDir / "model.safetensors") : draftDir;
+  int fd = ::open(sfPath.c_str(), O_RDONLY);
+  if (fd < 0) throw sq::Error("DFlash-2 cannot open " + sfPath.string());
+  struct stat sb {};
+  fstat(fd, &sb);
+  const std::size_t fsz = std::size_t(sb.st_size);
+  void *mp = mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd, 0);
+  if (mp == MAP_FAILED) { ::close(fd); throw sq::Error("DFlash-2 mmap failed"); }
+  const uint8_t *base = static_cast<const uint8_t *>(mp);
+
+  uint64_t hdrLen = 0;
+  std::memcpy(&hdrLen, base, 8);
+  json hdr = json::parse(base + 8, base + 8 + hdrLen);
+  const uint64_t dataOff = 8ull + hdrLen;
+
+  struct Item { std::string name; uint64_t fileOff; uint64_t size; };
+  std::vector<Item> items;
+  struct RawInfo { uint64_t off, size; std::vector<uint64_t> shape; };
+  std::map<std::string, RawInfo> info;
+  for (auto &[name, v] : hdr.items()) {
+    if (name == "__metadata__") continue;
+    if (name.rfind("candidate_selector.", 0) == 0) continue;
+    if (name.size() > 5 && name.compare(name.size() - 5, 5, ".mul1") == 0) continue;
+    uint64_t o0 = v["data_offsets"][0], o1 = v["data_offsets"][1];
+    std::vector<uint64_t> sh;
+    for (auto &d : v["shape"]) sh.push_back(d.get<uint64_t>());
+    info[name] = {dataOff + o0, o1 - o0, std::move(sh)};
+    items.push_back({name, dataOff + o0, o1 - o0});
+  }
+
+  constexpr uint64_t kMaxArena = 1024ull * 1024ull * 1024ull;
+  struct Pl { size_t itemIdx, arenaIdx; uint64_t off; };
+  std::vector<uint64_t> aSizes;
+  std::vector<Pl> pls;
+  for (size_t i = 0; i < items.size(); ++i) {
+    uint64_t sz = align256(items[i].size);
+    if (aSizes.empty() || aSizes.back() + sz > kMaxArena) aSizes.push_back(0);
+    pls.push_back({i, aSizes.size() - 1, aSizes.back()});
+    aSizes.back() += sz;
+  }
+  uint64_t weightBytes = 0;
+  for (uint64_t sz : aSizes) {
+    arenas_.push_back(gpu_.alloc(sz, "dflash_weights"));
+    weightBytes += sz;
+  }
+  for (const auto &pl : pls) {
+    const auto &it = items[pl.itemIdx];
+    const auto &ar = arenas_[pl.arenaIdx];
+    addr_[it.name] = ar.address + pl.off;
+    gpu_.upload_stage_fd(fd, it.fileOff, ar, pl.off, it.size);
+  }
+  gpu_.upload_flush();
+  munmap(mp, fsz);
+  ::close(fd);
+
+  auto reg_exl3 = [&](const std::string &pfx) {
+    const auto &ti = info.at(pfx + ".trellis");
+    Exl3Mat m;
+    m.core = addr_.at(pfx + ".trellis");
+    m.suh = addr_.at(pfx + ".suh");
+    m.svh = addr_.at(pfx + ".svh");
+    m.k = uint32_t(ti.shape[0] * 16u);
+    m.n = uint32_t(ti.shape[1] * 16u);
+    m.bits = parse_exl3_bits(ti.shape[2]);
+    exl3_[pfx] = m;
+  };
+  reg_exl3("fc");
+  for (uint32_t L = 0; L < kLayers; ++L) {
+    std::string p = "layers." + std::to_string(L) + ".";
+    for (const char *proj : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                             "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"}) {
+      reg_exl3(p + proj);
+    }
+  }
+
+  const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
+  kv_ = gpu_.alloc(uint64_t(kLayers) * layerKvBytes, "dflash_kv");
+  gpu_.fill_zero(kv_);
+
+  constexpr uint32_t kAppChunk = 64u;
+  uint64_t cur = 0;
+  auto bump = [&](const char *name, uint64_t bytes) {
+    cur = align256(cur);
+    off_[name] = cur;
+    cur += bytes;
+  };
+  bump("taps_cat", uint64_t(kAppChunk) * (5ull * kH) * 4ull);
+  bump("ctx",      uint64_t(kAppChunk) * kH * 4ull);
+  bump("x",        uint64_t(kAppChunk) * kH * 4ull);
+  bump("norm",     uint64_t(kAppChunk) * kH * 4ull);
+  bump("prep",     uint64_t(kM) * kH * 4ull);
+  bump("branch",   uint64_t(kAppChunk) * kH * 4ull);
+  bump("delta",    uint64_t(kM) * 1664ull * 4ull);
+  bump("q",        uint64_t(kM) * kQ * 4ull);
+  bump("k",        uint64_t(kAppChunk) * kKV * 4ull);
+  bump("v",        uint64_t(kAppChunk) * kKV * 4ull);
+  bump("aout",     uint64_t(kM) * kQ * 4ull);
+  bump("mlp_gu",   uint64_t(kM) * (2ull * kF) * 2ull);
+  bump("a_rec0",   uint64_t(kAppChunk) * (16ull + 5ull * kH));
+  bump("a_rec1",   uint64_t(kAppChunk) * (16ull + kH));
+  bump("a_rec2",   uint64_t(kAppChunk) * (16ull + kH));
+  bump("gemm_cnt", 16ull);
+  bump("gemm_off", 16ull);
+  scratch_ = gpu_.alloc(cur, "dflash_scratch");
+  io_ = gpu_.alloc_host(align256(uint64_t(kM) * kH * 4ull), "dflash_io");
+
+  double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr, "dflash2: ready (5 layers, %.2f GiB weights, 40 MiB KV) in %.2f s\n",
+               double(weightBytes) / (1024.0 * 1024.0 * 1024.0), sec);
+}
+
+GlimmerDFlash::~GlimmerDFlash() {
+  for (auto &b : arenas_) gpu_.free(b);
+  gpu_.free(kv_);
+  gpu_.free(scratch_);
+  gpu_.free(io_);
+}
+
+void GlimmerDFlash::reset() {
+  if (kv_.buffer) gpu_.fill_zero(kv_);
+}
+
+void GlimmerDFlash::quant_only(const Exl3Mat &m, uint64_t inAddr, uint32_t T, uint64_t recAddr,
+                               bool swiglu, uint32_t inStride, bool inFp16) {
+  const uint32_t K = m.k;
+  const uint32_t xStride = inStride ? inStride : (swiglu ? (2u * K) : K);
+  const uint32_t aStrideB = 16u + K;
+  QuantPush qp{inAddr, m.suh, recAddr, K, xStride, aStrideB, 0u};
+  gpu_.dispatch(pipe_.at((swiglu && inFp16) ? "quant_swig_h" : "quant_r0"), qp, T, 1, 1);
+}
+
+void GlimmerDFlash::gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uint64_t outAddr,
+                             uint32_t outStride, uint32_t outColOff, bool outFp16) {
+  const uint32_t aStrideB = 16u + m.k;
+  const std::string bs = std::to_string(m.bits);
+  const std::string pfx = outFp16 ? "gemm64_h_" : "gemm64_";
+  if (T >= 8u && pipe_.count(pfx + bs)) {
+    GemmPush mp{m.core, recAddr, m.svh, outAddr,
+                scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
+                m.k, m.n, 0u, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at(pfx + bs), mp, m.n / 128u, 1u, 1u);
+  } else {
+    GemvPush vp{m.core, recAddr, m.svh, outAddr, 0ull, m.k, m.n, 0u, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at("gemv_" + bs), vp, m.n / 128u, T, 1u);
+  }
+}
+
+void GlimmerDFlash::append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
+                                uint32_t nRows, uint32_t pos0) {
+  if (nRows == 0u) return;
+  const uint64_t S = scratch_.address;
+  const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
+  const uint64_t vOffBytes = uint64_t(kW) * kKV * 2ull;
+
+  uint32_t done = 0u;
+  while (done < nRows) {
+    uint32_t ch = std::min<uint32_t>(64u, nRows - done);
+    if (ch >= 8u) {
+      uint32_t zero = 0u;
+      gpu_.upload(scratch_, off_["gemm_cnt"], &ch, 4);
+      gpu_.upload(scratch_, off_["gemm_off"], &zero, 4);
+    }
+    gpu_.begin();
+    {
+      GatherPush gp{tapsAddr, S + off_["taps_cat"], ch, srcStrideRows, kH, srcRowOff + done};
+      gpu_.dispatch(pipe_.at("gather"), gp, (ch * 5u * kH + 255u) / 256u, 1, 1);
+      gpu_.barrier();
+    }
+    quant_only(exl3_.at("fc"), S + off_["taps_cat"], ch, S + off_["a_rec0"]);
+    gpu_.barrier();
+    gem_only(exl3_.at("fc"), S + off_["a_rec0"], ch, S + off_["branch"], kH);
+    gpu_.barrier();
+    {
+      RmsPush rp{S + off_["branch"], addr_.at("hidden_norm.weight"), S + off_["ctx"], 0ull, kH, 0u, 1e-5f};
+      gpu_.dispatch(pipe_.at("rms"), rp, ch, 1, 1);
+      gpu_.barrier();
+    }
+    for (uint32_t L = 0; L < kLayers; ++L) {
+      std::string p = "layers." + std::to_string(L) + ".";
+      const auto &mk = exl3_.at(p + "self_attn.k_proj");
+      const auto &mv = exl3_.at(p + "self_attn.v_proj");
+      quant_only(mk, S + off_["ctx"], ch, S + off_["a_rec0"]);
+      quant_only(mv, S + off_["ctx"], ch, S + off_["a_rec1"]);
+      gpu_.barrier();
+      gem_only(mk, S + off_["a_rec0"], ch, S + off_["k"], kKV);
+      gem_only(mv, S + off_["a_rec1"], ch, S + off_["v"], kKV);
+      gpu_.barrier();
+      uint64_t lBase = kv_.address + uint64_t(L) * layerKvBytes;
+      RopePush rp{S + off_["k"], addr_.at(p + "self_attn.k_norm.weight"), S + off_["v"],
+                  lBase, lBase + vOffBytes, kKvHeads, pos0 + done, kW, 1u, 1e-5f, 500000.0f};
+      gpu_.dispatch(pipe_.at("rope"), rp, kKvHeads, ch, 1);
+      gpu_.barrier();
+    }
+    gpu_.submit_wait();
+    done += ch;
+  }
+}
+
+std::vector<uint32_t> GlimmerDFlash::draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K) {
+  if (K == 0u) return {};
+  K = std::min<uint32_t>(K, 15u);
+  const uint64_t S = scratch_.address;
+  const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
+  const uint64_t vOffBytes = uint64_t(kW) * kKV * 2ull;
+
+  float *embDst = reinterpret_cast<float *>(io_.map);
+  targetCk_.embed_exl3(anchorTok, embDst);
+  targetCk_.embed_exl3(kMaskTok, embDst + kH);
+  for (uint32_t r = 2u; r < kM; ++r) {
+    std::memcpy(embDst + uint64_t(r) * kH, embDst + kH, kH * sizeof(float));
+  }
+
+  uint32_t mVal = kM, zero = 0u;
+  gpu_.upload(scratch_, off_["gemm_cnt"], &mVal, 4);
+  gpu_.upload(scratch_, off_["gemm_off"], &zero, 4);
+
+  gpu_.begin();
+  gpu_.copy(io_, 0, scratch_, off_["x"], uint64_t(kM) * kH * 4ull);
+  gpu_.barrier();
+
+  for (uint32_t L = 0; L < kLayers; ++L) {
+    std::string p = "layers." + std::to_string(L) + ".";
+    {
+      RmsPush rp{S + off_["x"], addr_.at(p + "input_layernorm.weight"), S + off_["norm"], 0ull, kH, 0u, 1e-5f};
+      gpu_.dispatch(pipe_.at("rms"), rp, kM, 1, 1);
+      gpu_.barrier();
+      F16GemmPush fp{S + off_["norm"], addr_.at(p + "attention_conv.kernel_projection.weight"),
+                     S + off_["delta"], kM, 1664u, kH, 0u};
+      gpu_.dispatch(pipe_.at("f16gemm"), fp, (1664u + 3u) / 4u, kM, 1);
+      gpu_.barrier();
+      ConvPush cp{S + off_["norm"], S + off_["delta"], addr_.at(p + "attention_conv.base_kernel"),
+                  S + off_["prep"], kM, kH, 0u, 0u};
+      gpu_.dispatch(pipe_.at("conv"), cp, (kM * kH + 255u) / 256u, 1, 1);
+      gpu_.barrier();
+    }
+    const auto &mq = exl3_.at(p + "self_attn.q_proj");
+    const auto &mk = exl3_.at(p + "self_attn.k_proj");
+    const auto &mv = exl3_.at(p + "self_attn.v_proj");
+    const auto &mo = exl3_.at(p + "self_attn.o_proj");
+    quant_only(mq, S + off_["prep"], kM, S + off_["a_rec0"]);
+    quant_only(mk, S + off_["prep"], kM, S + off_["a_rec1"]);
+    quant_only(mv, S + off_["prep"], kM, S + off_["a_rec2"]);
+    gpu_.barrier();
+    gem_only(mq, S + off_["a_rec0"], kM, S + off_["q"], kQ);
+    gem_only(mk, S + off_["a_rec1"], kM, S + off_["k"], kKV);
+    gem_only(mv, S + off_["a_rec2"], kM, S + off_["v"], kKV);
+    gpu_.barrier();
+    {
+      RopePush rq{S + off_["q"], addr_.at(p + "self_attn.q_norm.weight"), 0ull, 0ull, 0ull,
+                  kHeads, pos, kW, 0u, 1e-5f, 500000.0f};
+      RopePush rk{S + off_["k"], addr_.at(p + "self_attn.k_norm.weight"), 0ull, 0ull, 0ull,
+                  kKvHeads, pos, kW, 0u, 1e-5f, 500000.0f};
+      gpu_.dispatch(pipe_.at("rope"), rq, kHeads, kM, 1);
+      gpu_.dispatch(pipe_.at("rope"), rk, kKvHeads, kM, 1);
+      gpu_.barrier();
+      uint64_t lBase = kv_.address + uint64_t(L) * layerKvBytes;
+      SwaPush sp{S + off_["q"], S + off_["k"], S + off_["v"], lBase, lBase + vOffBytes,
+                 S + off_["aout"], kHeads, kKvHeads, kM, pos, kW, 1.0f / std::sqrt(float(kHd))};
+      gpu_.dispatch(pipe_.at("swa"), sp, kHeads, kM, 1);
+      gpu_.barrier();
+    }
+    quant_only(mo, S + off_["aout"], kM, S + off_["a_rec0"]);
+    gpu_.barrier();
+    gem_only(mo, S + off_["a_rec0"], kM, S + off_["branch"], kH);
+    gpu_.barrier();
+    {
+      ConvPush cp{S + off_["branch"], S + off_["delta"], addr_.at(p + "attention_conv.base_kernel"),
+                  S + off_["x"], kM, kH, 1u, 1u};
+      gpu_.dispatch(pipe_.at("conv"), cp, (kM * kH + 255u) / 256u, 1, 1);
+      gpu_.barrier();
+    }
+
+    {
+      RmsPush rp{S + off_["x"], addr_.at(p + "post_attention_layernorm.weight"), S + off_["norm"], 0ull, kH, 0u, 1e-5f};
+      gpu_.dispatch(pipe_.at("rms"), rp, kM, 1, 1);
+      gpu_.barrier();
+      F16GemmPush fp{S + off_["norm"], addr_.at(p + "mlp_conv.kernel_projection.weight"),
+                     S + off_["delta"], kM, 1664u, kH, 0u};
+      gpu_.dispatch(pipe_.at("f16gemm"), fp, (1664u + 3u) / 4u, kM, 1);
+      gpu_.barrier();
+      ConvPush cp{S + off_["norm"], S + off_["delta"], addr_.at(p + "mlp_conv.base_kernel"),
+                  S + off_["prep"], kM, kH, 0u, 0u};
+      gpu_.dispatch(pipe_.at("conv"), cp, (kM * kH + 255u) / 256u, 1, 1);
+      gpu_.barrier();
+    }
+    const auto &mg = exl3_.at(p + "mlp.gate_proj");
+    const auto &mu = exl3_.at(p + "mlp.up_proj");
+    const auto &md = exl3_.at(p + "mlp.down_proj");
+    quant_only(mg, S + off_["prep"], kM, S + off_["a_rec0"]);
+    quant_only(mu, S + off_["prep"], kM, S + off_["a_rec1"]);
+    gpu_.barrier();
+    gem_only(mg, S + off_["a_rec0"], kM, S + off_["mlp_gu"], 2u * kF, 0u, true);
+    gem_only(mu, S + off_["a_rec1"], kM, S + off_["mlp_gu"], 2u * kF, kF, true);
+    gpu_.barrier();
+    quant_only(md, S + off_["mlp_gu"], kM, S + off_["a_rec0"], true, 2u * kF, true);
+    gpu_.barrier();
+    gem_only(md, S + off_["a_rec0"], kM, S + off_["branch"], kH);
+    gpu_.barrier();
+    {
+      ConvPush cp{S + off_["branch"], S + off_["delta"], addr_.at(p + "mlp_conv.base_kernel"),
+                  S + off_["x"], kM, kH, 1u, 1u};
+      gpu_.dispatch(pipe_.at("conv"), cp, (kM * kH + 255u) / 256u, 1, 1);
+      gpu_.barrier();
+    }
+  }
+
+  {
+    RmsPush rp{S + off_["x"] + uint64_t(kH) * 4ull, addr_.at("norm.weight"), S + off_["norm"], 0ull, kH, 0u, 1e-5f};
+    gpu_.dispatch(pipe_.at("rms"), rp, K, 1, 1);
+    gpu_.barrier();
+  }
+  Exl3Mat head{targetHeadCore_, targetHeadSuh_, targetHeadSvh_, targetHeadN_, kH, targetHeadBits_};
+  quant_only(head, S + off_["norm"], K, S + off_["a_rec0"]);
+  gpu_.barrier();
+  gem_only(head, S + off_["a_rec0"], K, verifyLogitsHost_.address, targetHeadN_, 0u, false);
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+
+  const uint32_t V = targetCk_.config().vocab;
+  const float *base = reinterpret_cast<const float *>(verifyLogitsHost_.map);
+  std::vector<uint32_t> out(K);
+  for (uint32_t r = 0; r < K; ++r) {
+    const float *row = base + uint64_t(r) * targetHeadN_;
+    uint32_t best = 0;
+    float bv = row[0];
+    for (uint32_t v = 1; v < V; ++v) {
+      if (row[v] > bv) { bv = row[v]; best = v; }
+    }
+    out[r] = best;
+  }
+  return out;
+}
+
+} // namespace eng

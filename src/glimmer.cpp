@@ -173,7 +173,16 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   ioLogitsOff_ = embBytes;
   const uint64_t logitsBytes = align256(uint64_t(glimmerHeadN_) * 4ull);
   io_ = gpu_.alloc_host(embBytes + logitsBytes, "glimmer_io");
+  glimmerVerifyLogits_ = gpu_.alloc_host(align256(16ull * uint64_t(glimmerHeadN_) * 4ull), "glimmer_verify_logits");
+  glimmerTaps_ = gpu_.alloc(align256(5ull * uint64_t(kGlimmerChunkT) * H * 4ull), "glimmer_taps");
 
+  if (!opt_.draft.empty()) {
+    const sq::Weight &hw = ck_.weight("text.output_head");
+    glimmerDflash_ = std::make_unique<GlimmerDFlash>(
+        gpu_, ck_, opt_.draft, spv,
+        addr(hw.core), addr(hw.suh), addr(hw.svh), hw.exl3Bits, glimmerHeadN_,
+        glimmerVerifyLogits_);
+  }
   pos_ = 0;
   lastLogits_.clear();
 
@@ -292,6 +301,7 @@ void Model::glimmer_reset() {
   pos_ = 0;
   lastLogits_.clear();
   if (kv_.buffer) gpu_.fill_zero(kv_);
+  if (glimmerDflash_) glimmerDflash_->reset();
   for (auto &b : kvExtra_) gpu_.fill_zero(b);
 }
 
@@ -344,7 +354,8 @@ void Model::glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T
   glimmer_gem_only(wname, recAddr, T, outAddr, outStride, outColOff, useRes);
 }
 
-void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits) {
+void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits,
+                                  bool allLogits, bool advancePos, bool captureTaps) {
   const auto &c = ck_.config();
   if (pos_ + T > opt_.capacity)
     throw sq::Error("Glimmer KV cache capacity exceeded (" + std::to_string(pos_ + T) + " > " +
@@ -487,16 +498,41 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.dispatch(pipe_.at("g_post_add"), pna, T, 1, 1);
       gpu_.barrier();
     }
+    if (captureTaps) {
+      static constexpr uint32_t kTapLayers[5] = {1u, 13u, 25u, 37u, 49u};
+      for (uint32_t ti = 0; ti < 5u; ++ti) {
+        if (L == kTapLayers[ti]) {
+          gpu_.copy(scratch_, off_["x"], glimmerTaps_, uint64_t(ti) * T * H * 4ull, uint64_t(T) * H * 4ull);
+          gpu_.barrier();
+          break;
+        }
+      }
+    }
   }
 
-  if (computeLogits) {
+  if (allLogits) {
+    {
+      RmsPush rp{S + off_["x"], addr(ck_.param_tensor("text/final_norm")), S + off_["xn"], 0ull, H, 0u, c.eps};
+      gpu_.dispatch(pipe_.at("g_rms"), rp, T, 1, 1);
+      gpu_.barrier();
+    }
+    const bool headRes = (T < 8u);
+    glimmer_quant_only("text.output_head", S + off_["xn"], T, S + off_["a_rec0"], headRes);
+    gpu_.barrier();
+    glimmer_gem_only("text.output_head", S + off_["a_rec0"], T, glimmerVerifyLogits_.address, glimmerHeadN_, 0u, headRes, false);
+    gpu_.barrier();
+    {
+      LogitCapPush cp{glimmerVerifyLogits_.address, glimmerHeadN_, c.vocab, c.outputMultiplier, c.logitSoftcap};
+      gpu_.dispatch(pipe_.at("g_logit_cap"), cp, (glimmerHeadN_ + 255u) / 256u, T, 1);
+      gpu_.host_barrier();
+    }
+  } else if (computeLogits) {
     const uint64_t xLast = S + off_["x"] + uint64_t(T - 1u) * H * 4ull;
     {
       RmsPush rp{xLast, addr(ck_.param_tensor("text/final_norm")), S + off_["xn"], 0ull, H, 0u, c.eps};
       gpu_.dispatch(pipe_.at("g_rms"), rp, 1, 1, 1);
       gpu_.barrier();
     }
-    // Keep RESIDUAL=1 on lm_head for maximum logit accuracy
     glimmer_linear("text.output_head", S + off_["xn"], 1u, io_.address + ioLogitsOff_, glimmerHeadN_, 0u, false, 0u, true);
     gpu_.barrier();
     {
@@ -507,29 +543,70 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   }
 
   gpu_.submit_wait();
-  pos_ += T;
+  if (advancePos) pos_ += T;
 
-  if (computeLogits) {
+  if (computeLogits && !allLogits) {
     lastLogits_.resize(c.vocab);
     const float *src = reinterpret_cast<const float *>(static_cast<const uint8_t *>(io_.map) + ioLogitsOff_);
     std::memcpy(lastLogits_.data(), src, size_t(c.vocab) * sizeof(float));
   }
 }
 
+void Model::glimmer_verify_forward(const std::vector<uint32_t> &tokens,
+                                   std::vector<std::vector<float>> &outLogits) {
+  const uint32_t T = uint32_t(tokens.size());
+  if (T < 2u || T > 16u)
+    throw sq::Error("glimmer_verify_forward: T=" + std::to_string(T) + " must be in [2, 16]");
+  glimmer_forward_chunk(tokens.data(), T, false, /*allLogits=*/true, /*advancePos=*/false, /*captureTaps=*/true);
+  const uint32_t V = ck_.config().vocab;
+  outLogits.resize(T);
+  const float *base = reinterpret_cast<const float *>(glimmerVerifyLogits_.map);
+  for (uint32_t t = 0; t < T; ++t) {
+    outLogits[t].resize(V);
+    std::memcpy(outLogits[t].data(), base + uint64_t(t) * glimmerHeadN_, size_t(V) * sizeof(float));
+  }
+}
+
+void Model::glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                                  const std::vector<float> &finalLogits) {
+  if (keep == 0u || keep > tokens.size())
+    throw sq::Error("glimmer_verify_commit: bad keep=" + std::to_string(keep));
+  if (glimmerDflash_)
+    glimmerDflash_->append_taps(glimmerTaps_.address, uint32_t(tokens.size()), 0u, keep, pos_);
+  pos_ += keep;
+  lastLogits_ = finalLogits;
+}
+
+std::vector<uint32_t> Model::glimmer_draft_block(uint32_t anchorTok, uint32_t K) {
+  if (!glimmerDflash_) return {};
+  return glimmerDflash_->draft_block(anchorTok, pos_, K);
+}
+
 std::vector<float> Model::glimmer_step(uint32_t token, int stopAfter) {
   (void)stopAfter;
-  glimmer_forward_chunk(&token, 1u, true);
+  const uint32_t p0 = pos_;
+  const bool needTaps = (glimmerDflash_ != nullptr);
+  glimmer_forward_chunk(&token, 1u, true, false, true, needTaps);
+  if (needTaps) glimmerDflash_->append_taps(glimmerTaps_.address, 1u, 0u, 1u, p0);
   return lastLogits_;
 }
 
 void Model::glimmer_prefill(const std::vector<uint32_t> &ids) {
   if (ids.empty()) return;
+  const size_t total = ids.size();
+  const size_t tapStart = (total > 2048u) ? (total - 2048u) : 0u;
   size_t i = 0;
-  while (i < ids.size()) {
+  while (i < total) {
     uint32_t maxC = ck_.config().swaWindow ? std::min(kGlimmerChunkT, ck_.config().swaWindow) : kGlimmerChunkT;
-    uint32_t n = uint32_t(std::min<size_t>(maxC, ids.size() - i));
-    bool last = (i + n == ids.size());
-    glimmer_forward_chunk(ids.data() + i, n, last);
+    uint32_t n = uint32_t(std::min<size_t>(maxC, total - i));
+    bool last = (i + n == total);
+    bool needTaps = (glimmerDflash_ != nullptr) && (i + n > tapStart);
+    uint32_t p0 = pos_;
+    glimmer_forward_chunk(ids.data() + i, n, last, false, true, needTaps);
+    if (needTaps) {
+      uint32_t rowOff = (i < tapStart) ? uint32_t(tapStart - i) : 0u;
+      glimmerDflash_->append_taps(glimmerTaps_.address, n, rowOff, n - rowOff, p0 + rowOff);
+    }
     i += n;
   }
 }

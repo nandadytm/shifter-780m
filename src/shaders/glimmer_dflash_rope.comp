@@ -1,0 +1,49 @@
+#version 460
+// DFlash-2 learned-weight RMSNorm (unshifted BF16 w, eps=1e-5) + split-half RoPE (theta=500000).
+// Grid: (heads, rows, 1), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, vIn, kcache, vcache;
+  uint heads, pos0, swaWindow, isContext;
+  float eps, ropeTheta;
+} p;
+shared float s_vals[128];
+shared float s_red[4];
+
+float block_sum(float v) {
+  v = subgroupAdd(v);
+  if (subgroupElect()) s_red[gl_SubgroupID] = v;
+  barrier();
+  float s = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+  barrier();
+  return s;
+}
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint r = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint pos = p.pos0 + r;
+  uint idx = (r * p.heads + h) * 128u + d;
+
+  float v = F32(p.x).v[idx];
+  float inv = inversesqrt(block_sum(v * v) / 128.0 + p.eps);
+  v = v * inv * bf16_at(p.w, d);
+  s_vals[d] = v;
+  barrier();
+  uint pair = d & 63u;
+  float angle = float(pos) * pow(p.ropeTheta, -float(pair) / 64.0);
+  float cs = cos(angle), sn = sin(angle);
+  float x0 = s_vals[pair], x1 = s_vals[pair + 64u];
+  float rot = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+
+  if (p.isContext != 0u) {
+    uint slot = pos % p.swaWindow;
+    uint cIdx = (slot * p.heads + h) * 128u + d;
+    F16(p.kcache).v[cIdx] = float16_t(rot);
+    F16(p.vcache).v[cIdx] = float16_t(F32(p.vIn).v[idx]);
+  } else {
+    F32(p.x).v[idx] = rot;
+  }
+}

@@ -3,6 +3,7 @@
 
 #include "checkpoint.hpp"
 #include "dspark.hpp"
+#include "glimmer_dflash.hpp"
 #include "kv_layout.hpp"
 #include "ple.hpp"
 #include "vision.hpp"
@@ -87,7 +88,9 @@ public:
   const std::vector<float> &current_logits() const { return lastLogits_; }
   bool mtp_enabled() const { return mtpEnabled_; }
   bool dspark_enabled() const { return dspark_ != nullptr; }
-  uint32_t spec_k() const { return mtpEnabled_ ? opt_.specK : 0u; }
+  bool dflash_enabled() const { return glimmerDflash_ != nullptr; }
+  std::vector<uint32_t> glimmer_draft_block(uint32_t anchorTok, uint32_t K);
+  uint32_t spec_k() const { if (glimmerDflash_) return opt_.specK ? std::min<uint32_t>(opt_.specK, 15u) : 15u; return mtpEnabled_ ? opt_.specK : 0u; }
   const std::vector<uint32_t> &mtp_shortlist() const {
     return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
   }
@@ -111,7 +114,7 @@ public:
   // Covers FA split-K (fa_splits is bounded by this), dense verify, and
   // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
   static constexpr uint32_t PartMaxTokens = 1280;
-  uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
+  uint32_t max_verify() const { return isGlimmer_ ? 16u : (isInkling_ ? 8u : 5u); }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
   bool is_glimmer() const { return isGlimmer_; }
@@ -273,7 +276,10 @@ private:
   void glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
                       uint32_t outStride, uint32_t outColOff = 0, bool swiglu = false, uint32_t inStride = 0,
                       bool forceRes = false);
-  void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits);
+  void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits,
+                             bool allLogits = false, bool advancePos = true, bool captureTaps = false);
+  void glimmer_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
+  void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
   std::vector<float> glimmer_step(uint32_t token, int stopAfter);
   void glimmer_prefill(const std::vector<uint32_t> &ids);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
@@ -328,6 +334,9 @@ private:
   uint32_t glimmerHeadN_ = 0;
   uint32_t glimmerSwaLayers_ = 0, glimmerFullLayers_ = 0;
   std::vector<uint32_t> glimmerKvIdx_;
+  vk::Buffer glimmerVerifyLogits_;
+  vk::Buffer glimmerTaps_;
+  std::unique_ptr<GlimmerDFlash> glimmerDflash_;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

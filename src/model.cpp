@@ -272,6 +272,8 @@ Model::~Model() {
   gpu_.free(kv_);
   for (auto &b : kvExtra_) gpu_.free(b);
   gpu_.free(io_);
+  gpu_.free(glimmerVerifyLogits_);
+  gpu_.free(glimmerTaps_);
   gpu_.free(batch_);
   gpu_.free(mtpShortlist_);
   gpu_.free(mtpHeadCore_);

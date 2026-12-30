@@ -1,0 +1,20 @@
+#version 460
+// Transpose captured target taps [5, srcStrideRows, H] -> [rows, 5*H] for fc(5*H -> H).
+// Grid: ((rows * 5 * H + 255) / 256, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t taps, out_;
+  uint rows, srcStrideRows, H, srcRowOff;
+} p;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint tot = p.rows * 5u * p.H;
+  if (idx >= tot) return;
+  uint c = idx % p.H;
+  uint rem = idx / p.H;
+  uint tap = rem % 5u;
+  uint r = rem / 5u;
+  uint srcIdx = (tap * p.srcStrideRows + p.srcRowOff + r) * p.H + c;
+  F32(p.out_).v[idx] = F32(p.taps).v[srcIdx];
+}

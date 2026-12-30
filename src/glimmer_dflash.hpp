@@ -1,0 +1,67 @@
+#pragma once
+
+#include "checkpoint.hpp"
+#include "vk.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace eng {
+
+class GlimmerDFlash {
+public:
+  GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
+                const std::filesystem::path &draftDir,
+                const std::filesystem::path &spv,
+                uint64_t targetHeadCore, uint64_t targetHeadSuh, uint64_t targetHeadSvh,
+                uint32_t targetHeadBits, uint32_t targetHeadN,
+                const vk::Buffer &verifyLogitsHost);
+  ~GlimmerDFlash();
+
+  void reset();
+  void append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
+                   uint32_t nRows, uint32_t pos0);
+  std::vector<uint32_t> draft_block(uint32_t anchorTok, uint32_t pos, uint32_t K);
+
+private:
+  struct Exl3Mat {
+    uint64_t core = 0, suh = 0, svh = 0;
+    uint32_t n = 0, k = 0, bits = 0;
+  };
+  void quant_only(const Exl3Mat &m, uint64_t inAddr, uint32_t T, uint64_t recAddr,
+                  bool swiglu = false, uint32_t inStride = 0, bool inFp16 = false);
+  void gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uint64_t outAddr,
+                uint32_t outStride, uint32_t outColOff = 0, bool outFp16 = false);
+
+  vk::Gpu &gpu_;
+  const sq::Checkpoint &targetCk_;
+  uint64_t targetHeadCore_ = 0, targetHeadSuh_ = 0, targetHeadSvh_ = 0;
+  uint32_t targetHeadBits_ = 6, targetHeadN_ = 0;
+  const vk::Buffer &verifyLogitsHost_;
+
+  static constexpr uint32_t kLayers = 5u;
+  static constexpr uint32_t kH = 6656u;
+  static constexpr uint32_t kF = 19968u;
+  static constexpr uint32_t kHeads = 32u;
+  static constexpr uint32_t kKvHeads = 8u;
+  static constexpr uint32_t kHd = 128u;
+  static constexpr uint32_t kQ = kHeads * kHd;
+  static constexpr uint32_t kKV = kKvHeads * kHd;
+  static constexpr uint32_t kW = 2048u;
+  static constexpr uint32_t kM = 16u;
+  static constexpr uint32_t kMaskTok = 201818u;
+
+  std::map<std::string, vk::Pipeline> pipe_;
+  std::vector<vk::Buffer> arenas_;
+  std::map<std::string, uint64_t> addr_;
+  std::map<std::string, Exl3Mat> exl3_;
+  vk::Buffer kv_;
+  vk::Buffer scratch_;
+  vk::Buffer io_;
+  std::map<std::string, uint64_t> off_;
+};
+
+} // namespace eng

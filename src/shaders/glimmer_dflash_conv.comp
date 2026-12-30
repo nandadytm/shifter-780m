@@ -1,0 +1,29 @@
+#version 460
+// DFlash-2 grouped dynamic 2-tap conv over M rows (group=16, H=6656, delta stride=1664):
+//   side=0: y[r,c] = (base[0,c] + delta[r,c/16]) * x[r,c] + (base[1,c] + delta[r,416+c/16]) * (r>0 ? x[r-1,c] : 0)
+//   side=1: out[r,c] += (base[2,c] + delta[r,832+c/16]) * x[r,c] + (base[3,c] + delta[r,1248+c/16]) * (r>0 ? x[r-1,c] : 0)
+// Grid: ((M * H + 255) / 256, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, delta, base, y;
+  uint M, H, side, addToY;
+} p;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= p.M * p.H) return;
+  uint c = i % p.H;
+  uint r = i / p.H;
+  uint g = c >> 4u; // H / 16 = 416 groups
+  uint dOff = r * 1664u + p.side * 832u + g;
+  uint bOff = p.side * 2u * p.H + c;
+  float b0 = bf16_at(p.base, bOff);
+  float b1 = bf16_at(p.base, bOff + p.H);
+  float d0 = F32(p.delta).v[dOff];
+  float d1 = F32(p.delta).v[dOff + 416u];
+  float x0 = F32(p.x).v[i];
+  float x1 = (r > 0u) ? F32(p.x).v[i - p.H] : 0.0;
+  float v = (b0 + d0) * x0 + (b1 + d1) * x1;
+  if (p.addToY != 0u) F32(p.y).v[i] += v;
+  else F32(p.y).v[i] = v;
+}

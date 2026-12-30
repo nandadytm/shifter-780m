@@ -226,6 +226,10 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
 
 void Model::verify_forward(const std::vector<uint32_t> &tokens,
                            std::vector<std::vector<float>> &outLogits) {
+  if (isGlimmer_) {
+    glimmer_verify_forward(tokens, outLogits);
+    return;
+  }
   if (!mtpEnabled_)
     throw sq::Error("verify_forward requires MTP enabled");
   if (isInkling_) {
@@ -295,6 +299,10 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
 
 void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits, bool mtpHasFirst) {
+  if (isGlimmer_) {
+    glimmer_verify_commit(tokens, keep, finalLogits);
+    return;
+  }
   if (isInkling_) {
     inkling_verify_commit(tokens, keep, finalLogits);
     return;
