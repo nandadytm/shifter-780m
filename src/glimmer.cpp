@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr uint32_t kGlimmerChunkT = 512u;
+constexpr uint32_t kGlimmerChunkT = 1024u;
 constexpr uint32_t kGlimmerMaxSplits = 16u;
 
 struct RmsPush {
@@ -47,6 +47,14 @@ struct Exl3GemvPush {
 struct Exl3GemvBPush {
   uint64_t trellis, a_rec, svh, out_;
   uint32_t K, N, aStrideB, outStride, outColOff, T;
+};
+struct Exl3DeqPush {
+  uint64_t trellis, outW;
+  uint32_t K, N;
+};
+struct PrefillI8GemmPush {
+  uint64_t w_i8, a_rec, svh, y;
+  uint32_t K, N, T, aStrideB, yStride, yColOff;
 };
 struct Exl3GemmPush {
   uint64_t trellis, a_rec, svh, y, cnt, off, tiles;
@@ -141,6 +149,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   }
   if (gpu_.info().cooperativeMatrix) {
     pipe_["g_attn_fa"] = mk("glimmer_attn_fa", sizeof(AttnFaPush));
+    pipe_["g_prefill_i8"]   = mk("glimmer_prefill_i8gemm", sizeof(PrefillI8GemmPush), {0u});
+    pipe_["g_prefill_i8_h"] = mk("glimmer_prefill_i8gemm", sizeof(PrefillI8GemmPush), {1u});
     for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
       pipe_["g_gemm16_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 0u});
       pipe_["g_gemm16_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 1u});
@@ -150,6 +160,7 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
       pipe_["g_gemm128_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 0u});
       pipe_["g_gemm64_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
       pipe_["g_gemm128_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
+      pipe_["g_deq_i8_" + std::to_string(b)]    = mk("glimmer_exl3_dequant_i8", sizeof(Exl3DeqPush), {b});
     }
   }
 
@@ -206,6 +217,7 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   bump("tree_mask", 256ull);
   bump("tree_depth", 64ull);
   bump("tree_path", 64ull);
+  bump("deq_w", uint64_t(F) * uint64_t(H));
   scratch_ = gpu_.alloc(cur, "glimmer_scratch");
 
   const uint64_t embBytes = align256(uint64_t(kGlimmerChunkT) * H * 4ull);
@@ -385,6 +397,16 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
     gpu_.dispatch(pipe_.at(pfx32 + bs), mp, N / 128u, 1u, 1u);
+  } else if (!useRes && T >= 512u && uint64_t(K) * uint64_t(N) <= uint64_t(ck_.config().sharedFf) * uint64_t(ck_.config().hidden) &&
+             pipe_.count("g_deq_i8_" + bs) && pipe_.count(outFp16 ? "g_prefill_i8_h" : "g_prefill_i8") &&
+             (!std::getenv("ENGINE_GLIMMER_DEQ_PREFILL") || std::getenv("ENGINE_GLIMMER_DEQ_PREFILL")[0] != '0')) {
+    Exl3DeqPush dp{addr(w.core), scratch_.address + off_["deq_w"], K, N};
+    gpu_.dispatch(pipe_.at("g_deq_i8_" + bs), dp, N / 128u, K / 64u, 1u);
+    gpu_.barrier();
+    PrefillI8GemmPush pp{scratch_.address + off_["deq_w"], recAddr, addr(w.svh), outAddr,
+                         K, N, T, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at(outFp16 ? "g_prefill_i8_h" : "g_prefill_i8"), pp, N / 128u, (T + 127u) / 128u, 1u);
+    gpu_.barrier();
   } else if (T > 64u && pipe_.count(pfx128 + bs)) {
     Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,

@@ -68,7 +68,23 @@ void main() {
     tTile = meta & 0xFFFFu;
   } else {
     expert = gl_WorkGroupID.z;
-    tTile = gl_WorkGroupID.y;
+    // L2-locality swizzle: group M-tiles together for 4 consecutive N-tiles so trellis stays hot in 2 MiB L2!
+    uint numN = gl_NumWorkGroups.x;
+    uint numM = gl_NumWorkGroups.y;
+    if (numM > 1u && (TM == 64u || TM == 128u)) {
+      const uint GROUP_N = 4u;
+      uint lin = gl_WorkGroupID.y * numN + gl_WorkGroupID.x;
+      uint groupSize = GROUP_N * numM;
+      uint gIdx = lin / groupSize;
+      uint firstN = gIdx * GROUP_N;
+      uint gW = min(GROUP_N, numN - firstN);
+      uint inG = lin - gIdx * groupSize;
+      uint nx = firstN + (inG % gW);
+      tTile = inG / gW;
+      nb0 = nx * 8u;
+    } else {
+      tTile = gl_WorkGroupID.y;
+    }
   }
 
   uint tCount = U32(p.cnt).v[expert];

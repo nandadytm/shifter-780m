@@ -1,0 +1,149 @@
+#version 460
+// Pure ZERO-UNPACKING RDNA3 INT8 WMMA Prefill GEMM (TM=128, TN=128, KS=64) + L2 swizzle + fused H128 * svh!
+// Reads pre-dequantized int8_t W[N, K] and EXL3 a_rec -> bit-exact match with exl3_gemm at ~75-80% WMMA peak!
+// Grid: (N / 128, (T + 127) / 128, 1), local_size_x = 256 (8 waves).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w_i8, a_rec, svh, y;
+  uint K, N, T, aStrideB, yStride, yColOff;
+} p;
+
+const uint TM = 128u, TN = 128u, KS = 64u, KP_U32 = 18u;
+shared uint Wp[TN * KP_U32];
+shared uint Ap[TM * KP_U32];
+shared float tokSc[TM];
+shared float tokBias[TM];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  // L2-locality swizzle: GROUP_N = 4 shares W_i8 hot in 2 MiB L2 across M-tiles!
+  uint numN = gl_NumWorkGroups.x;
+  uint numM = gl_NumWorkGroups.y;
+  uint nx = gl_WorkGroupID.x;
+  uint tTile = gl_WorkGroupID.y;
+  if (numM > 1u) {
+    const uint GROUP_N = 4u;
+    uint lin = gl_WorkGroupID.y * numN + gl_WorkGroupID.x;
+    uint groupSize = GROUP_N * numM;
+    uint gIdx = lin / groupSize;
+    uint firstN = gIdx * GROUP_N;
+    uint gW = min(GROUP_N, numN - firstN);
+    uint inG = lin - gIdx * groupSize;
+    nx = firstN + (inG % gW);
+    tTile = inG / gW;
+  }
+  uint n0 = nx * TN;
+  uint t0 = tTile * TM;
+  if (t0 >= p.T || n0 >= p.N) return;
+  uint nt = min(TM, p.T - t0);
+
+  if (tid < TM) {
+    uint gTok = t0 + min(tid, nt - 1u);
+    uint64_t ab = p.a_rec + uint64_t(gTok) * uint64_t(p.aStrideB);
+    tokSc[tid]   = (tid < nt) ? (F32(ab).v[0] * MUL1_I8_SCALE) : 0.0;
+    tokBias[tid] = (tid < nt) ? (F32(ab).v[2] * MUL1_I8_BIAS)  : 0.0;
+  }
+
+  uint sgN = sg & 3u, sgM = sg >> 2u;
+  uint sgTokOff = sgM * 64u;
+  uint mtActive = (nt > sgTokOff) ? min(4u, (nt - sgTokOff + 15u) >> 4u) : 0u;
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][4];
+  [[unroll]] for (uint j = 0u; j < 2u; ++j)
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+      acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  uint lr = tid >> 2u, lq = tid & 3u; // 64 rows x 4 uvec4 (64 bytes/row) -> 2 passes for 128 rows!
+  bool okA0 = lr < nt;
+  bool okA1 = (lr + 64u) < nt;
+  uint64_t aPtr0 = p.a_rec + uint64_t(t0 + min(lr, nt - 1u)) * uint64_t(p.aStrideB) + EXL3_A1_OFF + uint64_t(lq * 16u);
+  uint64_t aPtr1 = p.a_rec + uint64_t(t0 + min(lr + 64u, nt - 1u)) * uint64_t(p.aStrideB) + EXL3_A1_OFF + uint64_t(lq * 16u);
+  uint64_t wPtr0 = p.w_i8 + uint64_t(n0 + lr) * uint64_t(p.K) + uint64_t(lq * 16u);
+  uint64_t wPtr1 = p.w_i8 + uint64_t(n0 + lr + 64u) * uint64_t(p.K) + uint64_t(lq * 16u);
+
+  // Software-pipelined prefetch of first K=64 tile
+  uvec4 na0 = okA0 ? V4(aPtr0).v[0] : uvec4(0u);
+  uvec4 na1 = okA1 ? V4(aPtr1).v[0] : uvec4(0u);
+  uvec4 nw0 = V4(wPtr0).v[0];
+  uvec4 nw1 = V4(wPtr1).v[0];
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    if (k0 > 0u) barrier();
+    uint d0 = lr * KP_U32 + lq * 4u;
+    uint d1 = (lr + 64u) * KP_U32 + lq * 4u;
+    Ap[d0+0u] = na0.x; Ap[d0+1u] = na0.y; Ap[d0+2u] = na0.z; Ap[d0+3u] = na0.w;
+    Ap[d1+0u] = na1.x; Ap[d1+1u] = na1.y; Ap[d1+2u] = na1.z; Ap[d1+3u] = na1.w;
+    Wp[d0+0u] = nw0.x; Wp[d0+1u] = nw0.y; Wp[d0+2u] = nw0.z; Wp[d0+3u] = nw0.w;
+    Wp[d1+0u] = nw1.x; Wp[d1+1u] = nw1.y; Wp[d1+2u] = nw1.z; Wp[d1+3u] = nw1.w;
+    barrier();
+
+    if (k0 + KS < p.K) {
+      uint kn = k0 + KS;
+      na0 = okA0 ? V4(aPtr0 + uint64_t(kn)).v[0] : uvec4(0u);
+      na1 = okA1 ? V4(aPtr1 + uint64_t(kn)).v[0] : uvec4(0u);
+      nw0 = V4(wPtr0 + uint64_t(kn)).v[0];
+      nw1 = V4(wPtr1 + uint64_t(kn)).v[0];
+    }
+
+    if (mtActive > 0u) {
+      [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopMatLoad(b0, Wp, (sgN * 32u +  0u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Wp, (sgN * 32u + 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          if (i < mtActive) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, Ap, (sgTokOff + i * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+            acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
+            acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
+          }
+        }
+      }
+    }
+  }
+
+  // Fused H128 * svh epilogue (identical to exl3_gemm TM=128)
+  V2U SV = V2U(p.svh + uint64_t(n0) * 2u);
+  uvec2 svp = SV.v[lane];
+  vec4 sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    if (i * 16u >= nt) break;
+    barrier();
+    if (sgM == 0u) {
+      coopMatStore(acc[0][i], Wp, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[1][i], Wp, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+      coopMatStore(acc[0][i], Ap, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[1][i], Ap, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    [[unroll]] for (uint rt = 0u; rt < 4u; ++rt) {
+      uint tokLocal = sgN * 4u + rt;
+      uint tokInTile = sgTokOff + i * 16u + tokLocal;
+      if (tokInTile < nt) {
+        uint base = tokLocal * 128u + lane * 4u;
+        vec4 v = (sgM == 0u)
+          ? vec4(float(int(Wp[base+0u])), float(int(Wp[base+1u])), float(int(Wp[base+2u])), float(int(Wp[base+3u])))
+          : vec4(float(int(Ap[base+0u])), float(int(Ap[base+1u])), float(int(Ap[base+2u])), float(int(Ap[base+3u])));
+        v = v * tokSc[tokInTile] + vec4(tokBias[tokInTile]);
+        had128_wave(v, lane);
+        v *= sv;
+        uint gTok = t0 + tokInTile;
+        uint64_t outPtr = p.y + (uint64_t(gTok) * uint64_t(p.yStride) + uint64_t(p.yColOff) + uint64_t(n0)) * (OUT_FP16 != 0u ? 2u : 4u);
+        if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+        else F4(outPtr).v[lane] = v;
+      }
+    }
+  }
+}

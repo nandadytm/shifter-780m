@@ -1,0 +1,158 @@
+#version 460
+// Fast EXL3 trellis -> row-major int8_t[N, K] dequantizer (exact mul1 8-bit codebook).
+// Decodes once per projection for prefill T >= 512 so glimmer_prefill_i8gemm runs pure zero-unpacking WMMA!
+// Grid: (N / 128, K / 64, 1), local_size_x = 256 (8 waves -> 128 x 64 block/WG).
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BITS = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, outW;
+  uint K, N;
+} p;
+
+const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
+shared uint s_g6[8][48];
+
+void store_deq_quads(uint w0, uint w1, uint w2, uint w3,
+                     uint w4, uint w5, uint w6, uint w7,
+                     uint nb0, uint sg, uint lane, uint ktAbs) {
+  uint p01 = decode_mul1_u8_byte(w0) | (decode_mul1_u8_byte(w1) << 8u);
+  uint p23 = decode_mul1_u8_byte(w2) | (decode_mul1_u8_byte(w3) << 8u);
+  uint p45 = decode_mul1_u8_byte(w4) | (decode_mul1_u8_byte(w5) << 8u);
+  uint p67 = decode_mul1_u8_byte(w6) | (decode_mul1_u8_byte(w7) << 8u);
+
+  uint q01 = subgroupShuffleXor(p01, 1u);
+  uint q23 = subgroupShuffleXor(p23, 1u);
+  uint q45 = subgroupShuffleXor(p45, 1u);
+  uint q67 = subgroupShuffleXor(p67, 1u);
+
+  if ((lane & 1u) == 0u) {
+    uint col0 = lane >> 2u;
+    uint kWord = ktAbs * 4u + ((lane & 2u) >> 1u);
+    uint nRow0 = (nb0 + sg) * 16u + col0;
+    uint nRow1 = nRow0 + 8u;
+    U32(p.outW + uint64_t(nRow0) * uint64_t(p.K)).v[kWord]      = (p01 | (q01 << 16u)) ^ 0x80808080u;
+    U32(p.outW + uint64_t(nRow0) * uint64_t(p.K)).v[kWord + 2u] = (p23 | (q23 << 16u)) ^ 0x80808080u;
+    U32(p.outW + uint64_t(nRow1) * uint64_t(p.K)).v[kWord]      = (p45 | (q45 << 16u)) ^ 0x80808080u;
+    U32(p.outW + uint64_t(nRow1) * uint64_t(p.K)).v[kWord + 2u] = (p67 | (q67 << 16u)) ^ 0x80808080u;
+  }
+}
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+  uint kt0 = gl_WorkGroupID.y * 4u;
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  if (nb0 * 16u >= p.N || kt0 >= KT) return;
+
+  uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
+  uint64_t wTileBase = p.trellis + (uint64_t(kt0) * uint64_t(NT) + uint64_t(nb0 + sg)) * uint64_t(TILE_U32) * 4u;
+
+  uint kh_lo7 = 0u, kh_hi7 = 0u, kh_s7 = 0u, kh_lo3 = 0u, kh_hi3 = 0u, kh_s3 = 0u;
+  if (BITS == 25u || BITS == 35u) {
+    uint KA = (BITS == 25u) ? 2u : 3u;
+    uint bits2 = 2u * KA + 1u;
+    uint words = 4u * bits2;
+    uint gspan = 18u + 3u * KA;
+    uint t0l = lane << 3u;
+    uint e7 = ((t0l >> 1u) + 4u) * bits2 + 128u * bits2;
+    uint e3 = e7 - 2u * bits2;
+    kh_hi7 = wrap_w((e7 - 1u) >> 5u, words);
+    kh_lo7 = wrap_w((e7 - gspan) >> 5u, words);
+    kh_s7  = (0u - e7) & 31u;
+    kh_hi3 = wrap_w((e3 - 1u) >> 5u, words);
+    kh_lo3 = wrap_w((e3 - gspan) >> 5u, words);
+    kh_s3  = (0u - e3) & 31u;
+  }
+  uint k2_i0 = 0u, k2_i1 = 0u, k2_sh = 0u;
+  if (BITS == 2u) {
+    uint t0l = lane << 3u;
+    uint bend = (t0l + 264u) * 2u;
+    uint iend = wrap_w((bend - 1u) >> 5u, 16u);
+    k2_i1 = iend; k2_i0 = (iend == 0u) ? 15u : (iend - 1u); k2_sh = (0u - bend) & 31u;
+  }
+  uint k3_i0 = 0u, k3_i2 = 0u, k3_s2 = 0u;
+  if (BITS == 3u) {
+    uint t0l = lane << 3u;
+    uint b1 = (t0l + 257u) * 3u;
+    k3_i0 = wrap_w((b1 - 16u) >> 5u, 24u); k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u); k3_s2 = (0u - (b1 + 21u)) & 31u;
+  }
+  uint k5_i0 = 0u, k5_i1 = 0u, k5_i2 = 0u, k5_sh = 0u;
+  if (BITS == 5u) {
+    uint t0l = lane << 3u;
+    uint b0 = (t0l + 257u) * 5u - 16u; uint b2 = b0 + 51u;
+    uint iend = wrap_w((b2 - 1u) >> 5u, 40u);
+    k5_i2 = iend; k5_i1 = (iend == 0u) ? 39u : (iend - 1u); k5_i0 = (k5_i1 == 0u) ? 39u : (k5_i1 - 1u); k5_sh = (0u - b2) & 31u;
+  }
+  uint k6_i0 = 0u, k6_i1 = 0u, k6_i2 = 0u, k6_sh = 0u;
+  if (BITS == 6u) {
+    uint t0l = lane << 3u;
+    uint bend = (t0l + 264u) * 6u;
+    uint iend = wrap_w((bend - 1u) >> 5u, 48u);
+    k6_i2 = iend; k6_i1 = (iend == 0u) ? 47u : (iend - 1u); k6_i0 = (k6_i1 == 0u) ? 47u : (k6_i1 - 1u); k6_sh = (0u - bend) & 31u;
+  }
+  uint shuf4 = (lane + 31u) & 31u;
+  uint clampL24 = min(lane, 23u);
+
+  [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
+    if (kt0 + kti < KT) {
+      U32 Tbuf = U32(wTileBase + uint64_t(kti) * kTileStepBytes);
+      uint tw = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
+      if (BITS == 25u || BITS == 35u) {
+        uint a7 = subgroupShuffle(tw, kh_lo7), b7 = subgroupShuffle(tw, kh_hi7);
+        uint t7 = uint(((uint64_t(a7) << 32ul) | uint64_t(b7)) >> kh_s7);
+        uint a3 = subgroupShuffle(tw, kh_lo3), b3 = subgroupShuffle(tw, kh_hi3);
+        uint t3 = uint(((uint64_t(a3) << 32ul) | uint64_t(b3)) >> kh_s3);
+        if (BITS == 25u) {
+          store_deq_quads((t3 >> 8u) & 0xFFFFu, (t3 >> 5u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+                          (t7 >> 8u) & 0xFFFFu, (t7 >> 5u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+        } else {
+          store_deq_quads((t3 >> 11u) & 0xFFFFu, (t3 >> 7u) & 0xFFFFu, (t3 >> 4u) & 0xFFFFu, t3 & 0xFFFFu,
+                          (t7 >> 11u) & 0xFFFFu, (t7 >> 7u) & 0xFFFFu, (t7 >> 4u) & 0xFFFFu, t7 & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+        }
+      } else if (BITS == 2u) {
+        uint u0 = subgroupShuffle(tw, k2_i0), u1 = subgroupShuffle(tw, k2_i1);
+        uint lo = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k2_sh);
+        store_deq_quads((lo >> 14u) & 0xFFFFu, (lo >> 12u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 8u) & 0xFFFFu,
+                        (lo >> 6u) & 0xFFFFu, (lo >> 4u) & 0xFFFFu, (lo >> 2u) & 0xFFFFu, lo & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+      } else if (BITS == 4u) {
+        uint a = subgroupShuffle(tw, shuf4);
+        uint s = (tw >> 20u) | (a << 12u);
+        store_deq_quads((s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, tw >> 16u,
+                        (tw >> 12u) & 0xFFFFu, (tw >> 8u) & 0xFFFFu, (tw >> 4u) & 0xFFFFu, tw & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+      } else if (BITS == 5u) {
+        s_g6[sg][lane] = tw;
+        if (lane < 8u) s_g6[sg][32u + lane] = Tbuf.v[32u + lane];
+        subgroupMemoryBarrierShared();
+        uint u0 = s_g6[sg][k5_i0], u1 = s_g6[sg][k5_i1], u2 = s_g6[sg][k5_i2];
+        uint lo  = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> k5_sh);
+        uint mid = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k5_sh);
+        uint m0  = (lo >> 20u) | (mid << 12u);
+        store_deq_quads((m0 >> 15u) & 0xFFFFu, (m0 >> 10u) & 0xFFFFu, (m0 >> 5u) & 0xFFFFu, m0 & 0xFFFFu,
+                        (lo >> 15u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 5u) & 0xFFFFu, lo & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+      } else if (BITS == 6u) {
+        s_g6[sg][lane] = tw;
+        if (lane < 16u) s_g6[sg][32u + lane] = Tbuf.v[32u + lane];
+        subgroupMemoryBarrierShared();
+        uint u0 = s_g6[sg][k6_i0], u1 = s_g6[sg][k6_i1], u2 = s_g6[sg][k6_i2];
+        uint lo = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> k6_sh);
+        uint hi = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k6_sh);
+        store_deq_quads((hi >> 10u) & 0xFFFFu, (hi >> 4u) & 0xFFFFu,
+                        ((lo >> 30u) | (hi << 2u)) & 0xFFFFu, ((lo >> 24u) | (hi << 8u)) & 0xFFFFu,
+                        ((lo >> 18u) | (hi << 14u)) & 0xFFFFu, (lo >> 12u) & 0xFFFFu,
+                        (lo >> 6u) & 0xFFFFu, lo & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+      } else {
+        uint a = subgroupShuffle(tw, k3_i0), b = subgroupShuffle(tw, k3_i2);
+        uint64_t m64 = (uint64_t(a) << 32ul) | uint64_t(b);
+        uint t7 = uint(m64 >> k3_s2), t3 = uint(m64 >> (k3_s2 + 12u));
+        store_deq_quads((t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+                        (t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu, nb0, sg, lane, kt0 + kti);
+      }
+    }
+  }
+}
