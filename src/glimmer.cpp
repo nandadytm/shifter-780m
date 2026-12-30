@@ -56,6 +56,10 @@ struct PrefillI8GemmPush {
   uint64_t w_i8, a_rec, svh, y;
   uint32_t K, N, T, aStrideB, yStride, yColOff;
 };
+struct Exl3Gemm256Push {
+  uint64_t trellis, a_rec, svh, y;
+  uint32_t K, N, T, aStrideB, yStride, yColOff;
+};
 struct Exl3GemmPush {
   uint64_t trellis, a_rec, svh, y, cnt, off, tiles;
   uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff;
@@ -172,6 +176,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
       pipe_["g_gemm128_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 0u});
       pipe_["g_gemm64_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
       pipe_["g_gemm128_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
+      pipe_["g_gemm256_" + std::to_string(b)]   = mk("glimmer_exl3_gemm256", sizeof(Exl3Gemm256Push), {b, 0u});
+      pipe_["g_gemm256_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm256", sizeof(Exl3Gemm256Push), {b, 1u});
       pipe_["g_deq_i8_" + std::to_string(b)]    = mk("glimmer_exl3_dequant_i8", sizeof(Exl3DeqPush), {b});
     }
   }
@@ -422,6 +428,11 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
                          K, N, T, aStrideB, outStride, outColOff};
     gpu_.dispatch(pipe_.at(outFp16 ? "g_prefill_i8_h" : "g_prefill_i8"), pp, N / 128u, (T + 127u) / 128u, 1u);
     gpu_.barrier();
+  } else if (!useRes && T >= 192u && pipe_.count((outFp16 ? "g_gemm256_h_" : "g_gemm256_") + bs) &&
+             (!std::getenv("ENGINE_GLIMMER_GEMM256") || std::getenv("ENGINE_GLIMMER_GEMM256")[0] != '0')) {
+    Exl3Gemm256Push g2{addr(w.core), recAddr, addr(w.svh), outAddr,
+                       K, N, T, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at((outFp16 ? "g_gemm256_h_" : "g_gemm256_") + bs), g2, N / 128u, (T + 255u) / 256u, 1u);
   } else if (T > 64u && pipe_.count(pfx128 + bs)) {
     Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,

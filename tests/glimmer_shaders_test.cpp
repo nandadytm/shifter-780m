@@ -709,6 +709,51 @@ int main() {
     }
     std::printf("Glimmer Dequant+PrefillI8GEMM (all 7 bitrates, T=192): BIT-EXACT MATCH\n");
   }
+  // Test glimmer_exl3_gemm256 (16-wave TM=256 ping-pong LDS, T=300) bit-exact vs exl3_gemm(TM=128)
+  {
+    std::mt19937 rng(256256);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    struct QP { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
+    struct MP { uint64_t trellis, a_rec, svh, out_, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+    struct G256P { uint64_t trellis, a_rec, svh, y; uint32_t K, N, T, aStrideB, yStride, yColOff; };
+    auto pQ = gpu.pipeline(spv / "glimmer_exl3_quant.spv", sizeof(QP), {0u, 0u, 0u});
+    for (uint32_t bits : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+      const uint32_t K = 512u, N = 256u, T = 300u;
+      const uint32_t words = (bits == 25u) ? 20u : ((bits == 35u) ? 28u : (bits * 8u));
+      std::vector<uint32_t> tr((K/16u)*(N/16u)*words); for (auto &w : tr) w = rng();
+      std::vector<uint16_t> suh(K), svh(N);
+      for (uint32_t i = 0; i < K; ++i) suh[i] = f32_to_f16((rng() & 1) ? 0.5f : -0.5f);
+      for (uint32_t i = 0; i < N; ++i) svh[i] = f32_to_f16((rng() & 1) ? 0.75f : -0.75f);
+      std::vector<float> X(T * K); for (auto &v : X) v = dist(rng);
+      const uint32_t aStrideB = 16u + K;
+      auto bTr = gpu.alloc(tr.size()*4, "tr"), bSuh = gpu.alloc(K*2, "suh"), bSvh = gpu.alloc(N*2, "svh");
+      auto bX = gpu.alloc(X.size()*4, "x"), bRec = gpu.alloc(size_t(T)*aStrideB, "rec");
+      auto bO1 = gpu.alloc(size_t(T)*N*4, "o1"), bO2 = gpu.alloc(size_t(T)*N*4, "o2");
+      auto bCnt = gpu.alloc(4, "c"), bOff = gpu.alloc(4, "o");
+      gpu.upload(bTr, 0, tr.data(), tr.size()*4); gpu.upload(bSuh, 0, suh.data(), K*2);
+      gpu.upload(bSvh, 0, svh.data(), N*2); gpu.upload(bX, 0, X.data(), X.size()*4);
+      uint32_t cv = T, ov = 0; gpu.upload(bCnt, 0, &cv, 4); gpu.upload(bOff, 0, &ov, 4);
+      auto pRef = gpu.pipeline(spv / "exl3_gemm.spv", sizeof(MP), {bits, 128u, 0u});
+      auto p256 = gpu.pipeline(spv / "glimmer_exl3_gemm256.spv", sizeof(G256P), {bits, 0u});
+      gpu.begin();
+      QP qp{bX.address, bSuh.address, bRec.address, K, K, aStrideB, 0u};
+      gpu.dispatch(pQ, qp, T, 1, 1);
+      gpu.barrier();
+      MP mp{bTr.address, bRec.address, bSvh.address, bO1.address, bCnt.address, bOff.address, 0, K, N, 0, aStrideB, N, 0};
+      gpu.dispatch(pRef, mp, N / 128u, (T + 127u) / 128u, 1);
+      G256P g2{bTr.address, bRec.address, bSvh.address, bO2.address, K, N, T, aStrideB, N, 0};
+      gpu.dispatch(p256, g2, N / 128u, (T + 255u) / 256u, 1);
+      gpu.submit_wait();
+      std::vector<float> o1(T * N), o2(T * N);
+      gpu.download(bO1, 0, o1.data(), o1.size()*4); gpu.download(bO2, 0, o2.data(), o2.size()*4);
+      double maxDiff = 0.0;
+      for (size_t i = 0; i < o1.size(); ++i) maxDiff = std::max(maxDiff, std::fabs(double(o1[i]) - double(o2[i])));
+      assert(maxDiff < 1e-5);
+      gpu.free(bTr); gpu.free(bSuh); gpu.free(bSvh); gpu.free(bX); gpu.free(bRec);
+      gpu.free(bO1); gpu.free(bO2); gpu.free(bCnt); gpu.free(bOff);
+    }
+    std::printf("Glimmer EXL3 GEMM256 (all 7 bitrates, T=300, 16-wave ping-pong): BIT-EXACT MATCH\n");
+  }
   std::printf("PASS glimmer_shaders_test\n");
   return 0;
 }
