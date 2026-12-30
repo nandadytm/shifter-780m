@@ -645,9 +645,11 @@ static uint32_t native_exl3_bits(const StTensor &tr, const std::string &name, ui
   if (tr.shape.size() != 3 || tr.shape[0] != K / 16u || tr.shape[1] != N / 16u)
     throw Error("EXL3 tensor " + name + " has an unexpected trellis shape");
   const uint64_t w = tr.shape[2];
+  if (w == 56u) return 35u; // 3.5 bpw fractional trellis
+  if (w == 40u) return 25u; // 2.5 bpw fractional trellis
   if (w % 16u != 0 || w / 16u < 3u || w / 16u > 5u)
     throw Error("EXL3 tensor " + name + ": " + std::to_string(double(w) / 16.0) +
-                " bits per weight; only 3, 4 and 5 bits are supported for experts and lm_head");
+                " bits per weight; only 2.5, 3, 3.5, 4 and 5 bits are supported for experts and lm_head");
   return uint32_t(w / 16u);
 }
 

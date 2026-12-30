@@ -69,6 +69,10 @@ struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
 struct MtpArgmaxP1Push { uint64_t logits, wgVal, wgSum, wgIdx; uint32_t N, stride; };
+static uint32_t qwen4_exl3_bytes(uint64_t elems, uint32_t bits) {
+  return uint32_t((bits == 25u) ? (elems * 5ull / 16ull)
+                  : ((bits == 35u) ? (elems * 7ull / 16ull) : (elems * bits / 8ull)));
+}
 struct Qwen4TapPush { uint64_t res, taps; uint32_t H, hc, rows, dstStrideRows, srcRowOff, tapIdx, mode; };
 struct MtpArgmaxP2Push { uint64_t wgVal, wgSum, wgIdx, outPair; uint32_t numWg; };
 
@@ -329,7 +333,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["exl3_qgu_s_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 0u});
     pipe_["exl3_qgu_s_r1"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 1u});
     pipe_["exl3_qgu_t_h_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {1u, 1u, 0u});
-    for (uint32_t b : {3u, 4u, 5u}) {
+    for (uint32_t b : {3u, 35u, 4u, 5u}) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
       pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
@@ -340,7 +344,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
             mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB});
       }
     }
-    for (uint32_t b : {3u, 4u}) {
+    for (uint32_t b : {3u, 35u, 4u}) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
@@ -1598,8 +1602,8 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
     const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
     const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = qwen4_exl3_bytes(uint64_t(H) * F, gw.exl3Bits);
+    const uint32_t dStrideB = qwen4_exl3_bytes(uint64_t(F) * H, dw.exl3Bits);
     const uint64_t a8G = R("a8");
     const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
@@ -1889,8 +1893,8 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
     const std::string gmG = "exl3_gemm_" + std::to_string(gw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
     const std::string gmD = "exl3_gemm_" + std::to_string(dw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = qwen4_exl3_bytes(uint64_t(H) * F, gw.exl3Bits);
+    const uint32_t dStrideB = qwen4_exl3_bytes(uint64_t(F) * H, dw.exl3Bits);
     const uint64_t receG = R("rece");
     const uint64_t receU = R("rece") + uint64_t(Tn) * E * Exl3Rec2k;
 
@@ -2160,8 +2164,8 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
     const std::string gPipe = "exl3_gemv_b2_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
     const std::string dPipe = "exl3_gemv_b2_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = qwen4_exl3_bytes(uint64_t(H) * F, gw.exl3Bits);
+    const uint32_t dStrideB = qwen4_exl3_bytes(uint64_t(F) * H, dw.exl3Bits);
     const uint64_t receG = R("rece");
     const uint64_t receU = R("rece") + uint64_t(Tn) * E * Rec4k;
 
@@ -2462,8 +2466,8 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
     const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
     const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = qwen4_exl3_bytes(uint64_t(H) * F, gw.exl3Bits);
+    const uint32_t dStrideB = qwen4_exl3_bytes(uint64_t(F) * H, dw.exl3Bits);
     const uint64_t a8G = R("a8");
     const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
