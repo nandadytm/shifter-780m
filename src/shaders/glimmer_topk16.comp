@@ -1,0 +1,62 @@
+#version 460
+// Single-pass exact top-16 per draft row: 1 global memory pass + LDS reduction over 512 local top-2 candidates.
+// Grid: (K, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t logits, outScores, outIds;
+  uint V, stride;
+} p;
+shared float candV[512];
+shared uint  candI[512];
+shared float shVal[8];
+shared uint  shIdx[8];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  F32 L = F32(p.logits + uint64_t(row) * uint64_t(p.stride) * 4u);
+
+  float v0 = -3.402823466e38, v1 = -3.402823466e38;
+  uint  i0 = 0u, i1 = 0u;
+  for (uint i = tid; i < p.V; i += 256u) {
+    float v = L.v[i];
+    if (v > v0) { v1 = v0; i1 = i0; v0 = v; i0 = i; }
+    else if (v > v1) { v1 = v; i1 = i; }
+  }
+  candV[tid]        = v0; candI[tid]        = i0;
+  candV[tid + 256u] = v1; candI[tid + 256u] = i1;
+  barrier();
+
+  // Extract top-16 from the 512 LDS candidates (2 elements per thread, zero global reads!)
+  for (uint k = 0u; k < 16u; ++k) {
+    float a = candV[tid], b = candV[tid + 256u];
+    uint ia = tid, ib = tid + 256u;
+    float bv = (a >= b) ? a : b;
+    uint  bi = (a >= b) ? ia : ib;
+    for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
+      float ov = subgroupShuffleXor(bv, mask);
+      uint  oi = subgroupShuffleXor(bi, mask);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) { shVal[sg] = bv; shIdx[sg] = bi; }
+    barrier();
+    if (sg == 0u) {
+      float v = (lane < 8u) ? shVal[lane] : -3.402823466e38;
+      uint  idx = (lane < 8u) ? shIdx[lane] : 0u;
+      for (uint mask = 4u; mask >= 1u; mask >>= 1u) {
+        float ov = subgroupShuffleXor(v, mask);
+        uint  oi = subgroupShuffleXor(idx, mask);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+      }
+      if (lane == 0u) {
+        F32(p.outScores).v[row * 16u + k] = v;
+        U32(p.outIds).v[row * 16u + k] = candI[idx];
+        candV[idx] = -3.402823466e38;
+      }
+    }
+    barrier();
+  }
+}

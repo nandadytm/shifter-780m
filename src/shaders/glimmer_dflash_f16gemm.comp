@@ -1,29 +1,89 @@
 #version 460
-// Batched FP16 weight GEMV/GEMM for DFlash-2 conv kernel_projection: Y[M, N] = X[M, K] * W_f16[N, K]^T.
-// Each workgroup computes 4 output rows n0..n0+3 for 1 token m (or 1 row per wave).
-// Grid: ((N + 3) / 4, M, 1), local_size_x = 128 (4 waves, 1 output channel per wave).
+// RDNA3 16x16x16 Wave32 FP16 WMMA GEMM for DFlash-2 conv kernel_projection (M <= 16, N=1664, K=6656).
+// Reads W_f16[N, K] ONCE across all M=16 tokens (16x less DRAM traffic than scalar GEMV!).
+// Grid: (N / 64, 1, 1), local_size_x = 128 (4 waves = 4 x 16 = 64 output cols per WG).
 #include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+
 layout(push_constant, scalar) uniform P {
   uint64_t x, w, y;
   uint M, N, K, pad_;
 } p;
-void main() {
-  uint n = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-  uint m = gl_WorkGroupID.y;
-  uint lane = gl_SubgroupInvocationID;
-  if (n >= p.N || m >= p.M) return;
 
-  uint k4 = p.K >> 2u;
-  F4 X4 = F4(p.x + uint64_t(m) * p.K * 4u);
-  V2U W2 = V2U(p.w + uint64_t(n) * p.K * 2u);
-  float acc = 0.0;
-  for (uint i = lane; i < k4; i += 32u) {
-    vec4 xv = X4.v[i];
-    uvec2 wp = W2.v[i];
-    vec4 wv = vec4(unpackHalf2x16(wp.x), unpackHalf2x16(wp.y));
-    acc += dot(xv, wv);
+const uint KS = 32u;
+const uint XS = 36u; // padded half stride (72 B = bank-conflict-free)
+const uint WS = 36u;
+shared float16_t sX[16u * XS];   // 16 x 32 FP16
+shared float16_t sW[64u * WS];   // 64 x 32 FP16
+shared float sOut[4u * 256u];    // 4 waves x 16x16 FP32 epilogue
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;     // 0..3
+  uint lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  if (n0 >= p.N) return;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  // Thread mapping for loading sX[16][32]: 128 threads -> 16 rows x 8 groups of 4 floats
+  uint xr = tid >> 3u;
+  uint xc = (tid & 7u) * 4u;
+  // Thread mapping for loading sW[64][32]: 128 threads -> 2 passes of 64 rows x 2 groups of 16 halfs?
+  // Simpler: 128 threads -> 32 rows x 4 groups of 8 halfs, 2 rows per thread!
+  uint wr0 = tid >> 2u;          // 0..31
+  uint wc  = (tid & 3u) * 8u;    // 0, 8, 16, 24
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    // Load X[16, 32] FP32 -> FP16 into sX
+    vec4 xv = (xr < p.M) ? F4(p.x + (uint64_t(xr) * p.K + k0 + xc) * 4u).v[0] : vec4(0.0);
+    sX[xr * XS + xc + 0u] = float16_t(xv.x);
+    sX[xr * XS + xc + 1u] = float16_t(xv.y);
+    sX[xr * XS + xc + 2u] = float16_t(xv.z);
+    sX[xr * XS + xc + 3u] = float16_t(xv.w);
+
+    // Load W[64, 32] FP16 into sW (2 rows per thread, 8 halfs = 1 uvec4 per row)
+    [[unroll]] for (uint rPass = 0u; rPass < 2u; ++rPass) {
+      uint wr = wr0 + rPass * 32u;
+      uint gn = n0 + wr;
+      uvec4 wv = (gn < p.N) ? V4(p.w + (uint64_t(gn) * p.K + k0 + wc) * 2u).v[0] : uvec4(0u);
+      vec2 h0 = unpackHalf2x16(wv.x);
+      vec2 h1 = unpackHalf2x16(wv.y);
+      vec2 h2 = unpackHalf2x16(wv.z);
+      vec2 h3 = unpackHalf2x16(wv.w);
+      uint dst = wr * WS + wc;
+      sW[dst + 0u] = float16_t(h0.x); sW[dst + 1u] = float16_t(h0.y);
+      sW[dst + 2u] = float16_t(h1.x); sW[dst + 3u] = float16_t(h1.y);
+      sW[dst + 4u] = float16_t(h2.x); sW[dst + 5u] = float16_t(h2.y);
+      sW[dst + 6u] = float16_t(h3.x); sW[dst + 7u] = float16_t(h3.y);
+    }
+    barrier();
+
+    [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, sX, kk * 16u, XS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, sW, (sg * 16u) * WS + kk * 16u, WS, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+    barrier();
   }
-  acc = subgroupAdd(acc);
-  if (lane == 0u) F32(p.y + (uint64_t(m) * p.N + n) * 4u).v[0] = acc;
+
+  coopMatStore(acc, sOut, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
+  // Write 16x16 FP32 tile: 32 lanes x 8 floats = 256 floats
+  uint r0 = lane >> 1u;
+  uint c0 = (lane & 1u) * 8u;
+  if (r0 < p.M && (n0 + sg * 16u + c0) < p.N) {
+    uint sBase = sg * 256u + r0 * 16u + c0;
+    uint64_t yPtr = p.y + (uint64_t(r0) * p.N + n0 + sg * 16u + c0) * 4u;
+    F4(yPtr).v[0] = vec4(sOut[sBase+0u], sOut[sBase+1u], sOut[sBase+2u], sOut[sBase+3u]);
+    F4(yPtr + 16u).v[0] = vec4(sOut[sBase+4u], sOut[sBase+5u], sOut[sBase+6u], sOut[sBase+7u]);
+  }
 }

@@ -1,22 +1,36 @@
 #version 460
-// Muse-Glimmer split-K online-softmax attention (hd=128, FP16 KV cache, SWA or Global).
-// One wave32 per workgroup handles 1 (qHead, t, split): each lane holds 4 dims (d = lane + 32*j).
-// Grid: (nSplits, nh, T), local_size_x = 32.
+// Muse-Glimmer GQA head-grouped split-K online-softmax attention (hd=128, FP16 KV cache, SWA or Global).
+// 8 waves (256 threads) per WG = 8 Q heads sharing ONE KV head; cooperatively loads 8 K/V steps into LDS!
+// Cuts long-context decode KV DRAM traffic by 8x on GQA 16:1 (32Q/2KV)!
+// Grid: (nSplits, nkv * (G / 8), T) when G >= 8 (and nh % 8 == 0), local_size_x = 256.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 32) in;
+layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kcache, vcache, partOut, partML;
   uint nh, nkv, pos0, kvStride, swaWindow, nSplits;
-  float scale; // 1 / sqrt(128) = 0.08838834764831845
+  float scale;
 } p;
+
+const uint BLK = 8u;
+shared float16_t sK[BLK][128]; // 2 KB
+shared float16_t sV[BLK][128]; // 2 KB
 
 void main() {
   uint sp = gl_WorkGroupID.x;
-  uint h  = gl_WorkGroupID.y;
+  uint wgY = gl_WorkGroupID.y;
   uint t  = gl_WorkGroupID.z;
-  uint lane = gl_LocalInvocationID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;       // 0..7 -> 8 Q heads
+  uint lane = gl_SubgroupInvocationID;
+
+  uint G = p.nh / p.nkv;
+  uint gBlocks = max(1u, G / 8u);
+  uint kvh = wgY / gBlocks;
+  uint hBase = kvh * G + (wgY % gBlocks) * 8u;
+  uint h = hBase + sg;
+  bool hActive = (h < (kvh + 1u) * G) && (h < p.nh);
 
   uint pos = p.pos0 + t;
   uint kStart = (p.swaWindow > 0u && pos + 1u > p.swaWindow) ? (pos + 1u - p.swaWindow) : 0u;
@@ -27,10 +41,11 @@ void main() {
   uint s0 = kStart + sp * chunk;
   uint s1 = min(kEnd, s0 + chunk);
 
-  uint kvh = h / (p.nh / p.nkv);
-  uint64_t qBase = p.qIn + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u;
-  float q[4];
-  [[unroll]] for (uint j = 0u; j < 4u; ++j) q[j] = F32(qBase).v[lane + j * 32u];
+  float q[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  if (hActive) {
+    uint64_t qBase = p.qIn + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) q[j] = F32(qBase).v[lane + j * 32u];
+  }
 
   float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
   float m = -3.402823466e38;
@@ -39,32 +54,48 @@ void main() {
   uint64_t kcHead = p.kcache + uint64_t(kvh) * p.kvStride * 256u;
   uint64_t vcHead = p.vcache + uint64_t(kvh) * p.kvStride * 256u;
 
-  for (uint kp = s0; kp < s1; ++kp) {
-    uint slot = (p.swaWindow > 0u) ? (kp % p.swaWindow) : kp;
-    uint64_t kPtr = kcHead + uint64_t(slot) * 256u;
-    uint64_t vPtr = vcHead + uint64_t(slot) * 256u;
-    float dotp = 0.0;
-    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-      dotp += q[j] * float(F16(kPtr).v[lane + j * 32u]);
+  // 256 threads load 8 x 128 FP16 = 1024 halfs = 4 halfs per thread!
+  uint lr = tid >> 5u;         // 0..7
+  uint lc = (tid & 31u) * 4u;  // 0, 4, ..., 124
+
+  for (uint kp0 = s0; kp0 < s1; kp0 += BLK) {
+    uint nStep = min(BLK, s1 - kp0);
+    if (lr < nStep) {
+      uint kp = kp0 + lr;
+      uint slot = (p.swaWindow > 0u) ? (kp % p.swaWindow) : kp;
+      uvec2 kp4 = V2U(kcHead + uint64_t(slot) * 256u + uint64_t(lc) * 2u).v[0];
+      uvec2 vp4 = V2U(vcHead + uint64_t(slot) * 256u + uint64_t(lc) * 2u).v[0];
+      vec2 kh0 = unpackHalf2x16(kp4.x), kh1 = unpackHalf2x16(kp4.y);
+      vec2 vh0 = unpackHalf2x16(vp4.x), vh1 = unpackHalf2x16(vp4.y);
+      sK[lr][lc+0u] = float16_t(kh0.x); sK[lr][lc+1u] = float16_t(kh0.y);
+      sK[lr][lc+2u] = float16_t(kh1.x); sK[lr][lc+3u] = float16_t(kh1.y);
+      sV[lr][lc+0u] = float16_t(vh0.x); sV[lr][lc+1u] = float16_t(vh0.y);
+      sV[lr][lc+2u] = float16_t(vh1.x); sV[lr][lc+3u] = float16_t(vh1.y);
     }
-    dotp = subgroupAdd(dotp) * p.scale;
-    float mNew = max(m, dotp);
-    float a = (l > 0.0) ? exp(m - mNew) : 0.0;
-    float b = exp(dotp - mNew);
-    m = mNew;
-    l = l * a + b;
-    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-      acc[j] = acc[j] * a + float(F16(vPtr).v[lane + j * 32u]) * b;
+    barrier();
+
+    if (hActive) {
+      for (uint u = 0u; u < nStep; ++u) {
+        float dotp = 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) dotp += q[j] * float(sK[u][lane + j * 32u]);
+        dotp = subgroupAdd(dotp) * p.scale;
+        float mNew = max(m, dotp);
+        float a = (l > 0.0) ? exp(m - mNew) : 0.0;
+        float b = exp(dotp - mNew);
+        m = mNew;
+        l = l * a + b;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[j] = acc[j] * a + float(sV[u][lane + j * 32u]) * b;
+      }
     }
+    barrier();
   }
 
+  if (!hActive) return;
   uint partIdx = (t * p.nh + h) * p.nSplits + sp;
   if (lane == 0u) {
     F32(p.partML).v[partIdx * 2u + 0u] = m;
     F32(p.partML).v[partIdx * 2u + 1u] = l;
   }
   uint64_t outPtr = p.partOut + uint64_t(partIdx) * 512u;
-  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-    F32(outPtr).v[lane + j * 32u] = acc[j];
-  }
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) F32(outPtr).v[lane + j * 32u] = acc[j];
 }

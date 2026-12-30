@@ -62,6 +62,13 @@ private:
   vk::Buffer scratch_;
   vk::Buffer io_;
   std::map<std::string, uint64_t> off_;
+  // CandidateSelector (zero-GTT host-mmap'd BF16 codebooks + GPU F16 hidden_projection)
+  int mmapFd_ = -1;
+  void *mmapBase_ = nullptr;
+  std::size_t mmapSize_ = 0;
+  const uint16_t *selPred_ = nullptr;
+  const uint16_t *selSucc_ = nullptr;
+  uint32_t selRank_ = 0;
 };
 
 } // namespace eng

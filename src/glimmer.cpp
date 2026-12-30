@@ -110,6 +110,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   if (gpu_.info().cooperativeMatrix) {
     pipe_["g_attn_fa"] = mk("glimmer_attn_fa", sizeof(AttnFaPush));
     for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+      pipe_["g_gemm16_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 0u});
+      pipe_["g_gemm16_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 1u});
       pipe_["g_gemm64_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 0u});
       pipe_["g_gemm128_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 0u});
       pipe_["g_gemm64_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
@@ -327,7 +329,13 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
   const std::string bs = std::to_string(w.exl3Bits);
   const std::string pfx128 = outFp16 ? "g_gemm128_h_" : "g_gemm128_";
   const std::string pfx64  = outFp16 ? "g_gemm64_h_"  : "g_gemm64_";
-  if (T > 64u && pipe_.count(pfx128 + bs)) {
+  const std::string pfx16  = outFp16 ? "g_gemm16_h_"  : "g_gemm16_";
+  if (T >= 4u && T <= 16u && pipe_.count(pfx16 + bs)) {
+    Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
+                    scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
+                    K, N, 0u, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at(pfx16 + bs), mp, N / 128u, 1u, 1u);
+  } else if (T > 64u && pipe_.count(pfx128 + bs)) {
     Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
@@ -377,7 +385,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       throw sq::Error("Glimmer embed_exl3 failed for token " + std::to_string(tokens[t]));
   }
 
-  if (T >= 8u) {
+  if (T >= 4u) {
     uint32_t zero = 0u;
     gpu_.upload(scratch_, off_["gemm_cnt"], &T, 4);
     gpu_.upload(scratch_, off_["gemm_off"], &zero, 4);
@@ -452,7 +460,8 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
                        S + off_["part_out"], S + off_["part_ml"],
                        c.heads, c.kvHeads, pos0, kvStride, swaW, nSplits,
                        1.0f / std::sqrt(float(c.headDim))};
-      gpu_.dispatch(pipe_.at("g_attn_split"), sp, nSplits, c.heads, T);
+      uint32_t gBlocks = std::max(1u, (c.heads / c.kvHeads) / 8u);
+      gpu_.dispatch(pipe_.at("g_attn_split"), sp, nSplits, c.kvHeads * gBlocks, T);
       gpu_.barrier();
       AttnMergePush mp{S + off_["part_out"], S + off_["part_ml"],
                        S + off_["agate"], S + off_["aout"], c.heads, nSplits};
@@ -481,7 +490,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     glimmer_quant_only(sh + "mlp_gate", S + off_["xn"], T, S + off_["a_rec0"], bodyRes);
     glimmer_quant_only(sh + "mlp_up",   S + off_["xn"], T, S + off_["a_rec1"], bodyRes);
     gpu_.barrier();
-    const bool mlpFp16 = (T >= 8u) && gpu_.info().cooperativeMatrix;
+    const bool mlpFp16 = (T >= 4u) && gpu_.info().cooperativeMatrix;
     glimmer_gem_only(sh + "mlp_gate", S + off_["a_rec0"], T, S + off_["mlp_gu"], 2u * F, 0u, bodyRes, mlpFp16);
     glimmer_gem_only(sh + "mlp_up",   S + off_["a_rec1"], T, S + off_["mlp_gu"], 2u * F, F,  bodyRes, mlpFp16);
     gpu_.barrier();
