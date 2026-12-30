@@ -1,15 +1,22 @@
 // Muse-Glimmer 1.5 dense EXL3 forward pass (52 layers: 39 SWA W=2048 + 13 Global NoPE).
+// Optimized for Radeon 780M (gfx1103):
+//   - Parallel multi-slot QKV+Gate and MLP Gate+Up quantization & GEMV/GEMM (eliminates 260 barriers/tok)
+//   - Single-pass LDS EXL3 quantizer for K <= 8192 (H=6656, Q=4096)
+//   - RESIDUAL=0 body GEMV (ENGINE_EXL3_RES=1 to override) + RESIDUAL=1 lm_head
+//   - TM=128 / TM=64 RDNA3 WMMA EXL3 GEMM for all bitrates (2, 2.5, 3, 3.5, 4, 5, 6)
+//   - 8-wave RDNA3 WMMA FlashAttention (glimmer_attn_fa.comp) for prefill T >= 16
 #include "model.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
 
-constexpr uint32_t kGlimmerChunkT = 64u;
+constexpr uint32_t kGlimmerChunkT = 512u;
 constexpr uint32_t kGlimmerMaxSplits = 16u;
 
 struct RmsPush {
@@ -48,6 +55,11 @@ struct AttnMergePush {
   uint64_t partOut, partML, attnGate, out_;
   uint32_t nh, nSplits;
 };
+struct AttnFaPush {
+  uint64_t qh, kcache, vcache, gate, out_;
+  uint32_t nh, nkv, pos0, kvStride, T, swaWindow;
+  float scale;
+};
 struct LogitCapPush {
   uint64_t x;
   uint32_t n, validVocab;
@@ -55,6 +67,11 @@ struct LogitCapPush {
 };
 
 static uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
+
+static bool glimmer_body_res() {
+  const char *e = std::getenv("ENGINE_EXL3_RES");
+  return e && std::atoi(e) != 0;
+}
 
 } // namespace
 
@@ -72,42 +89,44 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
 
-  pipe_["g_rms"]        = mk("rmsnorm", sizeof(RmsPush), {0u, 0u, 0u});
-  pipe_["g_post_add"]   = mk("glimmer_postnorm_add", sizeof(PostNormAddPush));
-  pipe_["g_quant"]      = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {0u, 0u, 1u});
-  pipe_["g_quant_swig"] = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 0u, 1u});
-  pipe_["g_attn_prep"]  = mk("glimmer_attn_prep", sizeof(AttnPrepPush));
-  pipe_["g_attn_split"] = mk("glimmer_attn_split", sizeof(AttnSplitPush));
-  pipe_["g_attn_merge"] = mk("glimmer_attn_merge", sizeof(AttnMergePush));
-  pipe_["g_logit_cap"]  = mk("glimmer_logit_cap", sizeof(LogitCapPush));
+  pipe_["g_rms"]            = mk("rmsnorm", sizeof(RmsPush), {0u, 0u, 0u});
+  pipe_["g_post_add"]       = mk("glimmer_postnorm_add", sizeof(PostNormAddPush));
+  pipe_["g_quant_r0"]       = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {0u, 0u, 0u});
+  pipe_["g_quant_r1"]       = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {0u, 0u, 1u});
+  pipe_["g_quant_swig_r0"]  = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 0u, 0u});
+  pipe_["g_quant_swig_r1"]  = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 0u, 1u});
+  pipe_["g_quant_swig_h_r0"] = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 1u, 0u});
+  pipe_["g_attn_prep"]      = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {0u});
+  pipe_["g_attn_prep_f16"]  = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {1u});
+  pipe_["g_attn_split"]     = mk("glimmer_attn_split", sizeof(AttnSplitPush));
+  pipe_["g_attn_merge"]     = mk("glimmer_attn_merge", sizeof(AttnMergePush));
+  pipe_["g_logit_cap"]      = mk("glimmer_logit_cap", sizeof(LogitCapPush));
 
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
-    pipe_["g_gemv_" + std::to_string(b)] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, nWaves});
+    pipe_["g_gemv_r0_" + std::to_string(b)] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, nWaves});
+    pipe_["g_gemv_r1_" + std::to_string(b)] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, nWaves});
   }
   if (gpu_.info().cooperativeMatrix) {
-    for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 6u}) {
-      pipe_["g_gemm_" + std::to_string(b)] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, kGlimmerChunkT, 0u});
+    pipe_["g_attn_fa"] = mk("glimmer_attn_fa", sizeof(AttnFaPush));
+    for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+      pipe_["g_gemm64_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 0u});
+      pipe_["g_gemm128_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 0u});
+      pipe_["g_gemm64_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
+      pipe_["g_gemm128_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
     }
   }
 
   glimmer_upload_weights();
 
-  // Map each layer to its SWA or Global KV slot index
   glimmerSwaLayers_ = 0;
   glimmerFullLayers_ = 0;
   glimmerKvIdx_.resize(c.layers);
   for (uint32_t L = 0; L < c.layers; ++L) {
-    if (c.fullAttention[L]) {
-      glimmerKvIdx_[L] = glimmerFullLayers_++;
-    } else {
-      glimmerKvIdx_[L] = glimmerSwaLayers_++;
-    }
+    if (c.fullAttention[L]) glimmerKvIdx_[L] = glimmerFullLayers_++;
+    else glimmerKvIdx_[L] = glimmerSwaLayers_++;
   }
 
-  // Allocate KV caches:
-  //   kv_         : all SWA layers [glimmerSwaLayers_, 2(K/V), nkv, swaWindow, hd] FP16
-  //   kvExtra_[0] : all Global layers [glimmerFullLayers_, 2(K/V), nkv, opt_.capacity, hd] FP16
   const uint64_t swaLayerBytes = uint64_t(2u) * c.kvHeads * c.swaWindow * c.headDim * 2ull;
   const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * c.headDim * 2ull;
   if (glimmerSwaLayers_ > 0) {
@@ -120,9 +139,9 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
     kvExtra_.push_back(std::move(bFull));
   }
 
-  // Allocate scratch buffer sized for chunked prefill (T <= kGlimmerChunkT) and decode (T = 1)
   const uint32_t maxK = std::max({H, Q, F});
-  const uint32_t aStrideB = 16u + 2u * maxK;
+  const uint32_t aStrideMax = 16u + maxK; // T>=8 uses RESIDUAL=0; T<8 RESIDUAL=1 fits easily in ChunkT*aStrideMax
+  const uint32_t aStrideH = 16u + H;
   uint64_t cur = 0;
   auto bump = [&](const char *name, uint64_t bytes) {
     cur = align256(cur);
@@ -138,15 +157,18 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   bump("v",        uint64_t(kGlimmerChunkT) * KV * 4ull);
   bump("agate",    uint64_t(kGlimmerChunkT) * Q * 4ull);
   bump("aout",     uint64_t(kGlimmerChunkT) * Q * 4ull);
-  bump("mlp_gu",   uint64_t(kGlimmerChunkT) * (2ull * F) * 4ull);
-  bump("a_rec",    uint64_t(kGlimmerChunkT) * aStrideB);
-  bump("part_out", uint64_t(kGlimmerChunkT) * c.heads * kGlimmerMaxSplits * c.headDim * 4ull);
-  bump("part_ml",  uint64_t(kGlimmerChunkT) * c.heads * kGlimmerMaxSplits * 8ull);
+  bump("mlp_gu",   uint64_t(kGlimmerChunkT) * (2ull * F) * 2ull);
+  // 4 parallel activation record slots for Q, K, V, AttnGate (and MLP Gate, Up) + large slot 0 for mlp_down
+  bump("a_rec0",   uint64_t(kGlimmerChunkT) * aStrideMax);
+  bump("a_rec1",   uint64_t(kGlimmerChunkT) * aStrideH);
+  bump("a_rec2",   uint64_t(kGlimmerChunkT) * aStrideH);
+  bump("a_rec3",   uint64_t(kGlimmerChunkT) * aStrideH);
+  bump("part_out", uint64_t(16u) * c.heads * kGlimmerMaxSplits * c.headDim * 4ull);
+  bump("part_ml",  uint64_t(16u) * c.heads * kGlimmerMaxSplits * 8ull);
   bump("gemm_cnt", 16ull);
   bump("gemm_off", 16ull);
   scratch_ = gpu_.alloc(cur, "glimmer_scratch");
 
-  // Host-visible IO buffer: [embeddings for ChunkT tokens] + [logits for glimmerHeadN_]
   const uint64_t embBytes = align256(uint64_t(kGlimmerChunkT) * H * 4ull);
   ioLogitsOff_ = embBytes;
   const uint64_t logitsBytes = align256(uint64_t(glimmerHeadN_) * 4ull);
@@ -157,9 +179,9 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
 
   double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::fprintf(stderr,
-               "glimmer: ready (%u layers = %u SWA[%u] + %u Global[%u], hidden=%u, ff=%u, headN=%u, GPU=%.2f GiB) in %.2f s\n",
+               "glimmer: ready (%u layers = %u SWA[%u] + %u Global[%u], hidden=%u, ff=%u, headN=%u, res=%d, GPU=%.2f GiB) in %.2f s\n",
                c.layers, glimmerSwaLayers_, c.swaWindow, glimmerFullLayers_, opt_.capacity, H, F, glimmerHeadN_,
-               double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0), sec);
+               glimmer_body_res() ? 1 : 0, double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0), sec);
 }
 
 void Model::glimmer_upload_weights() {
@@ -168,7 +190,7 @@ void Model::glimmer_upload_weights() {
     std::string key;
     const uint8_t *src = nullptr;
     uint64_t size = 0;
-    std::vector<uint8_t> owned; // only used if lm_head requires N->128 padding
+    std::vector<uint8_t> owned;
   };
   std::vector<Item> items;
 
@@ -186,7 +208,6 @@ void Model::glimmer_upload_weights() {
       if (allowPad128) glimmerHeadN_ = uint32_t(w.n);
       return;
     }
-    // Pad N up to a multiple of 128 for exl3_gemv's 128-column had128_wave workgroups
     const uint64_t N = w.n;
     const uint64_t Npad = ((N + 127ull) / 128ull) * 128ull;
     const uint64_t KT = w.k / 16ull;
@@ -237,21 +258,14 @@ void Model::glimmer_upload_weights() {
     }
   }
 
-  // Pack into <= 1 GiB device-local arenas
   constexpr uint64_t kMaxArena = 1024ull * 1024ull * 1024ull;
-  struct Placement {
-    size_t itemIdx;
-    size_t arenaIdx;
-    uint64_t offset;
-  };
+  struct Placement { size_t itemIdx, arenaIdx; uint64_t offset; };
   std::vector<uint64_t> arenaSizes;
   std::vector<Placement> placements;
   placements.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
     uint64_t sz = align256(items[i].size);
-    if (arenaSizes.empty() || arenaSizes.back() + sz > kMaxArena) {
-      arenaSizes.push_back(0);
-    }
+    if (arenaSizes.empty() || arenaSizes.back() + sz > kMaxArena) arenaSizes.push_back(0);
     placements.push_back({i, arenaSizes.size() - 1, arenaSizes.back()});
     arenaSizes.back() += sz;
   }
@@ -281,30 +295,53 @@ void Model::glimmer_reset() {
   for (auto &b : kvExtra_) gpu_.fill_zero(b);
 }
 
-void Model::glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
-                           uint32_t outStride, uint32_t outColOff, bool swiglu, uint32_t inStride) {
+void Model::glimmer_quant_only(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t recAddr,
+                               bool useRes, bool swiglu, uint32_t inStride, bool inFp16) {
+  const sq::Weight &w = ck_.weight(wname);
+  const uint32_t K = uint32_t(w.k);
+  const uint32_t xStride = inStride ? inStride : (swiglu ? (2u * K) : K);
+  const uint32_t aStrideB = 16u + (useRes ? (2u * K) : K);
+  const char *qPipe = (swiglu && inFp16) ? "g_quant_swig_h_r0"
+                      : (swiglu ? (useRes ? "g_quant_swig_r1" : "g_quant_swig_r0")
+                                : (useRes ? "g_quant_r1" : "g_quant_r0"));
+  GlimmerQuantPush qp{inAddr, addr(w.suh), recAddr, K, xStride, aStrideB, 0u};
+  gpu_.dispatch(pipe_.at(qPipe), qp, T, 1, 1);
+}
+
+void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_t T, uint64_t outAddr,
+                             uint32_t outStride, uint32_t outColOff, bool useRes, bool outFp16) {
   const sq::Weight &w = ck_.weight(wname);
   const uint32_t K = uint32_t(w.k);
   const uint32_t N = (wname == "text.output_head") ? glimmerHeadN_ : uint32_t(w.n);
-  const uint32_t xStride = inStride ? inStride : (swiglu ? (2u * K) : K);
-  const uint32_t aStrideB = 16u + 2u * K;
-  const uint64_t S = scratch_.address;
-
-  GlimmerQuantPush qp{inAddr, addr(w.suh), S + off_["a_rec"], K, xStride, aStrideB, 0u};
-  gpu_.dispatch(pipe_.at(swiglu ? "g_quant_swig" : "g_quant"), qp, T, 1, 1);
-  gpu_.barrier();
-
-  const std::string gemmKey = "g_gemm_" + std::to_string(w.exl3Bits);
-  if (T >= 8u && pipe_.count(gemmKey)) {
-    Exl3GemmPush mp{addr(w.core), S + off_["a_rec"], addr(w.svh), outAddr,
-                    S + off_["gemm_cnt"], S + off_["gemm_off"], 0ull,
+  const uint32_t aStrideB = 16u + (useRes ? (2u * K) : K);
+  const std::string bs = std::to_string(w.exl3Bits);
+  const std::string pfx128 = outFp16 ? "g_gemm128_h_" : "g_gemm128_";
+  const std::string pfx64  = outFp16 ? "g_gemm64_h_"  : "g_gemm64_";
+  if (T > 64u && pipe_.count(pfx128 + bs)) {
+    Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
+                    scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
-    gpu_.dispatch(pipe_.at(gemmKey), mp, N / 128u, 1u, 1u);
+    gpu_.dispatch(pipe_.at(pfx128 + bs), mp, N / 128u, (T + 127u) / 128u, 1u);
+  } else if (T >= 8u && pipe_.count(pfx64 + bs)) {
+    Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
+                    scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
+                    K, N, 0u, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at(pfx64 + bs), mp, N / 128u, (T + 63u) / 64u, 1u);
   } else {
-    Exl3GemvPush vp{addr(w.core), S + off_["a_rec"], addr(w.svh), outAddr, 0ull,
+    Exl3GemvPush vp{addr(w.core), recAddr, addr(w.svh), outAddr, 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
-    gpu_.dispatch(pipe_.at("g_gemv_" + std::to_string(w.exl3Bits)), vp, N / 128u, T, 1u);
+    gpu_.dispatch(pipe_.at((useRes ? "g_gemv_r1_" : "g_gemv_r0_") + bs), vp, N / 128u, T, 1u);
   }
+}
+
+void Model::glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
+                           uint32_t outStride, uint32_t outColOff, bool swiglu, uint32_t inStride,
+                           bool forceRes) {
+  const bool useRes = forceRes || (T < 8u && glimmer_body_res());
+  const uint64_t recAddr = scratch_.address + off_["a_rec0"];
+  glimmer_quant_only(wname, inAddr, T, recAddr, useRes, swiglu, inStride);
+  gpu_.barrier();
+  glimmer_gem_only(wname, recAddr, T, outAddr, outStride, outColOff, useRes);
 }
 
 void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits) {
@@ -320,15 +357,15 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   const uint64_t S = scratch_.address;
   const uint64_t swaLayerBytes = uint64_t(2u) * c.kvHeads * c.swaWindow * c.headDim * 2ull;
   const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * c.headDim * 2ull;
+  const bool bodyRes = (T < 8u) && glimmer_body_res();
+  const bool useFa = (T >= 16u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
 
-  // Lookup BF16 embeddings on CPU into io_[0..T*H)
   float *embDst = reinterpret_cast<float *>(io_.map);
   for (uint32_t t = 0; t < T; ++t) {
     if (!ck_.embed_exl3(tokens[t], embDst + uint64_t(t) * H))
       throw sq::Error("Glimmer embed_exl3 failed for token " + std::to_string(tokens[t]));
   }
 
-  // Update GEMM count/offset scalars when T >= 8
   if (T >= 8u) {
     uint32_t zero = 0u;
     gpu_.upload(scratch_, off_["gemm_cnt"], &T, 4);
@@ -366,14 +403,16 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.barrier();
     }
 
-    // 2. Q, K, V, attn_gate EXL3 projections
-    glimmer_linear(sh + "attn_q",    S + off_["xn"], T, S + off_["q"],     Q);
+    // 2. Q, K, V, attn_gate in PARALLEL (4 quants -> 1 barrier -> 4 GEMV/GEMM -> 1 barrier)
+    glimmer_quant_only(sh + "attn_q",    S + off_["xn"], T, S + off_["a_rec0"], bodyRes);
+    glimmer_quant_only(sh + "attn_k",    S + off_["xn"], T, S + off_["a_rec1"], bodyRes);
+    glimmer_quant_only(sh + "attn_v",    S + off_["xn"], T, S + off_["a_rec2"], bodyRes);
+    glimmer_quant_only(sh + "attn_gate", S + off_["xn"], T, S + off_["a_rec3"], bodyRes);
     gpu_.barrier();
-    glimmer_linear(sh + "attn_k",    S + off_["xn"], T, S + off_["k"],     KV);
-    gpu_.barrier();
-    glimmer_linear(sh + "attn_v",    S + off_["xn"], T, S + off_["v"],     KV);
-    gpu_.barrier();
-    glimmer_linear(sh + "attn_gate", S + off_["xn"], T, S + off_["agate"], Q);
+    glimmer_gem_only(sh + "attn_q",    S + off_["a_rec0"], T, S + off_["q"],     Q,  0u, bodyRes);
+    glimmer_gem_only(sh + "attn_k",    S + off_["a_rec1"], T, S + off_["k"],     KV, 0u, bodyRes);
+    glimmer_gem_only(sh + "attn_v",    S + off_["a_rec2"], T, S + off_["v"],     KV, 0u, bodyRes);
+    glimmer_gem_only(sh + "attn_gate", S + off_["a_rec3"], T, S + off_["agate"], Q,  0u, bodyRes);
     gpu_.barrier();
 
     // 3. QK-norm + conditional split-half RoPE + KV cache store
@@ -381,17 +420,23 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       AttnPrepPush pp{S + off_["q"], S + off_["k"], S + off_["v"], S + off_["q_rot"],
                       kCacheAddr, vCacheAddr, c.heads, c.kvHeads, pos0, kvStride, swaW,
                       c.eps, c.qkScaleFactor, c.layerRopeTheta[L]};
-      gpu_.dispatch(pipe_.at("g_attn_prep"), pp, c.heads + 2u * c.kvHeads, T, 1);
+      gpu_.dispatch(pipe_.at(useFa ? "g_attn_prep_f16" : "g_attn_prep"), pp, c.heads + 2u * c.kvHeads, T, 1);
       gpu_.barrier();
     }
 
-    // 4. Split-K Flash Attention + fused sigmoid(attn_gate) merge
-    uint32_t nSplits = 1u;
-    if (T == 1u) {
-      uint32_t effLen = isFull ? (pos0 + 1u) : std::min(pos0 + 1u, c.swaWindow);
-      if (effLen >= 512u) nSplits = std::min(kGlimmerMaxSplits, (effLen + 255u) / 256u);
-    }
-    {
+    // 4. Attention + fused sigmoid(attn_gate)
+    if (useFa) {
+      AttnFaPush fp{S + off_["q_rot"], kCacheAddr, vCacheAddr, S + off_["agate"], S + off_["aout"],
+                    c.heads, c.kvHeads, pos0, kvStride, T, swaW, 1.0f / std::sqrt(float(c.headDim))};
+      uint32_t gGroups = (c.heads / c.kvHeads) / 4u;
+      gpu_.dispatch(pipe_.at("g_attn_fa"), fp, (T + 31u) / 32u, c.kvHeads * gGroups, 1u);
+      gpu_.barrier();
+    } else {
+      uint32_t nSplits = 1u;
+      if (T == 1u) {
+        uint32_t effLen = isFull ? (pos0 + 1u) : std::min(pos0 + 1u, c.swaWindow);
+        if (effLen >= 512u) nSplits = std::min(kGlimmerMaxSplits, (effLen + 255u) / 256u);
+      }
       AttnSplitPush sp{S + off_["q_rot"], kCacheAddr, vCacheAddr,
                        S + off_["part_out"], S + off_["part_ml"],
                        c.heads, c.kvHeads, pos0, kvStride, swaW, nSplits,
@@ -415,18 +460,23 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.barrier();
     }
 
-    // 6. Pre-FFN RMSNorm (1 + w) + gate/up EXL3 + fused SwiGLU down EXL3
+    // 6. Pre-FFN RMSNorm (1 + w) + PARALLEL gate/up EXL3 + fused SwiGLU down EXL3
     {
       RmsPush rp{S + off_["x"], addr(ck_.param_tensor(pm + "pre_feedforward_layernorm")),
                  S + off_["xn"], 0ull, H, 1u, c.eps};
       gpu_.dispatch(pipe_.at("g_rms"), rp, T, 1, 1);
       gpu_.barrier();
     }
-    glimmer_linear(sh + "mlp_gate", S + off_["xn"], T, S + off_["mlp_gu"], 2u * F, 0u);
+    glimmer_quant_only(sh + "mlp_gate", S + off_["xn"], T, S + off_["a_rec0"], bodyRes);
+    glimmer_quant_only(sh + "mlp_up",   S + off_["xn"], T, S + off_["a_rec1"], bodyRes);
     gpu_.barrier();
-    glimmer_linear(sh + "mlp_up",   S + off_["xn"], T, S + off_["mlp_gu"], 2u * F, F);
+    const bool mlpFp16 = (T >= 8u) && gpu_.info().cooperativeMatrix;
+    glimmer_gem_only(sh + "mlp_gate", S + off_["a_rec0"], T, S + off_["mlp_gu"], 2u * F, 0u, bodyRes, mlpFp16);
+    glimmer_gem_only(sh + "mlp_up",   S + off_["a_rec1"], T, S + off_["mlp_gu"], 2u * F, F,  bodyRes, mlpFp16);
     gpu_.barrier();
-    glimmer_linear(sh + "mlp_down", S + off_["mlp_gu"], T, S + off_["branch"], H, 0u, true, 2u * F);
+    glimmer_quant_only(sh + "mlp_down", S + off_["mlp_gu"], T, S + off_["a_rec0"], bodyRes, true, 2u * F, mlpFp16);
+    gpu_.barrier();
+    glimmer_gem_only(sh + "mlp_down", S + off_["a_rec0"], T, S + off_["branch"], H, 0u, bodyRes, false);
     gpu_.barrier();
 
     // 7. Post-FFN RMSNorm (eps = postNormEps, 1 + w) + residual add
@@ -440,14 +490,14 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   }
 
   if (computeLogits) {
-    // Final norm (unshifted w, offset = 0, eps = c.eps) on last token of chunk
     const uint64_t xLast = S + off_["x"] + uint64_t(T - 1u) * H * 4ull;
     {
       RmsPush rp{xLast, addr(ck_.param_tensor("text/final_norm")), S + off_["xn"], 0ull, H, 0u, c.eps};
       gpu_.dispatch(pipe_.at("g_rms"), rp, 1, 1, 1);
       gpu_.barrier();
     }
-    glimmer_linear("text.output_head", S + off_["xn"], 1u, io_.address + ioLogitsOff_, glimmerHeadN_);
+    // Keep RESIDUAL=1 on lm_head for maximum logit accuracy
+    glimmer_linear("text.output_head", S + off_["xn"], 1u, io_.address + ioLogitsOff_, glimmerHeadN_, 0u, false, 0u, true);
     gpu_.barrier();
     {
       LogitCapPush cp{io_.address + ioLogitsOff_, glimmerHeadN_, c.vocab, c.outputMultiplier, c.logitSoftcap};

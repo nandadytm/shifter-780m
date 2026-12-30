@@ -7,6 +7,7 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint Q_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kIn, vIn, qOut, kcache, vcache;
@@ -46,7 +47,10 @@ void main() {
       float x0 = s_vals[pair], x1 = s_vals[pair + 64u];
       v = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
     }
-    F32(p.qOut + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u).v[d] = v;
+    if (Q_FP16 != 0u)
+      F16(p.qOut + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 2u).v[d] = float16_t(v);
+    else
+      F32(p.qOut + (uint64_t(t) * (p.nh * 128u) + h * 128u) * 4u).v[d] = v;
     return;
   }
 

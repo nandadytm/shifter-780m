@@ -266,8 +266,13 @@ private:
   void glimmer_init(const std::filesystem::path &spv);
   void glimmer_upload_weights();
   void glimmer_reset();
+  void glimmer_quant_only(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t recAddr,
+                          bool useRes, bool swiglu = false, uint32_t inStride = 0, bool inFp16 = false);
+  void glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_t T, uint64_t outAddr,
+                        uint32_t outStride, uint32_t outColOff, bool useRes, bool outFp16 = false);
   void glimmer_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
-                      uint32_t outStride, uint32_t outColOff = 0, bool swiglu = false, uint32_t inStride = 0);
+                      uint32_t outStride, uint32_t outColOff = 0, bool swiglu = false, uint32_t inStride = 0,
+                      bool forceRes = false);
   void glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool computeLogits);
   std::vector<float> glimmer_step(uint32_t token, int stopAfter);
   void glimmer_prefill(const std::vector<uint32_t> &ids);
