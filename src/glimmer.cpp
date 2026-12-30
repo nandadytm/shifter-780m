@@ -484,6 +484,10 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   for (uint32_t L = 0; L < c.layers; ++L) {
     const std::string pm = "text/layers/" + std::to_string(L) + "/";
     const std::string sh = "text.layers." + std::to_string(L) + ".";
+    if (T >= 256u && L > 0u && (L % 13u) == 0u) {
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
     const bool isFull = c.fullAttention[L];
     const uint32_t kvIdx = glimmerKvIdx_[L];
     const uint32_t kvStride = isFull ? opt_.capacity : c.swaWindow;
