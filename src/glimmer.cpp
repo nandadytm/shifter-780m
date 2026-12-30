@@ -862,12 +862,31 @@ std::vector<float> Model::glimmer_step(uint32_t token, int stopAfter) {
   return lastLogits_;
 }
 
+static uint32_t glimmer_lazy_pin_end(const std::vector<uint32_t> &ids, uint32_t defaultSinks = 16u) {
+  const uint32_t N = uint32_t(ids.size());
+  // Muse-Glimmer chat template: <|start|>(200022) system <|message|>(200023) ... <|eot|>(200008).
+  // Pin the entire first system/tool block so LazyLLM never drops tool schemas.
+  if (N > defaultSinks && ids[0] == 200022u) {
+    for (uint32_t i = 1u; i < N; ++i) {
+      if (ids[i] == 200008u) {
+        return i + 1u;
+      }
+    }
+  }
+  return std::min<uint32_t>(defaultSinks, N);
+}
+
+static constexpr uint32_t kGlimmerLazyMinMid = 512u;
+static constexpr uint32_t kGlimmerLazyTailKeep = 128u;
+
 void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   const uint32_t N = uint32_t(ids.size());
-  const uint32_t nSinks = 16u;
-  const uint32_t nTailKeep = 128u;
+  const uint32_t nSinks = glimmer_lazy_pin_end(ids, 16u);
+  const uint32_t nTailKeep = kGlimmerLazyTailKeep;
+  const uint32_t tailOrigStart = (N > nTailKeep) ? (N - nTailKeep) : nSinks;
+  const uint32_t midOrigCount = (tailOrigStart > nSinks) ? (tailOrigStart - nSinks) : 0u;
   const uint32_t nScoreTail = 32u;
   const uint32_t tapN = (glimmerDflash_ != nullptr) ? std::min<uint32_t>(64u, N) : 0u;
 
@@ -932,12 +951,18 @@ void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
     const float *imp = reinterpret_cast<const float *>(impBuf.map);
     std::vector<uint32_t> subKeep;
     subKeep.reserve(curT);
-    uint32_t sinkEnd = std::min(nSinks, curT);
-    for (uint32_t i = 0; i < sinkEnd; ++i) subKeep.push_back(i);
-    uint32_t tailStart = (curT > nTailKeep) ? (curT - nTailKeep) : sinkEnd;
+    uint32_t sinkEnd = 0u;
+    while (sinkEnd < curT && curOrigPos[sinkEnd] < nSinks) {
+      subKeep.push_back(sinkEnd);
+      ++sinkEnd;
+    }
+    uint32_t tailStart = curT;
+    while (tailStart > sinkEnd && curOrigPos[tailStart - 1u] >= tailOrigStart) {
+      --tailStart;
+    }
     if (tailStart > sinkEnd) {
       uint32_t midCount = tailStart - sinkEnd;
-      uint32_t targetMid = std::max<uint32_t>(1u, uint32_t(std::ceil(double(N - std::min(N, nSinks + nTailKeep)) * stages[si].targetFrac)));
+      uint32_t targetMid = std::max<uint32_t>(1u, uint32_t(std::ceil(double(midOrigCount) * stages[si].targetFrac)));
       uint32_t midKeep = std::min(midCount, targetMid);
       std::vector<std::pair<float, uint32_t>> scored(midCount);
       for (uint32_t m = 0; m < midCount; ++m) {
@@ -984,16 +1009,21 @@ void Model::glimmer_prefill_lazy(const std::vector<uint32_t> &ids) {
     glimmerDflash_->append_taps(glimmerTaps_.address, tapN, 0u, tapN, N - tapN);
   }
   pos_ = N;
-  std::fprintf(stderr, "glimmer-lazy: prefilled %u -> final %u (%.1f%%, %zu stages, dflash_tail=%u)\n",
-               N, curT, 100.0 * double(curT) / double(N), stages.size(), tapN);
+  std::fprintf(stderr, "glimmer-lazy: prefilled %u -> final %u (%.1f%%, pin=%u, %zu stages, dflash_tail=%u)\n",
+               N, curT, 100.0 * double(curT) / double(N), nSinks, stages.size(), tapN);
 }
 
 void Model::glimmer_prefill(const std::vector<uint32_t> &ids) {
   if (ids.empty()) return;
   const char *eLazy = std::getenv("ENGINE_GLIMMER_LAZY_PREFILL");
   if (pos_ == 0u && ids.size() >= 1024u && eLazy && eLazy[0] == '1') {
-    glimmer_prefill_lazy(ids);
-    return;
+    const uint32_t pinEnd = glimmer_lazy_pin_end(ids, 16u);
+    if (ids.size() >= size_t(pinEnd) + kGlimmerLazyTailKeep + kGlimmerLazyMinMid) {
+      glimmer_prefill_lazy(ids);
+      return;
+    }
+    std::fprintf(stderr, "glimmer-lazy: skip (total=%zu, pin=%u, tail=%u, need >=%u prunable mid)\n",
+                 ids.size(), pinEnd, kGlimmerLazyTailKeep, kGlimmerLazyMinMid);
   }
   const size_t total = ids.size();
   const size_t tapStart = (total > 2048u) ? (total - 2048u) : 0u;
