@@ -589,7 +589,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
         uint64_t qTailAddr = S + off_["q_rot"] + uint64_t(T - nTail) * uint64_t(Q) * (useFa ? 2ull : 4ull);
         LazyScorePush lp{qTailAddr, kCacheAddr, lazyScoreOut,
                          lazyScoreN, nTail, c.heads, c.kvHeads, kvStride, useFa ? 1u : 0u};
-        gpu_.dispatch(pipe_.at("g_lazy_score"), lp, lazyScoreN, 1u, 1u);
+        gpu_.dispatch(pipe_.at("g_lazy_score"), lp, (lazyScoreN + 3u) / 4u, 1u, 1u);
         gpu_.barrier();
       }
     }
@@ -603,9 +603,15 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.barrier();
     } else {
       uint32_t nSplits = 1u;
-      if (T == 1u) {
-        uint32_t effLen = isFull ? (lPos0 + 1u) : std::min(lPos0 + 1u, c.swaWindow);
-        if (effLen >= 512u) nSplits = std::min(kGlimmerMaxSplits, (effLen + 255u) / 256u);
+      {
+        uint32_t effLen = isFull ? (lPos0 + T) : std::min(lPos0 + T, c.swaWindow);
+        if (T == 1u) {
+          if (effLen >= 512u) nSplits = std::min(kGlimmerMaxSplits, (effLen + 255u) / 256u);
+        } else if (effLen >= 1024u) {
+          // Parallelize long-context KV scan across CUs for PASTree verify (T=2..32).
+          uint32_t maxTrSplits = (effLen >= 4096u) ? 8u : 4u;
+          nSplits = std::min(std::min(kGlimmerMaxSplits, maxTrSplits), (effLen + 511u) / 512u);
+        }
       }
       AttnSplitPush sp{S + off_["q_rot"], kCacheAddr, vCacheAddr,
                        S + off_["part_out"], S + off_["part_ml"],
@@ -820,16 +826,40 @@ void Model::glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32
     if (glimmerDflash_) glimmerDflash_->prepare_append_taps(keep);
     const uint64_t pathAddr = scratch_.address + off_["tree_path"];
     gpu_.begin();
+    uint32_t swaLen = 0u, fullLen = 0u;
+    bool swaSet = false, fullSet = false, swaSame = true, fullSame = true;
     for (uint32_t L = 0; L < c.layers; ++L) {
-      const bool isFull = c.fullAttention[L];
-      const uint32_t kvIdx = glimmerKvIdx_[L];
-      const uint64_t lBase = isFull ? (kvExtra_[0].address + uint64_t(kvIdx) * fullLayerBytes)
-                                    : (kv_.address + uint64_t(kvIdx) * swaLayerBytes);
-      KvCompactPush kp{lBase, 0ull, pathAddr,
-                       glimmerLayerKvLen_[L], keep, c.kvHeads,
-                       isFull ? opt_.capacity : c.swaWindow, isFull ? 0u : c.swaWindow,
-                       treeSize, c.hidden};
-      gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, 1u, 1u, 1u);
+      if (c.fullAttention[L]) {
+        if (!fullSet) { fullLen = glimmerLayerKvLen_[L]; fullSet = true; }
+        else if (glimmerLayerKvLen_[L] != fullLen) fullSame = false;
+      } else {
+        if (!swaSet) { swaLen = glimmerLayerKvLen_[L]; swaSet = true; }
+        else if (glimmerLayerKvLen_[L] != swaLen) swaSame = false;
+      }
+    }
+    if (swaSame && fullSame) {
+      if (glimmerSwaLayers_ > 0u) {
+        KvCompactPush kp{kv_.address, swaLayerBytes, pathAddr,
+                         swaLen, keep, c.kvHeads, c.swaWindow, c.swaWindow, treeSize, c.hidden};
+        gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, glimmerSwaLayers_, 1u, 1u);
+      }
+      if (glimmerFullLayers_ > 0u) {
+        KvCompactPush kp{kvExtra_[0].address, fullLayerBytes, pathAddr,
+                         fullLen, keep, c.kvHeads, opt_.capacity, 0u, treeSize, c.hidden};
+        gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, glimmerFullLayers_, 1u, 1u);
+      }
+    } else {
+      for (uint32_t L = 0; L < c.layers; ++L) {
+        const bool isFull = c.fullAttention[L];
+        const uint32_t kvIdx = glimmerKvIdx_[L];
+        const uint64_t lBase = isFull ? (kvExtra_[0].address + uint64_t(kvIdx) * fullLayerBytes)
+                                      : (kv_.address + uint64_t(kvIdx) * swaLayerBytes);
+        KvCompactPush kp{lBase, 0ull, pathAddr,
+                         glimmerLayerKvLen_[L], keep, c.kvHeads,
+                         isFull ? opt_.capacity : c.swaWindow, isFull ? 0u : c.swaWindow,
+                         treeSize, c.hidden};
+        gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, 1u, 1u, 1u);
+      }
     }
     if (glimmerDflash_ && glimmerTaps_.buffer) {
       KvCompactPush kp{glimmerTaps_.address, 0ull, pathAddr,
@@ -866,7 +896,7 @@ static uint32_t glimmer_lazy_pin_end(const std::vector<uint32_t> &ids, uint32_t 
   const uint32_t N = uint32_t(ids.size());
   // Muse-Glimmer chat template: <|start|>(200022) system <|message|>(200023) ... <|eot|>(200008).
   // Pin the entire first system/tool block so LazyLLM never drops tool schemas.
-  if (N > defaultSinks && ids[0] == 200022u) {
+  if (N > defaultSinks + 1u && ids[0] == 200022u && ids[1] == 15651u) {
     for (uint32_t i = 1u; i < N; ++i) {
       if (ids[i] == 200008u) {
         return i + 1u;

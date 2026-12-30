@@ -1,7 +1,8 @@
 #version 460
 // LazyLLM token importance scorer at Global NoPE attention layer (hd=128, nkv=2, nh=32).
-// Grid: (N, 1, 1), local_size_x = 128 (1 WG per prompt token k, 4 waves).
-// Computes imp[k] = max_{q in [0..nTail-1], h in [0..nh-1]} (Q_tail[q, h] . K_cache[k, h/G]).
+// Grid: ((N + 3) / 4, 1, 1), local_size_x = 128 (4 wave32 subgroups = 4 tokens/WG).
+// Each lane holds 4 elements of K[k,0] and K[k,1] in registers -> ZERO barriers,
+// vectorized 64/128-bit Q_tail loads hitting RDNA3 2 MiB L2 cache!
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
@@ -11,39 +12,41 @@ layout(push_constant, scalar) uniform P {
   uint N, nTail, nh, nkv, kvStride, qFp16;
 } p;
 
-shared float shRed[4];
-
-float dot128(float prod) {
-  float s = subgroupAdd(prod);
-  if (subgroupElect()) shRed[gl_SubgroupID] = s;
-  barrier();
-  float tot = shRed[0] + shRed[1] + shRed[2] + shRed[3];
-  barrier();
-  return tot;
-}
-
 void main() {
-  uint k = gl_WorkGroupID.x;
-  uint d = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;             // 0..3
+  uint lane = gl_SubgroupInvocationID; // 0..31
+  uint k = gl_WorkGroupID.x * 4u + sg;
   if (k >= p.N) return;
 
-  // Load K[k, 0] and K[k, 1] once into registers (nkv == 2 for Muse-Glimmer)
-  float k0 = float(F16(p.kcache + uint64_t(k) * 256u).v[d]);
-  float k1 = (p.nkv > 1u) ? float(F16(p.kcache + (uint64_t(p.kvStride) + uint64_t(k)) * 256u).v[d]) : k0;
+  uint c = lane * 4u;
+  uvec2 k0p = V2U(p.kcache + uint64_t(k) * 256u + uint64_t(c) * 2u).v[0];
+  vec2 k0a = unpackHalf2x16(k0p.x), k0b = unpackHalf2x16(k0p.y);
+  vec4 k0 = vec4(k0a.x, k0a.y, k0b.x, k0b.y);
+  vec4 k1 = k0;
+  if (p.nkv > 1u) {
+    uvec2 k1p = V2U(p.kcache + (uint64_t(p.kvStride) + uint64_t(k)) * 256u + uint64_t(c) * 2u).v[0];
+    vec2 k1a = unpackHalf2x16(k1p.x), k1b = unpackHalf2x16(k1p.y);
+    k1 = vec4(k1a.x, k1a.y, k1b.x, k1b.y);
+  }
   uint G = p.nh / p.nkv;
+  uint qRowElems = p.nh * 128u;
 
   float best = -3.402823466e38;
   for (uint qt = 0u; qt < p.nTail; ++qt) {
+    uint64_t qBase = p.qTail + uint64_t(qt) * uint64_t(qRowElems) * (p.qFp16 != 0u ? 2u : 4u);
     for (uint h = 0u; h < p.nh; ++h) {
-      float qv;
-      if (p.qFp16 != 0u)
-        qv = float(F16(p.qTail + (uint64_t(qt) * (p.nh * 128u) + h * 128u) * 2u).v[d]);
-      else
-        qv = F32(p.qTail + (uint64_t(qt) * (p.nh * 128u) + h * 128u) * 4u).v[d];
-      float kv = (h < G) ? k0 : k1;
-      float sc = dot128(qv * kv);
-      best = max(best, sc);
+      vec4 kv = (h < G) ? k0 : k1;
+      float part;
+      if (p.qFp16 != 0u) {
+        uvec2 qp = V2U(qBase + (uint64_t(h) * 128u + uint64_t(c)) * 2u).v[0];
+        vec2 qa = unpackHalf2x16(qp.x), qb = unpackHalf2x16(qp.y);
+        part = dot(vec4(qa.x, qa.y, qb.x, qb.y), kv);
+      } else {
+        vec4 qv = F4(qBase + (uint64_t(h) * 128u + uint64_t(c)) * 4u).v[0];
+        part = dot(qv, kv);
+      }
+      best = max(best, subgroupAdd(part));
     }
   }
-  if (d == 0u) F32(p.outImp).v[k] = best;
+  if (lane == 0u) F32(p.outImp).v[k] = best;
 }

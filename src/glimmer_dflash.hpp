@@ -37,6 +37,8 @@ public:
   ~GlimmerDFlash();
 
   void reset();
+  const vk::Buffer &kv_buf() const { return kv_; }
+  vk::Buffer &kv_buf_mut() { return kv_; }
   void append_taps(uint64_t tapsAddr, uint32_t srcStrideRows, uint32_t srcRowOff,
                    uint32_t nRows, uint32_t pos0);
   void prepare_append_taps(uint32_t nRows);

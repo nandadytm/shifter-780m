@@ -393,6 +393,8 @@ private:
     vk::Buffer state;
     std::vector<vk::Buffer> kv;
     vk::Buffer dsparkKv;
+    vk::Buffer dflashKv;
+    std::vector<uint32_t> glimmerLayerKvLen;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;
     uint32_t pos = 0;

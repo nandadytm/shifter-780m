@@ -260,6 +260,7 @@ Model::~Model() {
     gpu_.free(sn.state);
     for (auto &b : sn.kv) gpu_.free(b);
     gpu_.free(sn.dsparkKv);
+    gpu_.free(sn.dflashKv);
     gpu_.free(sn.qsaRawK);
     gpu_.free(sn.qsaPooledK);
   }
@@ -568,7 +569,7 @@ void Model::ensure_kv(uint32_t needPositions) {
 }
 
 uint32_t Model::trim_kv(uint32_t keepPositions) {
-  if (isGlimmer_) { if (keepPositions < pos_) pos_ = keepPositions; return pos_; }
+  if (isGlimmer_) { return pos_; } // Contract: never shrink below live pos_ (and glimmerLayerKvLen_ stays in sync).
   if (dspark_ || !kv_.sparse)
     return kvCommitted_;
   const uint32_t keep = std::max(keepPositions, pos_);
@@ -1223,6 +1224,14 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         gpu_.free(sn.kv[1]);
         sn.kv[1] = gpu_.alloc(fullNeed, "glimmer snap full");
       }
+      const bool hasDf = (glimmerDflash_ && glimmerDflash_->kv_buf().buffer);
+      if (hasDf) {
+        const auto &dfKv = glimmerDflash_->kv_buf();
+        if (sn.dflashKv.size < dfKv.size) {
+          gpu_.free(sn.dflashKv);
+          sn.dflashKv = gpu_.alloc(dfKv.size, "glimmer snap dflash");
+        }
+      }
       gpu_.begin();
       if (kv_.buffer) gpu_.copy(kv_, 0, sn.kv[0], 0, kv_.size);
       if (nFullSlices > 0) {
@@ -1231,9 +1240,14 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
           gpu_.copy(kvExtra_[0], uint64_t(sl) * fullStride, sn.kv[1], uint64_t(sl) * fullSliceBytes, fullSliceBytes);
         }
       }
+      if (hasDf) {
+        const auto &dfKv = glimmerDflash_->kv_buf();
+        gpu_.copy(dfKv, 0, sn.dflashKv, 0, dfKv.size);
+      }
       gpu_.submit_wait();
     }
     sn.pos = pos_;
+    sn.glimmerLayerKvLen = glimmerLayerKvLen_;
     sn.hasKv = doKv;
     sn.logits = lastLogits_;
     return;
@@ -1334,9 +1348,18 @@ bool Model::restore(uint32_t slot) {
           gpu_.copy(sn.kv[1], uint64_t(sl) * fullSliceBytes, kvExtra_[0], uint64_t(sl) * fullStride, fullSliceBytes);
         }
       }
+      if (glimmerDflash_ && glimmerDflash_->kv_buf().buffer && sn.dflashKv.buffer) {
+        auto &dfKv = glimmerDflash_->kv_buf_mut();
+        gpu_.copy(sn.dflashKv, 0, dfKv, 0, std::min(sn.dflashKv.size, dfKv.size));
+      }
       gpu_.submit_wait();
     }
     pos_ = sn.pos;
+    if (sn.glimmerLayerKvLen.size() == glimmerLayerKvLen_.size()) {
+      glimmerLayerKvLen_ = sn.glimmerLayerKvLen;
+    } else {
+      std::fill(glimmerLayerKvLen_.begin(), glimmerLayerKvLen_.end(), sn.pos);
+    }
     lastLogits_ = sn.logits;
     return true;
   }
@@ -1401,6 +1424,9 @@ void Model::free_snapshot(uint32_t slot) {
   for (auto &b : sn.kv) gpu_.free(b);
   sn.kv.clear();
   gpu_.free(sn.dsparkKv);
+  gpu_.free(sn.dflashKv);
+  sn.glimmerLayerKvLen.clear();
+  sn.glimmerLayerKvLen.shrink_to_fit();
   gpu_.free(sn.qsaRawK);
   gpu_.free(sn.qsaPooledK);
   sn.logits.clear();

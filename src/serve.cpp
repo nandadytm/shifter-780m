@@ -480,6 +480,7 @@ int serve_stdio(Model &m) {
               uint32_t usedMask = 0u;
               double remQ = 1.0;
               bool rejectedAny = false;
+              bool emitted = false;
               for (uint32_t ci = 0u; ci < nCh; ++ci) {
                 uint32_t cNode = uint32_t(children[ci]);
                 uint32_t cTok = tree.toks[cNode];
@@ -493,12 +494,14 @@ int serve_stdio(Model &m) {
                 if (q_i > 0.0 && r * q_i < p_i) {
                   if (stop.count(cTok)) {
                     emit = cTok;
+                    emitted = true;
                     acceptedChild = -1;
                     break;
                   }
                   ToolGrammar::State nextGst = gstCur;
                   if (!grammar || grammar->advance(nextGst, cTok)) {
                     emit = cTok;
+                    emitted = true;
                     acceptedChild = int(cNode);
                     acceptedGst = std::move(nextGst);
                     break;
@@ -531,9 +534,7 @@ int serve_stdio(Model &m) {
                 usedMask |= (1u << slot);
                 remQ -= double(tree.candQ[curNode][slot]);
               }
-              if (acceptedChild < 0 && emit == 0u && (nCh == 0u || rejectedAny)) {
-                emit = draw_dist(pDist, rng);
-              } else if (acceptedChild < 0 && emit == 0u) {
+              if (!emitted) {
                 emit = draw_dist(pDist, rng);
               }
               (void)rejectedAny;
