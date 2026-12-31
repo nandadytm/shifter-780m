@@ -1,0 +1,103 @@
+#version 460
+// NemoChonk fused ClampedReLU2 + suh * H128 -> INT8 [+ residual INT8] EXL3 activation quantizer.
+// Eliminates separate nc_clamped_relu2 kernel + barrier on every Dense FFN & Shared FFN.
+// Grid: (batch_slots, 1, 1), local_size_x = 256.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint RESIDUAL = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, suh, out_;
+  uint K, xStride, outStride;
+  float clampScale;
+} p;
+
+shared float shMax[8];
+shared float shSum[8];
+shared uvec2 shH[2048]; // K <= 8192
+
+vec4 load_relu2(uint64_t xBase, uint qidx) {
+  vec4 v = F4(xBase).v[qidx];
+  float c = p.clampScale;
+  float invC = 1.0 / c;
+  v.x = (v.x > 0.0) ? pow(c * tanh(clamp(v.x * invC, -18.0, 18.0)), 2.0) : 0.0;
+  v.y = (v.y > 0.0) ? pow(c * tanh(clamp(v.y * invC, -18.0, 18.0)), 2.0) : 0.0;
+  v.z = (v.z > 0.0) ? pow(c * tanh(clamp(v.z * invC, -18.0, 18.0)), 2.0) : 0.0;
+  v.w = (v.w > 0.0) ? pow(c * tanh(clamp(v.w * invC, -18.0, 18.0)), 2.0) : 0.0;
+  if (p.suh != uint64_t(0)) {
+    uvec2 sp = V2U(p.suh).v[qidx];
+    v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+  }
+  return v;
+}
+
+void main() {
+  uint slot = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nBlocks = p.K >> 7u;
+  uint64_t xBase = p.x + uint64_t(slot) * uint64_t(p.xStride) * 4ul;
+  bool useLds = (p.K <= 8192u);
+
+  float lmax = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 v = load_relu2(xBase, qidx);
+    had128_wave(v, lane);
+    if (useLds) {
+      vec4 vc = clamp(v, vec4(-65504.0), vec4(65504.0));
+      shH[qidx] = uvec2(packHalf2x16(vc.xy), packHalf2x16(vc.zw));
+    }
+    lmax = max(lmax, max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+  }
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shMax[sg] = lmax;
+  barrier();
+  float amax = subgroupMax(lane < 8u ? shMax[lane] : 0.0);
+  float q1 = max(amax, 1e-12) / 127.0;
+  float invQ1 = 1.0 / q1;
+  float q2 = (RESIDUAL != 0u) ? (q1 / 254.0) : 0.0;
+  float invQ2 = (RESIDUAL != 0u) ? (1.0 / q2) : 0.0;
+
+  uint64_t outBase = p.out_ + uint64_t(slot) * uint64_t(p.outStride);
+  float lsum = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 v;
+    if (useLds) {
+      uvec2 hp = shH[qidx];
+      v = vec4(unpackHalf2x16(hp.x), unpackHalf2x16(hp.y));
+    } else {
+      v = load_relu2(xBase, qidx);
+      had128_wave(v, lane);
+    }
+    vec4 qf1 = clamp(round(v * invQ1), vec4(-127.0), vec4(127.0));
+    ivec4 qi1 = ivec4(qf1);
+    uint pack1 = (uint(qi1.x) & 0xFFu) | ((uint(qi1.y) & 0xFFu) << 8u)
+               | ((uint(qi1.z) & 0xFFu) << 16u) | ((uint(qi1.w) & 0xFFu) << 24u);
+    U32(outBase + EXL3_A1_OFF).v[qidx] = pack1;
+    lsum += q1 * float(qi1.x + qi1.y + qi1.z + qi1.w);
+    if (RESIDUAL != 0u) {
+      vec4 rem = v - qf1 * q1;
+      ivec4 qi2 = ivec4(clamp(round(rem * invQ2), vec4(-127.0), vec4(127.0)));
+      uint pack2 = (uint(qi2.x) & 0xFFu) | ((uint(qi2.y) & 0xFFu) << 8u)
+                 | ((uint(qi2.z) & 0xFFu) << 16u) | ((uint(qi2.w) & 0xFFu) << 24u);
+      U32(outBase + EXL3_A1_OFF + uint64_t(p.K)).v[qidx] = pack2;
+      lsum += q2 * float(qi2.x + qi2.y + qi2.z + qi2.w);
+    }
+  }
+  lsum = subgroupAdd(lsum);
+  if (subgroupElect()) shSum[sg] = lsum;
+  barrier();
+  if (sg == 0u) {
+    float tot = subgroupAdd(lane < 8u ? shSum[lane] : 0.0);
+    if (lane == 0u) {
+      F32(outBase).v[0] = q1;
+      F32(outBase).v[1] = q2;
+      F32(outBase).v[2] = tot;
+      U32(outBase).v[3] = 0u;
+    }
+  }
+}

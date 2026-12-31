@@ -1,0 +1,50 @@
+#version 460
+// NemoChonk Q4_0 DSA KV writer matching common.glsl kvq4_decode layout:
+//   For headDim D (multiple of 32): rowBytes = D / 2 + (D / 32) * 2  (144 B for D=256, 72 B for D=128).
+//   Codes are symmetric signed 4-bit [-7..7], low nibble first; scales are FP16 block amax.
+//   Also writes indexer K row as FP16 (2 * idxD bytes).
+// Grid: (1, 1, 1), local_size_x = 64.
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t kIn, vIn, idxKIn, kCache, vCache, idxKCache;
+  uint pos, headDim, idxDim, pad_;
+} p;
+
+void quant_block_q4(uint64_t srcRow, uint64_t dstRow, uint blk, uint headDim) {
+  uint base = blk * 32u;
+  float amax = 0.0;
+  for (uint i = 0u; i < 32u; ++i) {
+    amax = max(amax, abs(F32(srcRow).v[base + i]));
+  }
+  float16_t hScale = float16_t(amax);
+  float s = float(hScale);
+  float invS = (s > 0.0) ? (7.0 / s) : 0.0;
+  F16(dstRow + uint64_t(headDim >> 1u)).v[blk] = hScale;
+  uint byteOff = base >> 1u;
+  for (uint i = 0u; i < 16u; ++i) {
+    int c0 = int(clamp(round(F32(srcRow).v[base + i * 2u] * invS), -7.0, 7.0));
+    int c1 = int(clamp(round(F32(srcRow).v[base + i * 2u + 1u] * invS), -7.0, 7.0));
+    uint b = (uint(c0) & 0xFu) | ((uint(c1) & 0xFu) << 4u);
+    U8(dstRow).v[byteOff + i] = uint8_t(b);
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint nBlk = p.headDim >> 5u;
+  uint rowBytes = (p.headDim >> 1u) + nBlk * 2u;
+
+  if (tid < nBlk) {
+    quant_block_q4(p.kIn, p.kCache + uint64_t(p.pos) * uint64_t(rowBytes), tid, p.headDim);
+  } else if (tid >= 32u && (tid - 32u) < nBlk) {
+    quant_block_q4(p.vIn, p.vCache + uint64_t(p.pos) * uint64_t(rowBytes), tid - 32u, p.headDim);
+  }
+
+  uint64_t idxDst = p.idxKCache + uint64_t(p.pos) * uint64_t(p.idxDim) * 2ul;
+  for (uint d = tid; d < p.idxDim; d += 64u) {
+    F16(idxDst).v[d] = float16_t(F32(p.idxKIn).v[d]);
+  }
+}

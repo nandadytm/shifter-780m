@@ -6,6 +6,7 @@
 #include "common.glsl"
 
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint IDX_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIdx, kIdx, wRaw, scores;
@@ -27,7 +28,7 @@ void main() {
     return;
   }
 
-  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(p.idxD) * 4ul;
+  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(p.idxD) * (IDX_FP16 != 0u ? 2ul : 4ul);
   uint64_t qBase = p.qIdx + uint64_t(t) * uint64_t(p.idxH) * uint64_t(p.idxD) * 4ul;
   uint64_t wBase = p.wRaw + uint64_t(t) * uint64_t(p.idxH) * 4ul;
 
@@ -36,7 +37,8 @@ void main() {
     float acc = 0.0;
     uint64_t qh = qBase + uint64_t(h) * uint64_t(p.idxD) * 4ul;
     for (uint d = lane; d < p.idxD; d += 32u) {
-      acc += F32(qh).v[d] * F32(kBase).v[d];
+      float kv = (IDX_FP16 != 0u) ? float(F16(kBase).v[d]) : F32(kBase).v[d];
+      acc += F32(qh).v[d] * kv;
     }
     float dotv = subgroupAdd(acc);
     float w = F32(wBase).v[h] * p.weightScale;
