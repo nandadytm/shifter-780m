@@ -82,6 +82,11 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     glimmer_init(spv);
     return;
   }
+  isNemochonk_ = (c.modelType == "nemochonk_text");
+  if (isNemochonk_) {
+    nemochonk_init(spv);
+    return;
+  }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
@@ -276,6 +281,7 @@ Model::~Model() {
   gpu_.free(glimmerVerifyLogits_);
   gpu_.free(glimmerTaps_);
   gpu_.free(qwen4Taps_);
+  if (isNemochonk_) nemochonk_destroy();
   gpu_.free(batch_);
   gpu_.free(mtpShortlist_);
   gpu_.free(mtpHeadCore_);
@@ -581,7 +587,7 @@ void Model::ensure_kv(uint32_t needPositions) {
 }
 
 uint32_t Model::trim_kv(uint32_t keepPositions) {
-  if (isGlimmer_) { return pos_; } // Contract: never shrink below live pos_ (and glimmerLayerKvLen_ stays in sync).
+  if (isGlimmer_ || isNemochonk_) { return pos_; } // Contract: never shrink below live pos_ (and glimmerLayerKvLen_ stays in sync).
   if (dspark_ || !kv_.sparse)
     return kvCommitted_;
   const uint32_t keep = std::max(keepPositions, pos_);
@@ -619,6 +625,10 @@ void Model::reset() {
   }
   if (isGlimmer_) {
     glimmer_reset();
+    return;
+  }
+  if (isNemochonk_) {
+    nemochonk_reset();
     return;
   }
   pos_ = 0;
@@ -1818,6 +1828,8 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     return qwen4_step(token, stopAfter);
   if (isGlimmer_)
     return glimmer_step(token, stopAfter);
+  if (isNemochonk_)
+    return nemochonk_step(token, stopAfter);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");

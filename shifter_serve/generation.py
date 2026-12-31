@@ -82,7 +82,8 @@ class Model:
             self.is_inkling = False
             self.is_qwen4 = ("qwen4" in mtype)
             self.is_glimmer = ("muse_glimmer" in mtype)
-            self.eos = {200001, 200008} if self.is_glimmer else QWEN_EOS
+            self.is_nemochonk = ("nemochonk" in mtype)
+            self.eos = {2} if self.is_nemochonk else ({200001, 200008} if self.is_glimmer else QWEN_EOS)
             from tokenizers import Tokenizer
             tok_path = os.path.join(args.model, "tokenizer.json")
             if not os.path.isfile(tok_path):

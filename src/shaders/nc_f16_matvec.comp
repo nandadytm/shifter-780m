@@ -1,0 +1,38 @@
+#version 460
+// Raw FP16 matrix-vector multiply (y[n] = sum_{k=0..K-1} x[k] * W[n, k]).
+// Used for NemoChonk non-EXL3 FP16 projections: decay_proj, beta_proj, indexer_wq_b/wk/weights_proj.
+// Grid: (N, T, 1), local_size_x = 128.
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, y;
+  uint K, N;
+} p;
+
+shared float s_red[128];
+
+void main() {
+  uint n = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  if (n >= p.N) return;
+
+  uint64_t xBase = p.x + uint64_t(t) * uint64_t(p.K) * 4ul;
+  uint64_t wBase = p.w + uint64_t(n) * uint64_t(p.K) * 2ul;
+
+  float acc = 0.0;
+  for (uint k = tid; k < p.K; k += 128u) {
+    acc += F32(xBase).v[k] * float(F16(wBase).v[k]);
+  }
+  s_red[tid] = acc;
+  barrier();
+  for (uint off = 64u; off > 0u; off >>= 1u) {
+    if (tid < off) s_red[tid] += s_red[tid + off];
+    barrier();
+  }
+  if (tid == 0u) {
+    F32(p.y + uint64_t(t) * uint64_t(p.N) * 4ul).v[n] = s_red[0];
+  }
+}

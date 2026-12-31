@@ -355,6 +355,12 @@ private:
   void glimmer_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
   std::vector<float> glimmer_step(uint32_t token, int stopAfter);
   void glimmer_prefill(const std::vector<uint32_t> &ids);
+  // ---- NemoChonk (Mistral 5) EXL3, see nemochonk.cpp
+  void nemochonk_init(const std::filesystem::path &spv);
+  void nemochonk_destroy();
+  void nemochonk_reset();
+  std::vector<float> nemochonk_step(uint32_t token, int stopAfter);
+  void nemochonk_prefill(const std::vector<uint32_t> &ids);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);
@@ -404,6 +410,7 @@ private:
   bool isInkling_ = false;
   bool isQwen4_ = false;
   bool isGlimmer_ = false;
+  bool isNemochonk_ = false;
   uint32_t glimmerHeadN_ = 0;
   uint64_t glimmerArgmaxOff_ = 0;
   uint32_t glimmerSwaLayers_ = 0, glimmerFullLayers_ = 0;

@@ -1,0 +1,17 @@
+#version 460
+// Elementwise FP32 add: out[i] = a[i] + b[i]
+// Grid: ((n + 255) / 256, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t a, b, out_;
+  uint n, pad_;
+} p;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= p.n) return;
+  F32(p.out_).v[i] = F32(p.a).v[i] + F32(p.b).v[i];
+}
