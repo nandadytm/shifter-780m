@@ -1,0 +1,37 @@
+#version 460
+// NemoChonk GDP Mamba2-style gated per-head RMSNorm (norm_before_gate = False).
+//   u = o * silu(z)
+//   out = u * rsqrt(mean_dv(u^2) + eps) * o_norm[h * Dv + d]
+// Grid: (T, H, 1), local_size_x = 64 (supports Dv <= 64).
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t oIn, zIn, oNorm, out_;
+  uint H, Dv;
+  float eps;
+  uint pad_;
+} p;
+
+shared float s_red[64];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint h = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+
+  uint idx = (t * p.H + h) * p.Dv + d;
+  float u = (d < p.Dv) ? (F32(p.oIn).v[idx] * silu(F32(p.zIn).v[idx])) : 0.0;
+  s_red[d] = u * u;
+  barrier();
+  for (uint off = 32u; off > 0u; off >>= 1u) {
+    if (d < off) s_red[d] += s_red[d + off];
+    barrier();
+  }
+  if (d < p.Dv) {
+    float inv = inversesqrt(s_red[0] / float(p.Dv) + p.eps);
+    float w = bf16_at(p.oNorm, h * p.Dv + d);
+    F32(p.out_).v[idx] = u * inv * w;
+  }
+}

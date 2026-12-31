@@ -377,6 +377,23 @@ bool Checkpoint::embed_exl3(uint32_t token, float *dst) const {
     ggml_ref::dequant_row(ggufEmbedType_, ggufEmbed_ + uint64_t(token) * rb, dst, config_.hidden);
     return true;
   }
+  if (exl3EmbedFd_ >= 0) {
+    if (token >= config_.vocab) throw Error("token id out of range");
+    std::vector<uint16_t> row(config_.hidden);
+    const uint64_t nbytes = uint64_t(config_.hidden) * 2u;
+    const uint64_t off = exl3EmbedFileOff_ + uint64_t(token) * nbytes;
+    uint64_t got = 0;
+    while (got < nbytes) {
+      ssize_t r = ::pread(exl3EmbedFd_, reinterpret_cast<uint8_t *>(row.data()) + got, size_t(nbytes - got), off_t(off + got));
+      if (r <= 0) throw Error("EXL3 embed_tokens pread failed");
+      got += uint64_t(r);
+    }
+    for (uint32_t i = 0; i < config_.hidden; ++i) {
+      uint32_t bits = uint32_t(row[i]) << 16u;
+      std::memcpy(&dst[i], &bits, sizeof(float));
+    }
+    return true;
+  }
   if (exl3EmbedBf16_) {
     if (token >= config_.vocab) throw Error("token id out of range");
     const uint16_t *src = exl3EmbedBf16_ + uint64_t(token) * config_.hidden;
@@ -866,6 +883,294 @@ void Checkpoint::load_exl3_glimmer(const std::filesystem::path &dir, const void 
                double(textBytes) / (1024.0 * 1024.0 * 1024.0), sec);
 }
 
+
+const std::vector<NcExpertRef> &Checkpoint::nemochonk_experts(uint32_t layer) const {
+  auto it = ncExperts_.find(layer);
+  if (it == ncExperts_.end())
+    throw Error("nemochonk_experts: layer has no routed experts: " + std::to_string(layer));
+  return it->second;
+}
+
+void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const void *cfgJson, const void *tcJson) {
+  auto tStart = std::chrono::steady_clock::now();
+  (void)cfgJson;
+  const json &tc = *static_cast<const json *>(tcJson);
+  Config &k = config_;
+
+  k.hidden = tc["hidden_size"];
+  k.layers = tc["num_hidden_layers"];
+  k.heads = tc["num_attention_heads"];
+  k.kvHeads = tc["num_key_value_heads"];
+  k.headDim = tc["head_dim"];
+  k.rotaryDim = 0; // NoPE
+  k.sharedFf = tc["intermediate_size"];
+  k.vocab = tc["vocab_size"];
+  k.eps = tc.value("rms_norm_eps", 1e-5f);
+  k.wideStreams = tc.value("wide_residual_num_streams", 3u);
+  k.wideMaxForget = tc.value("wide_residual_max_forget", 0.1f);
+  k.relu2Clamp = tc.value("squared_relu_tanh_clamp_scale", 16.0f);
+  k.gdpHeads = tc.value("gdp_n_qk_heads", 24u);
+  k.gdpQkDim = tc.value("gdp_qk_head_dim", 128u);
+  k.gdpVDim = tc.value("gdp_v_head_dim", 64u);
+  k.gdpHouseholder = tc.value("gdp_num_householder", 3u);
+  k.gdpConvKernel = tc.value("gdp_conv_kernel_size", 4u);
+  k.dsaHeads = tc.value("dsa_n_heads", 4u);
+  k.dsaDim = tc.value("dsa_head_dim", 128u);
+  k.dsaTopK = tc.value("dsa_topk", 2048u);
+  k.dsaEps = tc.value("dsa_norm_eps", 1e-6f);
+  k.experts = tc.value("moe_num_experts", 512u);
+  k.topK = tc.value("moe_num_experts_per_tok", 10u);
+  k.expertFf = tc.value("moe_expert_hidden_dim", 4096u);
+  k.expertLatent = tc.value("moe_expert_latent_dim", 768u);
+  k.routeScale = tc.value("moe_routed_scale", 3.16f);
+  k.routerBiasSpace = tc.value("moe_router_bias_space", std::string("score"));
+
+  // Check optional separate quantization_config.json for codebook == mul1.
+  const auto qcPath = dir / "quantization_config.json";
+  if (std::filesystem::exists(qcPath)) {
+    // Parse only first 1 KB (top-level keys) to avoid loading 37 MB tensor_storage in C++.
+    std::ifstream qcf(qcPath);
+    std::string head(2048, '\0');
+    qcf.read(head.data(), std::streamsize(head.size()));
+    head.resize(size_t(qcf.gcount()));
+    auto pos = head.find("\"codebook\"");
+    if (pos != std::string::npos && head.find("\"mul1\"", pos) == std::string::npos)
+      throw Error("EXL3 NemoChonk requires mul1 codebook in " + qcPath.string());
+  }
+
+  json idx = json::parse(std::ifstream(dir / "model.safetensors.index.json"));
+  std::set<std::string> shardFiles;
+  std::string embedShard;
+  for (auto &[name, fn] : idx["weight_map"].items()) {
+    if (name.rfind("model.vision_", 0) == 0 || name.rfind("model.multi_modal_", 0) == 0) continue;
+    if (name.rfind("mtp.", 0) == 0) continue; // loaded separately in Phase 4
+    std::string fns = fn.get<std::string>();
+    if (name == "model.language_model.embed_tokens.weight") embedShard = fns;
+    shardFiles.insert(fns);
+  }
+
+  StStore st;
+  size_ = 0;
+  uint64_t embedFileAbsOff = 0;
+  for (const auto &fn : shardFiles) {
+    auto p = dir / fn;
+    int fd = ::open(p.c_str(), O_RDONLY);
+    if (fd < 0) throw Error("EXL3 NemoChonk cannot open shard " + p.string());
+    struct stat sb {};
+    fstat(fd, &sb);
+    std::size_t sz = std::size_t(sb.st_size);
+    void *m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+      ::close(fd);
+      throw Error("EXL3 NemoChonk mmap failed for " + p.string());
+    }
+    const uint8_t *base = static_cast<const uint8_t *>(m);
+    shards_.push_back({fd, base, sz});
+    size_ += sz;
+
+    uint64_t hdrLen = 0;
+    std::memcpy(&hdrLen, base, 8);
+    json hdr = json::parse(base + 8, base + 8 + hdrLen);
+    const uint8_t *dataBase = base + 8 + hdrLen;
+    for (auto &[name, info] : hdr.items()) {
+      if (name == "__metadata__") continue;
+      if (name.rfind("model.vision_", 0) == 0 || name.rfind("model.multi_modal_", 0) == 0) continue;
+      if (name.rfind("mtp.", 0) == 0) continue;
+      uint64_t o0 = info["data_offsets"][0], o1 = info["data_offsets"][1];
+      StTensor t;
+      t.data = dataBase + o0;
+      t.size = std::size_t(o1 - o0);
+      t.dtype = info["dtype"].get<std::string>();
+      for (auto &d : info["shape"]) t.shape.push_back(d.get<uint64_t>());
+      if (name == "model.language_model.embed_tokens.weight" && fn == embedShard) {
+        embedFileAbsOff = 8ull + hdrLen + o0;
+      }
+      st.tensors[name] = std::move(t);
+    }
+  }
+
+  uint64_t textBytes = 0;
+  std::map<uint32_t, uint32_t> bitCounts;
+
+  auto reg_raw = [&](const std::string &hfName, const std::string &wname,
+                     const std::string &paramName, Codec codec, uint64_t expectedElems) {
+    const auto &t = st.at(hfName);
+    uint64_t elemSz = (codec == Codec::F32) ? 4u : 2u;
+    if (t.size != expectedElems * elemSz)
+      throw Error("EXL3 NemoChonk tensor " + hfName + " size mismatch: got " + std::to_string(t.size) +
+                  ", expected " + std::to_string(expectedElems * elemSz));
+    direct_[wname] = {t.data, t.size};
+    Weight w;
+    w.name = wname;
+    w.codec = codec;
+    w.n = 1;
+    w.k = expectedElems;
+    w.core = wname;
+    weights_[wname] = std::move(w);
+    if (!paramName.empty()) paramTensor_[paramName] = wname;
+    textBytes += t.size;
+  };
+
+  auto reg_exl3 = [&](const std::string &hfPrefix, const std::string &wname, uint64_t N, uint64_t K) -> uint32_t {
+    const auto &tr = st.at(hfPrefix + ".trellis");
+    const auto &su = st.at(hfPrefix + ".suh");
+    const auto &sv = st.at(hfPrefix + ".svh");
+    if (su.size != K * 2u || sv.size != N * 2u)
+      throw Error("EXL3 NemoChonk suh/svh size mismatch for " + hfPrefix);
+    const uint32_t bits = glimmer_exl3_bits(tr, hfPrefix, N, K);
+    direct_[wname + ".trellis"] = {tr.data, tr.size};
+    direct_[wname + ".suh"] = {su.data, su.size};
+    direct_[wname + ".svh"] = {sv.data, sv.size};
+    Weight w;
+    w.name = wname;
+    w.codec = Codec::EXL3;
+    w.n = N;
+    w.k = K;
+    w.exl3Bits = bits;
+    w.core = wname + ".trellis";
+    w.suh = wname + ".suh";
+    w.svh = wname + ".svh";
+    weights_[wname] = std::move(w);
+    bitCounts[bits]++;
+    textBytes += tr.size + su.size + sv.size;
+    return bits;
+  };
+
+  auto raw_codec = [&](const std::string &dt) -> Codec {
+    if (dt == "F32") return Codec::F32;
+    return Codec::BF16; // F16/BF16 raw byte container; callers check dtype or keep F16
+  };
+
+  // 1. File-backed BF16 embed_tokens (pread 1 row on demand -> 0 GTT & page-cache advise).
+  {
+    const auto &ew = st.at("model.language_model.embed_tokens.weight");
+    if (ew.dtype != "BF16")
+      throw Error("EXL3 NemoChonk embed_tokens.weight expected BF16, got " + ew.dtype);
+    if (ew.shape.size() != 2 || ew.shape[0] != k.vocab || ew.shape[1] != k.hidden)
+      throw Error("EXL3 NemoChonk embed_tokens.weight shape mismatch");
+    auto ep = dir / embedShard;
+    exl3EmbedFd_ = ::open(ep.c_str(), O_RDONLY);
+    if (exl3EmbedFd_ < 0) throw Error("EXL3 NemoChonk cannot reopen embed shard " + ep.string());
+    exl3EmbedFileOff_ = embedFileAbsOff;
+    ::posix_fadvise(exl3EmbedFd_, off_t(embedFileAbsOff), off_t(ew.size), POSIX_FADV_DONTNEED);
+    Weight w;
+    w.name = "text.token_embedding";
+    w.codec = Codec::EXL3;
+    w.n = k.vocab;
+    w.k = k.hidden;
+    weights_["text.token_embedding"] = std::move(w);
+  }
+
+  // 2. Top-level readout & lm_head (6-bit EXL3).
+  reg_raw("model.language_model.wide_residual_readout.read_logit", "text.wr_readout", "text/wr_readout", Codec::BF16, k.wideStreams);
+  reg_raw("model.language_model.norm.weight", "text.final_norm", "text/final_norm", Codec::BF16, k.hidden);
+  reg_exl3("lm_head", "text.output_head", k.vocab, k.hidden);
+
+  // 3. Per-layer topology inferred directly from present keys (ground truth).
+  k.isGdp.assign(k.layers, false);
+  k.isDsa.assign(k.layers, false);
+  k.isMoe.assign(k.layers, false);
+  k.isDenseFfn.assign(k.layers, false);
+  k.fullAttention.assign(k.layers, false);
+
+  const uint64_t H = k.hidden;
+  const uint64_t S = k.wideStreams;
+  const uint64_t DQ = uint64_t(k.gdpHeads) * k.gdpQkDim;
+  const uint64_t DK = uint64_t(k.gdpHeads) * k.gdpHouseholder * k.gdpQkDim;
+  const uint64_t DV = uint64_t(k.gdpHeads) * k.gdpHouseholder * k.gdpVDim;
+  const uint64_t DO = uint64_t(k.gdpHeads) * k.gdpVDim;
+  const uint64_t DTOT = DQ + DK + DV;
+  const uint64_t DSA_Q = uint64_t(k.heads) * k.headDim;
+  const uint64_t DSA_KV = uint64_t(k.kvHeads) * k.headDim;
+  const uint64_t DSA_IDX_Q = uint64_t(k.dsaHeads) * k.dsaDim;
+
+  for (uint32_t L = 0; L < k.layers; ++L) {
+    const std::string hfP = "model.language_model.layers." + std::to_string(L) + ".";
+    const std::string shP = "text.layers." + std::to_string(L) + ".";
+    const std::string pmP = "text/layers/" + std::to_string(L) + "/";
+
+    reg_raw(hfP + "attention_connection.reader.read_logit", shP + "attn_wr_read", pmP + "attn_wr_read", Codec::BF16, S);
+    reg_raw(hfP + "attention_connection.writer.write_logit", shP + "attn_wr_write", pmP + "attn_wr_write", Codec::BF16, S);
+    reg_raw(hfP + "attention_connection.writer.retention_logit", shP + "attn_wr_ret", pmP + "attn_wr_ret", Codec::BF16, S);
+    reg_raw(hfP + "attention_norm.weight", shP + "attention_norm", pmP + "attention_norm", Codec::BF16, H);
+
+    if (st.has(hfP + "mixer.indexer_wk.weight")) {
+      k.isDsa[L] = true;
+      k.fullAttention[L] = true;
+      reg_exl3(hfP + "mixer.q_proj", shP + "dsa_q", DSA_Q, H);
+      reg_exl3(hfP + "mixer.k_proj", shP + "dsa_k", DSA_KV, H);
+      reg_exl3(hfP + "mixer.v_proj", shP + "dsa_v", DSA_KV, H);
+      reg_exl3(hfP + "mixer.o_proj", shP + "dsa_o", H, DSA_Q);
+      reg_raw(hfP + "mixer.indexer_q_input_norm.weight", shP + "dsa_idx_qnorm_w", "", raw_codec(st.at(hfP + "mixer.indexer_q_input_norm.weight").dtype), H);
+      reg_raw(hfP + "mixer.indexer_q_input_norm.bias", shP + "dsa_idx_qnorm_b", "", raw_codec(st.at(hfP + "mixer.indexer_q_input_norm.bias").dtype), H);
+      reg_raw(hfP + "mixer.indexer_wq_b.weight", shP + "dsa_idx_wq", "", raw_codec(st.at(hfP + "mixer.indexer_wq_b.weight").dtype), DSA_IDX_Q * H);
+      reg_raw(hfP + "mixer.indexer_wk.weight", shP + "dsa_idx_wk", "", raw_codec(st.at(hfP + "mixer.indexer_wk.weight").dtype), uint64_t(k.dsaDim) * H);
+      reg_raw(hfP + "mixer.indexer_k_norm.weight", shP + "dsa_idx_knorm_w", "", raw_codec(st.at(hfP + "mixer.indexer_k_norm.weight").dtype), k.dsaDim);
+      reg_raw(hfP + "mixer.indexer_k_norm.bias", shP + "dsa_idx_knorm_b", "", raw_codec(st.at(hfP + "mixer.indexer_k_norm.bias").dtype), k.dsaDim);
+      reg_raw(hfP + "mixer.indexer_weights_proj.weight", shP + "dsa_idx_wp", "", raw_codec(st.at(hfP + "mixer.indexer_weights_proj.weight").dtype), uint64_t(k.dsaHeads) * H);
+    } else {
+      k.isGdp[L] = true;
+      reg_exl3(hfP + "mixer.q_proj", shP + "gdp_q", DQ, H);
+      reg_exl3(hfP + "mixer.k_proj", shP + "gdp_k", DK, H);
+      reg_exl3(hfP + "mixer.v_proj", shP + "gdp_v", DV, H);
+      reg_exl3(hfP + "mixer.o_gate_proj", shP + "gdp_ogate", DO, H);
+      reg_exl3(hfP + "mixer.o_proj", shP + "gdp_o", H, DO);
+      reg_raw(hfP + "mixer.decay_proj.weight", shP + "gdp_decay", "", raw_codec(st.at(hfP + "mixer.decay_proj.weight").dtype), uint64_t(k.gdpHeads) * H);
+      reg_raw(hfP + "mixer.beta_proj.weight", shP + "gdp_beta", "", raw_codec(st.at(hfP + "mixer.beta_proj.weight").dtype), uint64_t(k.gdpHeads) * k.gdpHouseholder * H);
+      reg_raw(hfP + "mixer.conv1d.weight", shP + "mixer_conv1d", "", raw_codec(st.at(hfP + "mixer.conv1d.weight").dtype), DTOT * k.gdpConvKernel);
+      reg_raw(hfP + "mixer.A_log", shP + "gdp_a_log", "", raw_codec(st.at(hfP + "mixer.A_log").dtype), k.gdpHeads);
+      reg_raw(hfP + "mixer.dt_bias", shP + "gdp_dt_bias", "", raw_codec(st.at(hfP + "mixer.dt_bias").dtype), k.gdpHeads);
+      reg_raw(hfP + "mixer.o_norm.weight", shP + "gdp_o_norm", "", Codec::BF16, DO);
+    }
+
+    if (!st.has(hfP + "ffn_norm.weight")) continue; // mixer-only layer
+
+    reg_raw(hfP + "ffn_connection.reader.read_logit", shP + "ffn_wr_read", pmP + "ffn_wr_read", Codec::BF16, S);
+    reg_raw(hfP + "ffn_connection.writer.write_logit", shP + "ffn_wr_write", pmP + "ffn_wr_write", Codec::BF16, S);
+    reg_raw(hfP + "ffn_connection.writer.retention_logit", shP + "ffn_wr_ret", pmP + "ffn_wr_ret", Codec::BF16, S);
+    reg_raw(hfP + "ffn_norm.weight", shP + "ffn_norm", pmP + "ffn_norm", Codec::BF16, H);
+
+    if (st.has(hfP + "ffn.experts.0.w1.trellis")) {
+      k.isMoe[L] = true;
+      reg_raw(hfP + "ffn.shortcut_moe_reader.read_logit", shP + "sc_wr_read", pmP + "sc_wr_read", Codec::BF16, S);
+      reg_raw(hfP + "ffn.shortcut_moe_pre_norm.weight", shP + "sc_pre_norm", pmP + "sc_pre_norm", Codec::BF16, H);
+      reg_raw(hfP + "ffn.gate.weight", shP + "moe_gate", "", raw_codec(st.at(hfP + "ffn.gate.weight").dtype), uint64_t(k.experts) * H);
+      reg_raw(hfP + "ffn.router_biases", shP + "moe_bias", "", raw_codec(st.at(hfP + "ffn.router_biases").dtype), k.experts);
+      reg_exl3(hfP + "ffn.routed_expert_down_proj", shP + "moe_down", k.expertLatent, H);
+      reg_raw(hfP + "ffn.routed_expert_norm.weight", shP + "moe_lat_norm", "", Codec::BF16, k.expertLatent);
+      reg_exl3(hfP + "ffn.routed_expert_up_proj", shP + "moe_up", H, k.expertLatent);
+      reg_exl3(hfP + "ffn.shared_w1", shP + "shared_w1", k.expertFf, H);
+      reg_exl3(hfP + "ffn.shared_w2", shP + "shared_w2", H, k.expertFf);
+
+      auto &elist = ncExperts_[L];
+      elist.resize(k.experts);
+      for (uint32_t e = 0; e < k.experts; ++e) {
+        const std::string ep = hfP + "ffn.experts." + std::to_string(e) + ".";
+        const std::string sp = shP + "experts." + std::to_string(e) + ".";
+        elist[e].w1 = sp + "w1";
+        elist[e].w2 = sp + "w2";
+        elist[e].w1Bits = reg_exl3(ep + "w1", elist[e].w1, k.expertFf, k.expertLatent);
+        elist[e].w2Bits = reg_exl3(ep + "w2", elist[e].w2, k.expertLatent, k.expertFf);
+      }
+    } else if (st.has(hfP + "ffn.w1.trellis")) {
+      k.isDenseFfn[L] = true;
+      reg_exl3(hfP + "ffn.w1", shP + "dense_w1", k.sharedFf, H);
+      reg_exl3(hfP + "ffn.w2", shP + "dense_w2", H, k.sharedFf);
+    }
+  }
+
+  std::string bitSummary;
+  for (auto &[b, cnt] : bitCounts) {
+    if (!bitSummary.empty()) bitSummary += ", ";
+    bitSummary += std::to_string(b) + "b:" + std::to_string(cnt);
+  }
+  double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  std::fprintf(stderr,
+               "exl3-nemochonk: loaded %s (%u layers, hidden=%u, latent=%u, experts=%u, exl3=[%s], gtt=%.2f GiB) in %.3f s\n",
+               dir.filename().c_str(), k.layers, k.hidden, k.expertLatent, k.experts, bitSummary.c_str(),
+               double(textBytes) / (1024.0 * 1024.0 * 1024.0), sec);
+}
+
 void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   auto tStart = std::chrono::steady_clock::now();
   isExl3_ = true;
@@ -879,8 +1184,8 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   const json &tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
   Config &k = config_;
   k.modelType = tc.value("model_type", "qwen4_moe_text");
-  if (k.modelType != "qwen4_moe_text" && k.modelType != "muse_glimmer_text")
-    throw Error("EXL3 loader supports qwen4_moe_text and muse_glimmer_text (got " + k.modelType + ")");
+  if (k.modelType != "qwen4_moe_text" && k.modelType != "muse_glimmer_text" && k.modelType != "nemochonk_text")
+    throw Error("EXL3 loader supports qwen4_moe_text, muse_glimmer_text, and nemochonk_text (got " + k.modelType + ")");
   // The trellis decoders implement only the mul1 codebook: another codebook (e.g. mcg) loads fine
   // and silently produces garbage, so refuse it here.
   {
@@ -896,6 +1201,10 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
 
   if (k.modelType == "muse_glimmer_text") {
     load_exl3_glimmer(dir, &cfg, &tc);
+    return;
+  }
+  if (k.modelType == "nemochonk_text") {
+    load_exl3_nemochonk(dir, &cfg, &tc);
     return;
   }
 

@@ -1,0 +1,48 @@
+#version 460
+// NemoChonk DSA Lightning Indexer scorer:
+//   score[t, s] = sum_{h=0..idxH-1} max(0.0, dot(qIdx[t, h], kIdx[s])) * (wRaw[t, h] * weightScale)
+// for s <= pos0 + t; else -1e30.
+// Grid: ((kvLen + 3) / 4, T, 1), local_size_x = 128 (4 subgroups = 4 key positions / WG).
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIdx, kIdx, wRaw, scores;
+  uint pos0, kvLen, idxH, idxD, scoreStride;
+  float weightScale;
+} p;
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint s = gl_WorkGroupID.x * 4u + sg;
+  uint t = gl_WorkGroupID.y;
+  if (s >= p.kvLen) return;
+
+  if (s > p.pos0 + t) {
+    if (lane == 0u) {
+      F32(p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul).v[s] = -1e30;
+    }
+    return;
+  }
+
+  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(p.idxD) * 4ul;
+  uint64_t qBase = p.qIdx + uint64_t(t) * uint64_t(p.idxH) * uint64_t(p.idxD) * 4ul;
+  uint64_t wBase = p.wRaw + uint64_t(t) * uint64_t(p.idxH) * 4ul;
+
+  float total = 0.0;
+  for (uint h = 0u; h < p.idxH; ++h) {
+    float acc = 0.0;
+    uint64_t qh = qBase + uint64_t(h) * uint64_t(p.idxD) * 4ul;
+    for (uint d = lane; d < p.idxD; d += 32u) {
+      acc += F32(qh).v[d] * F32(kBase).v[d];
+    }
+    float dotv = subgroupAdd(acc);
+    float w = F32(wBase).v[h] * p.weightScale;
+    total += max(0.0, dotv) * w;
+  }
+  if (lane == 0u) {
+    F32(p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul).v[s] = total;
+  }
+}

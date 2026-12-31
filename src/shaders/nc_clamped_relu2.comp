@@ -1,0 +1,25 @@
+#version 460
+// NemoChonk Clamped ReLU^2 activation: relu(c * tanh(x / c))^2
+// Grid: ((n + 255) / 256, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, y;
+  uint n;
+  float clampScale;
+} p;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= p.n) return;
+  float v = F32(p.x).v[i];
+  if (v <= 0.0) {
+    F32(p.y).v[i] = 0.0;
+    return;
+  }
+  float z = clamp(v / p.clampScale, -18.0, 18.0);
+  float c = p.clampScale * tanh(z);
+  F32(p.y).v[i] = c * c;
+}

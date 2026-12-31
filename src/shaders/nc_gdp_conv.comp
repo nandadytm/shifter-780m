@@ -1,0 +1,57 @@
+#version 460
+// NemoChonk GDP fused depthwise causal conv1d (k=4) + SiLU + state shift.
+// qkvIn layout:  [T, dTot] FP32 (concat of q0, k0, v0)
+// convW layout:  [dTot, K] FP16 (HF mixer.conv1d.weight)
+// convState:     [dTot, K-1] FP32 (updated in-place with final K-1 inputs)
+// qkvOut layout: [T, dTot] FP32
+// Grid: ((dTot + 255) / 256, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qkvIn, convW, convState, qkvOut;
+  uint T, dTot, K, pad_;
+} p;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= p.dTot) return;
+
+  uint pm1 = p.K - 1u;
+  uint64_t sBase = p.convState + uint64_t(c) * uint64_t(pm1) * 4ul;
+  uint64_t wBase = p.convW + uint64_t(c) * uint64_t(p.K) * 2ul;
+
+  float h0 = (pm1 >= 1u) ? F32(sBase).v[0] : 0.0;
+  float h1 = (pm1 >= 2u) ? F32(sBase).v[1] : 0.0;
+  float h2 = (pm1 >= 3u) ? F32(sBase).v[2] : 0.0;
+  float w0 = float(F16(wBase).v[0]);
+  float w1 = (p.K >= 2u) ? float(F16(wBase).v[1]) : 0.0;
+  float w2 = (p.K >= 3u) ? float(F16(wBase).v[2]) : 0.0;
+  float w3 = (p.K >= 4u) ? float(F16(wBase).v[3]) : 0.0;
+
+  for (uint t = 0u; t < p.T; ++t) {
+    float x = F32(p.qkvIn + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c];
+    float acc = 0.0;
+    if (p.K == 4u) {
+      acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+      h0 = h1;
+      h1 = h2;
+      h2 = x;
+    } else if (p.K == 3u) {
+      acc = h0 * w0 + h1 * w1 + x * w2;
+      h0 = h1;
+      h1 = x;
+    } else if (p.K == 2u) {
+      acc = h0 * w0 + x * w1;
+      h0 = x;
+    } else {
+      acc = x * w0;
+    }
+    F32(p.qkvOut + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c] = silu(acc);
+  }
+
+  if (pm1 >= 1u) F32(sBase).v[0] = h0;
+  if (pm1 >= 2u) F32(sBase).v[1] = h1;
+  if (pm1 >= 3u) F32(sBase).v[2] = h2;
+}

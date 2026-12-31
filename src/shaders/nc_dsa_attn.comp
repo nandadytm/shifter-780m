@@ -1,0 +1,73 @@
+#version 460
+// NemoChonk NoPE Sparse Multi-Query Attention (16Q / 1KV, head_dim <= 256).
+// Uses online softmax in FP32 over either dense [0..pos0+t] (useSparse=0) or selIdx[t, 0..kSel-1] (useSparse=1).
+// Grid: (T, nh, 1), local_size_x = 128 (2 dims per thread for headDim=256).
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIn, kCache, vCache, selIdx, out_;
+  uint nh, headDim, pos0, topK, useSparse;
+  float scale;
+  uint pad_;
+} p;
+
+shared float s_red[128];
+
+float wg_sum(float v, uint tid) {
+  s_red[tid] = v;
+  barrier();
+  for (uint off = 64u; off > 0u; off >>= 1u) {
+    if (tid < off) s_red[tid] += s_red[tid + off];
+    barrier();
+  }
+  float r = s_red[0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint h = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint d0 = tid;
+  uint d1 = tid + 128u;
+
+  uint64_t qBase = p.qIn + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
+  float q0 = (d0 < p.headDim) ? F32(qBase).v[d0] : 0.0;
+  float q1 = (d1 < p.headDim) ? F32(qBase).v[d1] : 0.0;
+
+  uint nValid = p.pos0 + t + 1u;
+  uint nIter = (p.useSparse != 0u) ? min(p.topK, nValid) : nValid;
+  uint64_t idxBase = p.selIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
+
+  float m = -1e30;
+  float l = 0.0;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  for (uint i = 0u; i < nIter; ++i) {
+    uint ks = (p.useSparse != 0u) ? U32(idxBase).v[i] : i;
+    uint64_t kBase = p.kCache + uint64_t(ks) * uint64_t(p.headDim) * 4ul;
+    uint64_t vBase = p.vCache + uint64_t(ks) * uint64_t(p.headDim) * 4ul;
+
+    float part = 0.0;
+    if (d0 < p.headDim) part += q0 * F32(kBase).v[d0];
+    if (d1 < p.headDim) part += q1 * F32(kBase).v[d1];
+    float sc = wg_sum(part, tid) * p.scale;
+
+    float mNew = max(m, sc);
+    float alpha = (m <= -1e29) ? 0.0 : exp(m - mNew);
+    float beta = exp(sc - mNew);
+    l = l * alpha + beta;
+    if (d0 < p.headDim) acc0 = acc0 * alpha + beta * F32(vBase).v[d0];
+    if (d1 < p.headDim) acc1 = acc1 * alpha + beta * F32(vBase).v[d1];
+    m = mNew;
+  }
+
+  float invL = (l > 0.0) ? (1.0 / l) : 0.0;
+  uint64_t oBase = p.out_ + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
+  if (d0 < p.headDim) F32(oBase).v[d0] = acc0 * invL;
+  if (d1 < p.headDim) F32(oBase).v[d1] = acc1 * invL;
+}

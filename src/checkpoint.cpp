@@ -126,6 +126,8 @@ Checkpoint::~Checkpoint() {
     munmap(const_cast<uint8_t *>(base_), size_);
   if (fd_ >= 0)
     ::close(fd_);
+  if (exl3EmbedFd_ >= 0)
+    ::close(exl3EmbedFd_);
   for (auto &s : shards_) {
     if (s.base)
       munmap(const_cast<uint8_t *>(s.base), s.size);

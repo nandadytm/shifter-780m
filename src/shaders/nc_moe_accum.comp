@@ -1,0 +1,48 @@
+#version 460
+// NemoChonk Latent Shortcut MoE weighted expert accumulation + routed_expert_norm (RMSNorm).
+//   z[t, d] = sum_{k=0..topK-1} expertOut[t, k, d] * topW[t, k]
+//   out[t, d] = z * rsqrt(mean(z^2) + eps) * normW[d]      (normW: BF16)
+// Grid: (T, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t expertOut, topW, normW, out_;
+  uint D, topK, hasNorm;
+  float eps;
+} p;
+
+shared float s_red[256];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint64_t eBase = p.expertOut + uint64_t(t) * uint64_t(p.topK) * uint64_t(p.D) * 4ul;
+  uint64_t wBase = p.topW + uint64_t(t) * uint64_t(p.topK) * 4ul;
+  uint64_t oBase = p.out_ + uint64_t(t) * uint64_t(p.D) * 4ul;
+
+  float ss = 0.0;
+  for (uint d = tid; d < p.D; d += 256u) {
+    float acc = 0.0;
+    for (uint k = 0u; k < p.topK; ++k) {
+      acc += F32(eBase + uint64_t(k) * uint64_t(p.D) * 4ul).v[d] * F32(wBase).v[k];
+    }
+    F32(oBase).v[d] = acc;
+    ss += acc * acc;
+  }
+
+  s_red[tid] = ss;
+  barrier();
+  for (uint off = 128u; off > 0u; off >>= 1u) {
+    if (tid < off) s_red[tid] += s_red[tid + off];
+    barrier();
+  }
+  float inv = (p.hasNorm != 0u) ? inversesqrt(s_red[0] / float(p.D) + p.eps) : 1.0;
+
+  if (p.hasNorm != 0u) {
+    for (uint d = tid; d < p.D; d += 256u) {
+      F32(oBase).v[d] = F32(oBase).v[d] * inv * bf16_at(p.normW, d);
+    }
+  }
+}

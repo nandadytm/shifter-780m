@@ -83,6 +83,19 @@ struct Config {
   std::vector<uint64_t> pleMultipliers;
   std::vector<int64_t> pleHeadOffsets;
   std::vector<int64_t> pleHeadVocabSizes;
+  // NemoChonk (Mistral 5) fields
+  uint32_t wideStreams = 0, gdpHeads = 0, gdpQkDim = 0, gdpVDim = 0;
+  uint32_t gdpHouseholder = 0, gdpConvKernel = 0;
+  uint32_t dsaHeads = 0, dsaDim = 0, dsaTopK = 0;
+  uint32_t expertLatent = 0;
+  float wideMaxForget = 0.0f, relu2Clamp = 0.0f, dsaEps = 1e-6f;
+  std::string routerBiasSpace;
+  std::vector<bool> isGdp, isDsa, isMoe, isDenseFfn;
+};
+
+struct NcExpertRef {
+  std::string w1, w2;
+  uint32_t w1Bits = 0, w2Bits = 0;
 };
 
 // True for a llama.cpp GGUF (general.architecture set, not a Shifter model-map GGUF).
@@ -107,6 +120,7 @@ public:
   // Whole model from a llama.cpp GGUF (qwen4exp), no EXL3 directory.
   void load_llama_gguf(const std::filesystem::path &first);
   bool gguf_only() const { return ggufOnly_; }
+  const std::vector<NcExpertRef> &nemochonk_experts(uint32_t layer) const;
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
   bool has_tensor(const std::string &name) const {
@@ -142,6 +156,7 @@ private:
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
   void load_exl3_glimmer(const std::filesystem::path &dir, const void *cfgJson, const void *tcJson);
+  void load_exl3_nemochonk(const std::filesystem::path &dir, const void *cfgJson, const void *tcJson);
   void load_mtp_into(const void *stStore); // sq::StStore (defined in exl3_loader.cpp)
 
   struct MappedFile {
@@ -157,6 +172,9 @@ private:
   // EXL3 on-the-fly token embedding table (mmap'd, zero extra RAM)
   const uint16_t *exl3EmbedTrellis_ = nullptr;
   const uint16_t *exl3EmbedBf16_ = nullptr;
+  int exl3EmbedFd_ = -1;
+  uint64_t exl3EmbedFileOff_ = 0;
+  std::map<uint32_t, std::vector<NcExpertRef>> ncExperts_;
   uint32_t exl3EmbedRowWords_ = 0;
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;

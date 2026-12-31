@@ -1,0 +1,86 @@
+#version 460
+// NemoChonk DSA causal exact top-K selector (handles arbitrary kvLen via order-preserving
+// uint32 float radix binary search + deterministic ascending-index tie-break).
+// Grid: (T, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t scores, outIdx;
+  uint pos0, topK, scoreStride, pad_;
+} p;
+
+shared uint s_cnt[256];
+shared uint s_base;
+shared uint s_eqBase;
+
+uint f2u(float f) {
+  uint u = floatBitsToUint(f);
+  return ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
+}
+
+uint wg_sum_u(uint v, uint tid) {
+  s_cnt[tid] = v;
+  barrier();
+  for (uint off = 128u; off > 0u; off >>= 1u) {
+    if (tid < off) s_cnt[tid] += s_cnt[tid + off];
+    barrier();
+  }
+  uint r = s_cnt[0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint nValid = p.pos0 + t + 1u;
+  uint kSel = min(p.topK, nValid);
+  uint64_t sBase = p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul;
+  uint64_t oBase = p.outIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
+
+  if (nValid <= p.topK) {
+    for (uint s = tid; s < kSel; s += 256u) U32(oBase).v[s] = s;
+    return;
+  }
+
+  // Find exact k-th largest order-preserving uint32 key via 32-bit binary search
+  uint lo = 0u;
+  uint hi = 0xFFFFFFFFu;
+  for (int b = 31; b >= 0; --b) {
+    uint cand = lo | (1u << uint(b));
+    uint c = 0u;
+    for (uint s = tid; s < nValid; s += 256u) {
+      if (f2u(F32(sBase).v[s]) >= cand) c++;
+    }
+    uint total = wg_sum_u(c, tid);
+    if (total >= kSel) lo = cand;
+    else hi = cand - 1u;
+  }
+  uint thresh = lo;
+
+  // Deterministic write: all strictly > thresh first, then fill == thresh up to kSel
+  if (tid == 0u) {
+    s_base = 0u;
+    s_eqBase = 0u;
+  }
+  uint gt = 0u;
+  for (uint s = tid; s < nValid; s += 256u) {
+    if (f2u(F32(sBase).v[s]) > thresh) gt++;
+  }
+  uint nGt = wg_sum_u(gt, tid);
+  if (tid == 0u) s_eqBase = nGt;
+  barrier();
+
+  for (uint s = tid; s < nValid; s += 256u) {
+    uint key = f2u(F32(sBase).v[s]);
+    if (key > thresh) {
+      uint dst = atomicAdd(s_base, 1u);
+      U32(oBase).v[dst] = s;
+    } else if (key == thresh) {
+      uint dst = atomicAdd(s_eqBase, 1u);
+      if (dst < kSel) U32(oBase).v[dst] = s;
+    }
+  }
+}
