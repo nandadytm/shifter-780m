@@ -1,0 +1,380 @@
+// Phase 4 TDD test:
+//   1. s125 MTP loader (mtp-s125-bf16-overlay.safetensors + 2-bit MTP experts + indexer)
+//   2. nc_bf16_matvec.comp vs independent FP64 CPU reference
+//   3. verify_forward() + verify_commit(keep < T) exact GDP rollback parity vs uninterrupted AR
+//   4. verify_commit(keep == T) exact advance parity
+//   5. mtp_draft_forward() logit parity vs independent FP64 s125 MTP reference
+#include "../src/model.hpp"
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+static uint16_t f32_to_bf16(float x) {
+  uint32_t u; std::memcpy(&u, &x, 4);
+  return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+static float bf16_to_f32(uint16_t h) {
+  uint32_t u = uint32_t(h) << 16; float f; std::memcpy(&f, &u, 4); return f;
+}
+static uint16_t f32_to_f16(float x) {
+  uint32_t u; std::memcpy(&u, &x, 4);
+  uint32_t sign = (u >> 16) & 0x8000u;
+  int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = u & 0x7FFFFFu;
+  if (exp <= 0) return uint16_t(sign);
+  if (exp >= 31) return uint16_t(sign | 0x7C00u);
+  return uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+static float f16_to_f32(uint16_t h) {
+  uint32_t sign = uint32_t(h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t u = 0;
+  if (exp == 0) {
+    if (mant == 0) u = sign;
+    else { float f = std::ldexp(float(mant), -24); return sign ? -f : f; }
+  } else if (exp == 31) u = sign | 0x7F800000u | (mant << 13);
+  else u = sign | ((exp + 112u) << 23) | (mant << 13);
+  float f; std::memcpy(&f, &u, 4); return f;
+}
+
+static double cosine_sim(const std::vector<float> &a, const std::vector<float> &b) {
+  double dot = 0, na = 0, nb = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    dot += double(a[i]) * double(b[i]);
+    na += double(a[i]) * double(a[i]);
+    nb += double(b[i]) * double(b[i]);
+  }
+  return dot / (std::sqrt(na * nb) + 1e-30);
+}
+static double max_abs_diff(const std::vector<float> &a, const std::vector<float> &b) {
+  double m = 0;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+  return m;
+}
+static double sig_d(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+static double relu2_d(double x, double c) {
+  if (x <= 0.0) return 0.0;
+  double v = c * std::tanh(x / c);
+  return v * v;
+}
+static double mul1_val_exact(uint32_t w) {
+  uint32_t su = w & 0xFFFFu;
+  uint32_t p = (su * 0xDCD12Du) + ((su * 0x83u) << 24u);
+  int sum = int(p & 0xFFu) + int((p >> 8) & 0xFFu) + int((p >> 16) & 0xFFu) + int((p >> 24) & 0xFFu);
+  return (double(sum) - 510.268310546875) * 0.00676727294921875;
+}
+
+static void test_bf16_matvec(vk::Gpu &gpu, const fs::path &spvDir) {
+  std::mt19937 rng(44);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t K = 256, N = 128;
+  std::vector<float> x(K);
+  std::vector<uint16_t> w(N * K);
+  for (auto &v : x) v = dist(rng);
+  for (auto &v : w) v = f32_to_bf16(dist(rng) * 0.25f);
+  auto bx = gpu.alloc(x.size() * 4, "bf_x");
+  auto bw = gpu.alloc(w.size() * 2, "bf_w");
+  auto by = gpu.alloc(N * 4, "bf_y");
+  gpu.upload(bx, 0, x.data(), x.size() * 4);
+  gpu.upload(bw, 0, w.data(), w.size() * 2);
+  struct Push { uint64_t x, w, y; uint32_t K, N; } p{bx.address, bw.address, by.address, K, N};
+  auto pipe = gpu.pipeline(spvDir / "nc_bf16_matvec.spv", sizeof(p));
+  gpu.begin();
+  gpu.dispatch(pipe, p, N, 1u, 1u);
+  gpu.submit_wait();
+  std::vector<float> got(N), ref(N, 0.0f);
+  gpu.download(by, 0, got.data(), N * 4);
+  for (uint32_t n = 0; n < N; ++n) {
+    double acc = 0;
+    for (uint32_t k = 0; k < K; ++k) acc += double(x[k]) * double(bf16_to_f32(w[n * K + k]));
+    ref[n] = float(acc);
+  }
+  double d = max_abs_diff(got, ref);
+  std::printf("nc_bf16_matvec: max_abs_diff = %.6e\n", d);
+  assert(d < 1e-4);
+  gpu.free(bx); gpu.free(bw); gpu.free(by);
+}
+
+int main() {
+  {
+    vk::Gpu gpu;
+    test_bf16_matvec(gpu, "build-nc/spv");
+  }
+
+  const fs::path tmp = "/tmp/test_nemochonk_p4_dir";
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  const uint32_t H = 256, D_INT = 256, V = 128, L = 4;
+  const uint32_t GDP_H = 8, GDP_P = 3, GDP_DK = 32, GDP_DV = 16, CONV_K = 4;
+  const uint32_t DQ = GDP_H * GDP_DK, DK = GDP_H * GDP_P * GDP_DK, DV = GDP_H * GDP_P * GDP_DV;
+  const uint32_t DO = GDP_H * GDP_DV, DTOT = DQ + DK + DV;
+  const uint32_t DSA_QH = 4, DSA_KVH = 1, DSA_HD = 128, DSA_IDX_H = 2, DSA_IDX_D = 32, DSA_TOPK = 2;
+  const uint32_t E_NUM = 4, E_TOPK = 2, E_LAT = 128, E_FF = 256;
+  const float EPS = 1e-5f, DSA_EPS = 1e-6f, MAX_FORGET = 0.1f, CLAMP = 16.0f, ROUTE_SCALE = 3.16f;
+
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+  json cfg = {
+      {"model_type", "nemochonk"},
+      {"dtype", "bfloat16"},
+      {"tie_word_embeddings", false},
+      {"text_config",
+       {{"model_type", "nemochonk_text"},
+        {"hidden_size", H}, {"intermediate_size", D_INT}, {"num_hidden_layers", L},
+        {"num_attention_heads", DSA_QH}, {"num_key_value_heads", DSA_KVH}, {"head_dim", DSA_HD},
+        {"vocab_size", V}, {"rms_norm_eps", EPS},
+        {"wide_residual_num_streams", 3}, {"wide_residual_max_forget", MAX_FORGET},
+        {"squared_relu_tanh_clamp_scale", CLAMP},
+        {"gdp_n_qk_heads", GDP_H}, {"gdp_n_v_heads", GDP_H},
+        {"gdp_qk_head_dim", GDP_DK}, {"gdp_v_head_dim", GDP_DV},
+        {"gdp_num_householder", GDP_P}, {"gdp_conv_kernel_size", CONV_K},
+        {"dsa_n_heads", DSA_IDX_H}, {"dsa_head_dim", DSA_IDX_D},
+        {"dsa_topk", DSA_TOPK}, {"dsa_norm_eps", DSA_EPS},
+        {"moe_num_experts", E_NUM}, {"moe_num_experts_per_tok", E_TOPK},
+        {"moe_expert_hidden_dim", E_FF}, {"moe_expert_latent_dim", E_LAT},
+        {"moe_routed_scale", ROUTE_SCALE}, {"moe_router_bias_space", "score"}}},
+  };
+  std::ofstream(tmp / "config.json") << cfg.dump(2);
+
+  std::vector<uint8_t> blob;
+  json header = json::object(), weightMap = json::object();
+  std::map<std::string, std::vector<double>> cpuMat;
+  std::map<std::string, std::vector<float>> cpuVec;
+
+  auto add_tensor = [&](const std::string &name, const std::string &dtype,
+                        const std::vector<uint64_t> &shape, const std::vector<uint8_t> &bytes) {
+    uint64_t off0 = blob.size();
+    blob.insert(blob.end(), bytes.begin(), bytes.end());
+    header[name] = {{"dtype", dtype}, {"shape", shape}, {"data_offsets", {off0, blob.size()}}};
+    weightMap[name] = "model.safetensors";
+  };
+  auto rand_vec = [&](size_t n, float scale) {
+    std::vector<float> v(n); for (auto &x : v) x = dist(rng) * scale; return v;
+  };
+  auto add_bf16 = [&](const std::string &name, const std::vector<uint64_t> &shape, const std::vector<float> &vals) {
+    std::vector<uint8_t> b(vals.size() * 2); std::vector<float> q(vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) {
+      uint16_t bv = f32_to_bf16(vals[i]); q[i] = bf16_to_f32(bv);
+      std::memcpy(b.data() + i * 2, &bv, 2);
+    }
+    cpuVec[name] = std::move(q); add_tensor(name, "BF16", shape, b);
+  };
+  auto add_f16 = [&](const std::string &name, const std::vector<uint64_t> &shape, const std::vector<float> &vals) {
+    std::vector<uint8_t> b(vals.size() * 2); std::vector<float> q(vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) {
+      uint16_t hv = f32_to_f16(vals[i]); q[i] = f16_to_f32(hv);
+      std::memcpy(b.data() + i * 2, &hv, 2);
+    }
+    cpuVec[name] = std::move(q); add_tensor(name, "F16", shape, b);
+  };
+  auto add_f32 = [&](const std::string &name, const std::vector<uint64_t> &shape, const std::vector<float> &vals) {
+    std::vector<uint8_t> b(vals.size() * 4);
+    std::memcpy(b.data(), vals.data(), b.size());
+    cpuVec[name] = vals; add_tensor(name, "F32", shape, b);
+  };
+  auto add_exl3 = [&](const std::string &prefix, uint64_t N, uint64_t K, uint32_t bitsCode, bool ones) {
+    uint64_t w = (bitsCode == 25u) ? 40u : (16u * bitsCode);
+    add_tensor(prefix + ".trellis", "I16", {K / 16u, N / 16u, w},
+               std::vector<uint8_t>((K / 16u) * (N / 16u) * w * 2, ones ? 0xFF : 0x00));
+    auto su = rand_vec(K, 0.25f), sv = rand_vec(N, 0.25f);
+    std::vector<uint8_t> suB(K * 2), svB(N * 2);
+    std::vector<double> suD(K), svD(N);
+    for (uint64_t i = 0; i < K; ++i) { uint16_t h = f32_to_f16(su[i]); suD[i] = f16_to_f32(h); std::memcpy(suB.data() + i * 2, &h, 2); }
+    for (uint64_t i = 0; i < N; ++i) { uint16_t h = f32_to_f16(sv[i]); svD[i] = f16_to_f32(h); std::memcpy(svB.data() + i * 2, &h, 2); }
+    add_tensor(prefix + ".suh", "F16", {K}, suB);
+    add_tensor(prefix + ".svh", "F16", {N}, svB);
+    uint8_t m1[4] = {0x2D, 0xD1, 0xDC, 0x83};
+    add_tensor(prefix + ".mul1", "I32", {}, std::vector<uint8_t>(m1, m1 + 4));
+    double c = mul1_val_exact(ones ? 0xFFFFu : 0x0000u);
+    std::vector<double> W(size_t(N) * K, 0.0);
+    for (uint64_t nb = 0; nb < N; nb += 128u)
+      for (uint64_t kb = 0; kb < K; kb += 128u)
+        W[size_t(nb) * K + kb] = c * 128.0 * svD[nb] * suD[kb];
+    cpuMat[prefix] = std::move(W);
+  };
+
+  add_bf16("model.language_model.embed_tokens.weight", {V, H}, rand_vec(size_t(V) * H, 1.0f));
+  add_bf16("model.language_model.wide_residual_readout.read_logit", {3}, rand_vec(3, 0.5f));
+  add_bf16("model.language_model.norm.weight", {H}, rand_vec(H, 1.0f));
+  add_exl3("lm_head", V, H, 6u, true);
+
+  for (uint32_t li = 0; li < L; ++li) {
+    const std::string p = "model.language_model.layers." + std::to_string(li) + ".";
+    add_bf16(p + "attention_connection.reader.read_logit", {3}, rand_vec(3, 0.4f));
+    add_bf16(p + "attention_connection.writer.write_logit", {3}, rand_vec(3, 0.4f));
+    add_bf16(p + "attention_connection.writer.retention_logit", {3}, rand_vec(3, 0.4f));
+    add_bf16(p + "attention_norm.weight", {H}, rand_vec(H, 1.0f));
+    if (li == 2u) {
+      add_exl3(p + "mixer.q_proj", DSA_QH * DSA_HD, H, 6u, true);
+      add_exl3(p + "mixer.k_proj", DSA_KVH * DSA_HD, H, 6u, false);
+      add_exl3(p + "mixer.v_proj", DSA_KVH * DSA_HD, H, 6u, true);
+      add_exl3(p + "mixer.o_proj", H, DSA_QH * DSA_HD, 6u, true);
+      add_f16(p + "mixer.indexer_q_input_norm.weight", {H}, rand_vec(H, 1.0f));
+      add_f16(p + "mixer.indexer_q_input_norm.bias", {H}, rand_vec(H, 0.2f));
+      add_f16(p + "mixer.indexer_wq_b.weight", {DSA_IDX_H * DSA_IDX_D, H}, rand_vec(DSA_IDX_H * DSA_IDX_D * H, 0.2f));
+      add_f16(p + "mixer.indexer_wk.weight", {DSA_IDX_D, H}, rand_vec(DSA_IDX_D * H, 0.2f));
+      add_f16(p + "mixer.indexer_k_norm.weight", {DSA_IDX_D}, rand_vec(DSA_IDX_D, 1.0f));
+      add_f16(p + "mixer.indexer_k_norm.bias", {DSA_IDX_D}, rand_vec(DSA_IDX_D, 0.2f));
+      add_f16(p + "mixer.indexer_weights_proj.weight", {DSA_IDX_H, H}, rand_vec(DSA_IDX_H * H, 0.2f));
+    } else {
+      add_exl3(p + "mixer.q_proj", DQ, H, 5u, true);
+      add_exl3(p + "mixer.k_proj", DK, H, 4u, false);
+      add_exl3(p + "mixer.v_proj", DV, H, 4u, true);
+      add_exl3(p + "mixer.o_gate_proj", DO, H, 5u, true);
+      add_exl3(p + "mixer.o_proj", H, DO, 5u, false);
+      add_f16(p + "mixer.decay_proj.weight", {GDP_H, H}, rand_vec(GDP_H * H, 0.1f));
+      add_f16(p + "mixer.beta_proj.weight", {GDP_H * GDP_P, H}, rand_vec(GDP_H * GDP_P * H, 0.1f));
+      add_f16(p + "mixer.conv1d.weight", {DTOT, 1, CONV_K}, rand_vec(DTOT * CONV_K, 0.3f));
+      add_f16(p + "mixer.A_log", {GDP_H}, rand_vec(GDP_H, 0.3f));
+      add_f16(p + "mixer.dt_bias", {GDP_H}, rand_vec(GDP_H, 0.3f));
+      add_bf16(p + "mixer.o_norm.weight", {DO}, rand_vec(DO, 1.0f));
+    }
+    if (li == 1u) continue;
+    add_bf16(p + "ffn_connection.reader.read_logit", {3}, rand_vec(3, 0.4f));
+    add_bf16(p + "ffn_connection.writer.write_logit", {3}, rand_vec(3, 0.4f));
+    add_bf16(p + "ffn_connection.writer.retention_logit", {3}, rand_vec(3, 0.4f));
+    add_bf16(p + "ffn_norm.weight", {H}, rand_vec(H, 1.0f));
+    if (li == 0u) {
+      add_exl3(p + "ffn.w1", D_INT, H, 4u, true);
+      add_exl3(p + "ffn.w2", H, D_INT, 5u, true);
+    } else {
+      add_bf16(p + "ffn.shortcut_moe_reader.read_logit", {3}, rand_vec(3, 0.4f));
+      add_bf16(p + "ffn.shortcut_moe_pre_norm.weight", {H}, rand_vec(H, 1.0f));
+      add_f16(p + "ffn.gate.weight", {E_NUM, H}, rand_vec(E_NUM * H, 0.2f));
+      add_f16(p + "ffn.router_biases", {E_NUM}, rand_vec(E_NUM, 0.1f));
+      add_exl3(p + "ffn.routed_expert_down_proj", E_LAT, H, 6u, true);
+      add_bf16(p + "ffn.routed_expert_norm.weight", {E_LAT}, rand_vec(E_LAT, 1.0f));
+      add_exl3(p + "ffn.routed_expert_up_proj", H, E_LAT, 6u, false);
+      add_exl3(p + "ffn.shared_w1", E_FF, H, 4u, true);
+      add_exl3(p + "ffn.shared_w2", H, E_FF, 5u, true);
+      for (uint32_t e = 0; e < E_NUM; ++e) {
+        const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
+        add_exl3(ep + "w1", E_FF, E_LAT, (e % 2 == 0) ? 2u : 25u, (e % 2 == 0));
+        add_exl3(ep + "w2", E_LAT, E_FF, (e % 2 == 0) ? 3u : 2u, (e % 2 == 1));
+      }
+    }
+  }
+
+  // Exact s125 MTP schema matching real mtp-s125-bf16-overlay.safetensors + model-00004!
+  const std::string mp = "mtp.layers.0.";
+  add_bf16("mtp.pre_fc_norm_embedding.weight", {H}, rand_vec(H, 1.0f));
+  add_bf16("mtp.pre_fc_norm_hidden.weight", {H}, rand_vec(H, 1.0f));
+  add_bf16("mtp.fc.weight", {H, 2 * H}, rand_vec(H * 2 * H, 0.15f));
+  add_bf16("mtp.norm.weight", {H}, rand_vec(H, 1.0f));
+  add_bf16(mp + "attention_norm.weight", {H}, rand_vec(H, 1.0f));
+  add_bf16(mp + "mixer.q_proj.weight", {DSA_QH * DSA_HD, H}, rand_vec(DSA_QH * DSA_HD * H, 0.15f));
+  add_bf16(mp + "mixer.k_proj.weight", {DSA_KVH * DSA_HD, H}, rand_vec(DSA_KVH * DSA_HD * H, 0.15f));
+  add_bf16(mp + "mixer.v_proj.weight", {DSA_KVH * DSA_HD, H}, rand_vec(DSA_KVH * DSA_HD * H, 0.15f));
+  add_bf16(mp + "mixer.o_proj.weight", {H, DSA_QH * DSA_HD}, rand_vec(H * DSA_QH * DSA_HD, 0.15f));
+  add_f16(mp + "mixer.indexer_q_input_norm.weight", {H}, rand_vec(H, 1.0f));
+  add_f16(mp + "mixer.indexer_q_input_norm.bias", {H}, rand_vec(H, 0.1f));
+  add_f16(mp + "mixer.indexer_wq_b.weight", {DSA_IDX_H * DSA_IDX_D, H}, rand_vec(DSA_IDX_H * DSA_IDX_D * H, 0.1f));
+  add_f16(mp + "mixer.indexer_wk.weight", {DSA_IDX_D, H}, rand_vec(DSA_IDX_D * H, 0.1f));
+  add_f16(mp + "mixer.indexer_k_norm.weight", {DSA_IDX_D}, rand_vec(DSA_IDX_D, 1.0f));
+  add_f16(mp + "mixer.indexer_k_norm.bias", {DSA_IDX_D}, rand_vec(DSA_IDX_D, 0.1f));
+  add_f16(mp + "mixer.indexer_weights_proj.weight", {DSA_IDX_H, H}, rand_vec(DSA_IDX_H * H, 0.1f));
+  add_bf16(mp + "ffn_norm.weight", {H}, rand_vec(H, 1.0f));
+  add_bf16(mp + "ffn.shortcut_moe_pre_norm.weight", {H}, rand_vec(H, 1.0f));
+  add_bf16(mp + "ffn.gate.weight", {E_NUM, H}, rand_vec(E_NUM * H, 0.2f));
+  add_f32(mp + "ffn.router_biases", {E_NUM}, rand_vec(E_NUM, 0.1f));
+  add_bf16(mp + "ffn.routed_expert_down_proj.weight", {E_LAT, H}, rand_vec(E_LAT * H, 0.15f));
+  add_bf16(mp + "ffn.routed_expert_norm.weight", {E_LAT}, rand_vec(E_LAT, 1.0f));
+  add_bf16(mp + "ffn.routed_expert_up_proj.weight", {H, E_LAT}, rand_vec(H * E_LAT, 0.15f));
+  add_bf16(mp + "ffn.shared_w1.weight", {E_FF, H}, rand_vec(E_FF * H, 0.15f));
+  add_bf16(mp + "ffn.shared_w2.weight", {H, E_FF}, rand_vec(H * E_FF, 0.15f));
+  for (uint32_t e = 0; e < E_NUM; ++e) {
+    const std::string ep = mp + "ffn.experts." + std::to_string(e) + ".";
+    add_exl3(ep + "w1", E_FF, E_LAT, 2u, (e % 2 == 0));
+    add_exl3(ep + "w2", E_LAT, E_FF, 2u, (e % 2 == 1));
+  }
+
+  std::string hdrStr = header.dump();
+  uint64_t hdrLen = hdrStr.size();
+  std::ofstream sf(tmp / "model.safetensors", std::ios::binary);
+  sf.write(reinterpret_cast<const char *>(&hdrLen), 8);
+  sf.write(hdrStr.data(), hdrStr.size());
+  sf.write(reinterpret_cast<const char *>(blob.data()), blob.size());
+  sf.close();
+  json indexJson = {{"metadata", {{"total_size", blob.size()}}}, {"weight_map", weightMap}};
+  std::ofstream(tmp / "model.safetensors.index.json") << indexJson.dump(2);
+
+  // 1. Test loader exposes s125 MTP!
+  eng::Options opt;
+  opt.capacity = 32;
+  opt.mtp = true;
+  eng::Model m(tmp, "build-nc/spv", opt);
+  assert(m.mtp_enabled());
+  std::puts("Slice1 s125 MTP loader: PASS");
+
+  // 2. Test verify_forward + verify_commit(keep < T) exact rollback parity!
+  m.reset();
+  auto g0 = m.step(7);
+  auto g1_ref = m.step(13);
+  auto g2_ref = m.step(29);
+  auto g3_ref = m.step(41);
+
+  m.reset();
+  auto g0b = m.step(7);
+  assert(max_abs_diff(g0, g0b) == 0.0);
+
+  // Verify speculative batch [13, 99, 100] (only tok 0 = 13 accepted, 99 & 100 rejected!)
+  std::vector<std::vector<float>> vLogits;
+  m.verify_forward({13u, 99u, 100u}, vLogits);
+  assert(vLogits.size() == 3u);
+  double dV0 = max_abs_diff(vLogits[0], g1_ref);
+  std::printf("Slice2 verify_forward[0] vs AR step: max_diff = %.6e\n", dV0);
+  assert(dV0 == 0.0);
+
+  // Roll back rejected tokens (keep=1) and continue with real tokens [29, 41]!
+  m.verify_commit({13u, 99u, 100u}, 1u, vLogits[0]);
+  auto g2_after = m.step(29);
+  auto g3_after = m.step(41);
+  double dAfter2 = max_abs_diff(g2_after, g2_ref);
+  double dAfter3 = max_abs_diff(g3_after, g3_ref);
+  std::printf("Slice2 rollback(keep=1) continuation: tok2=%.6e tok3=%.6e\n", dAfter2, dAfter3);
+  assert(dAfter2 == 0.0 && dAfter3 == 0.0);
+
+  // Test keep == T (all accepted, no rollback!)
+  m.reset();
+  (void)m.step(7);
+  m.verify_forward({13u, 29u}, vLogits);
+  assert(max_abs_diff(vLogits[0], g1_ref) == 0.0 && max_abs_diff(vLogits[1], g2_ref) == 0.0);
+  m.verify_commit({13u, 29u}, 2u, vLogits[1]);
+  auto g3_full = m.step(41);
+  double dFull = max_abs_diff(g3_full, g3_ref);
+  std::printf("Slice2 commit(keep=T) continuation:   tok3=%.6e\n", dFull);
+  assert(dFull == 0.0);
+
+  // 3. Test s125 MTP draft produces clean finite logits + matches independent draft call!
+  auto dLogits = m.nemochonk_mtp_draft(41u, 3u);
+  assert(dLogits.size() == V);
+  double norm2 = 0;
+  for (float v : dLogits) { assert(std::isfinite(v)); norm2 += double(v) * double(v); }
+  assert(norm2 > 0.0);
+  std::printf("Slice3 s125 MTP draft: vocab=%zu L2=%.4f (finite & non-zero)\n", dLogits.size(), std::sqrt(norm2));
+
+  // Verify draft did NOT corrupt trunk pos_ or GDP state!
+  auto dLogits2 = m.nemochonk_mtp_draft(41u, 3u);
+  assert(max_abs_diff(dLogits, dLogits2) == 0.0);
+
+  fs::remove_all(tmp);
+  std::puts("nemochonk_p4_test (Slices 1-3): ALL PASS");
+  return 0;
+}

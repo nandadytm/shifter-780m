@@ -121,6 +121,7 @@ public:
   void load_llama_gguf(const std::filesystem::path &first);
   bool gguf_only() const { return ggufOnly_; }
   const std::vector<NcExpertRef> &nemochonk_experts(uint32_t layer) const;
+  const std::vector<NcExpertRef> &nemochonk_mtp_experts() const { return ncMtpExperts_; }
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
   bool has_tensor(const std::string &name) const {
@@ -175,6 +176,7 @@ private:
   int exl3EmbedFd_ = -1;
   uint64_t exl3EmbedFileOff_ = 0;
   std::map<uint32_t, std::vector<NcExpertRef>> ncExperts_;
+  std::vector<NcExpertRef> ncMtpExperts_;
   uint32_t exl3EmbedRowWords_ = 0;
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;

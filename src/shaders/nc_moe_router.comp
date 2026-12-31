@@ -9,6 +9,8 @@
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint GATE_BF16 = 0;
+layout(constant_id = 1) const uint BIAS_F32 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t xIn, gateW, routerBias, outIdx, outW;
@@ -32,10 +34,11 @@ void main() {
     uint64_t gBase = p.gateW + uint64_t(e) * uint64_t(p.H) * 2ul;
     float acc = 0.0;
     for (uint d = 0u; d < p.H; ++d) {
-      acc += F32(xBase).v[d] * float(F16(gBase).v[d]);
+      float gv = (GATE_BF16 != 0u) ? bf16_at(gBase, d) : float(F16(gBase).v[d]);
+      acc += F32(xBase).v[d] * gv;
     }
     float sc = sigmoid(acc);
-    float b = float(F16(p.routerBias).v[e]);
+    float b = (BIAS_F32 != 0u) ? F32(p.routerBias).v[e] : float(F16(p.routerBias).v[e]);
     s_score[e] = sc;
     s_sel[e] = (p.biasInScore != 0u) ? (sc + b) : (acc + b);
   }

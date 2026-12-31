@@ -1,10 +1,7 @@
 // NemoChonk-Nano-95B-A7B (Mistral 5) EXL3 Vulkan forward pass for Radeon 780M (gfx1103).
-// Phase 3: zero-sync single-command-buffer decode, indirect mixed-bpw MoE, Q4_0 DSA KV,
-//          fused ClampedReLU2+EXL3 activation quantizer, and ENGINE_EXL3_RES=0|1 body toggle.
-//   - Reuses shifter-780m's glimmer_exl3_quant + exl3_gemv ({2, 2.5, 3, 4, 5, 6} bpw).
-//   - File-backed BF16 embed_tokens via Checkpoint::embed_exl3() (0 GTT!).
-//   - Zero host syncs across all 40 layers (down from 28 submit_wait stalls/token in Phase 2!).
-//   - Default ENGINE_KV_Q4=1 cuts DSA KV cache ~7x (KVQ4_ROW + FP16 idxKCache).
+// Phase 4: zero-sync single-command-buffer decode, indirect mixed-bpw MoE, Q4_0 DSA KV,
+//          fused ClampedReLU2+EXL3 quantizer, GDP snapshot/rollback verify_forward/commit,
+//          and optional s125 MTP speculative draft head (mtp-s125-bf16-overlay.safetensors).
 #include "model.hpp"
 
 #include <algorithm>
@@ -100,7 +97,7 @@ struct QuantRelu2Push {
   uint32_t K, xStride, outStride;
   float clampScale;
 };
-struct F16MatvecPush {
+struct MatvecPush {
   uint64_t x, w, y;
   uint32_t K, N;
 };
@@ -115,6 +112,11 @@ struct NcQuantPush {
 struct NcExl3GemvPush {
   uint64_t trellis, a_rec, svh, out_, sel;
   uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff;
+};
+struct Relu2Push {
+  uint64_t x, y;
+  uint32_t n;
+  float clampScale;
 };
 
 struct NcExl3Buf {
@@ -132,6 +134,7 @@ struct NcLayerBuf {
   NcExl3Buf gdpQExl, gdpKExl, gdpVExl, gdpOGateExl, gdpOExl;
   vk::Buffer gdpDecay, gdpBeta, gdpConvW, gdpALog, gdpDtBias, gdpONorm;
   vk::Buffer gdpConvState, gdpRecState;
+  vk::Buffer snapConv, snapRec; // rollback snapshot (~24.5 MiB total)
   NcExl3Buf dsaQExl, dsaKExl, dsaVExl, dsaOExl;
   vk::Buffer dsaIdxQNormW, dsaIdxQNormB, dsaIdxWq, dsaIdxWk;
   vk::Buffer dsaIdxKNormW, dsaIdxKNormB, dsaIdxWp;
@@ -143,12 +146,28 @@ struct NcLayerBuf {
   vk::Buffer moeDescW1, moeDescW2;
 };
 
+struct NcMtpBuf {
+  bool loaded = false;
+  vk::Buffer preEmbNorm, preHidNorm, fc, norm;
+  vk::Buffer attnNorm, q, k, v, o;
+  vk::Buffer idxQNormW, idxQNormB, idxWq, idxWk, idxKNormW, idxKNormB, idxWp;
+  vk::Buffer ffnNorm, scPreNorm, moeGate, moeBias, moeDown, moeLatNorm, moeUp;
+  vk::Buffer sharedW1, sharedW2;
+  std::vector<NcExpertBuf> experts;
+  vk::Buffer descW1, descW2;
+  vk::Buffer kCache, vCache, idxKCache;
+  vk::Buffer catBuf, x, xPre, xNorm, lastHid;
+};
+
 struct NcState {
   bool kvQ4 = true;
   bool bodyRes = true;
+  bool hasSnap = false;
+  uint32_t snapPos = 0;
   vk::Buffer wrReadout, finalNorm;
   NcExl3Buf lmHead;
   std::vector<NcLayerBuf> layers;
+  NcMtpBuf mtp;
   // Scratch
   vk::Buffer emb, streams, streamsPre, streamsMid;
   vk::Buffer x, xSc, u, uShared, uRouted;
@@ -157,26 +176,20 @@ struct NcState {
   vk::Buffer denseH, moeLatIn, moeIdx, moeW, moeExpH, moeExpOut, moeLatOut;
   vk::Buffer aRec, moeARec, logits;
   // Pipelines
-  vk::Pipeline pWrRead, pWrWrite;
+  vk::Pipeline pWrRead, pWrWrite, pRmsSingle, pRelu2;
   vk::Pipeline pGdpConv, pGdpRec, pGdpGn;
   vk::Pipeline pDsaLn, pDsaKvWrQ4, pDsaScore, pDsaTopk, pDsaAttn;
-  vk::Pipeline pMoeRouter, pMoeAccum, pMoeIndQ0, pMoeIndQ1;
+  vk::Pipeline pMoeRouter, pMoeRouterMtp, pMoeAccum, pMoeIndQ0, pMoeIndQ1;
   std::map<uint32_t, vk::Pipeline> pMoeIndG;
   vk::Pipeline pQuantBody, pQuantHead, pQuantRelu2;
-  vk::Pipeline pF16Mv, pVecAdd;
+  vk::Pipeline pF16Mv, pBf16Mv, pVecAdd;
   std::map<uint32_t, vk::Pipeline> pGemvBody, pGemvHead;
   bool ready = false;
 
-  void free_exl(vk::Gpu &g, NcExl3Buf &e) {
-    g.free(e.trellis);
-    g.free(e.suh);
-    g.free(e.svh);
-  }
+  void free_exl(vk::Gpu &g, NcExl3Buf &e) { g.free(e.trellis); g.free(e.suh); g.free(e.svh); }
   void free_all(vk::Gpu &g) {
     if (!ready) return;
-    g.free(wrReadout);
-    g.free(finalNorm);
-    free_exl(g, lmHead);
+    g.free(wrReadout); g.free(finalNorm); free_exl(g, lmHead);
     for (auto &L : layers) {
       g.free(L.attnWrRead); g.free(L.attnWrWrite); g.free(L.attnWrRet); g.free(L.attnNorm);
       g.free(L.ffnWrRead); g.free(L.ffnWrWrite); g.free(L.ffnWrRet); g.free(L.ffnNorm);
@@ -184,7 +197,7 @@ struct NcState {
       free_exl(g, L.gdpOGateExl); free_exl(g, L.gdpOExl);
       g.free(L.gdpDecay); g.free(L.gdpBeta); g.free(L.gdpConvW);
       g.free(L.gdpALog); g.free(L.gdpDtBias); g.free(L.gdpONorm);
-      g.free(L.gdpConvState); g.free(L.gdpRecState);
+      g.free(L.gdpConvState); g.free(L.gdpRecState); g.free(L.snapConv); g.free(L.snapRec);
       free_exl(g, L.dsaQExl); free_exl(g, L.dsaKExl); free_exl(g, L.dsaVExl); free_exl(g, L.dsaOExl);
       g.free(L.dsaIdxQNormW); g.free(L.dsaIdxQNormB); g.free(L.dsaIdxWq); g.free(L.dsaIdxWk);
       g.free(L.dsaIdxKNormW); g.free(L.dsaIdxKNormB); g.free(L.dsaIdxWp);
@@ -196,6 +209,20 @@ struct NcState {
       g.free(L.moeDescW1); g.free(L.moeDescW2);
     }
     layers.clear();
+    if (mtp.loaded) {
+      g.free(mtp.preEmbNorm); g.free(mtp.preHidNorm); g.free(mtp.fc); g.free(mtp.norm);
+      g.free(mtp.attnNorm); g.free(mtp.q); g.free(mtp.k); g.free(mtp.v); g.free(mtp.o);
+      g.free(mtp.idxQNormW); g.free(mtp.idxQNormB); g.free(mtp.idxWq); g.free(mtp.idxWk);
+      g.free(mtp.idxKNormW); g.free(mtp.idxKNormB); g.free(mtp.idxWp);
+      g.free(mtp.ffnNorm); g.free(mtp.scPreNorm); g.free(mtp.moeGate); g.free(mtp.moeBias);
+      g.free(mtp.moeDown); g.free(mtp.moeLatNorm); g.free(mtp.moeUp);
+      g.free(mtp.sharedW1); g.free(mtp.sharedW2);
+      for (auto &ex : mtp.experts) { free_exl(g, ex.w1); free_exl(g, ex.w2); }
+      g.free(mtp.descW1); g.free(mtp.descW2);
+      g.free(mtp.kCache); g.free(mtp.vCache); g.free(mtp.idxKCache);
+      g.free(mtp.catBuf); g.free(mtp.x); g.free(mtp.xPre); g.free(mtp.xNorm); g.free(mtp.lastHid);
+      mtp.loaded = false;
+    }
     for (auto *b : {&emb, &streams, &streamsPre, &streamsMid, &x, &xSc, &u, &uShared, &uRouted,
                     &qkv, &qkvConv, &aIn, &bIn, &zIn, &gdpO,
                     &dsaQ, &dsaK, &dsaV, &dsaIdxX, &dsaIdxQ, &dsaIdxK, &dsaIdxW, &dsaScores, &dsaSel, &dsaO,
@@ -270,8 +297,20 @@ void rec_exl3_relu2_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t i
 
 void rec_f16_mv(vk::Gpu &g, NcState &st, const vk::Buffer &w, uint64_t inAddr, uint64_t outAddr,
                 uint32_t K, uint32_t N) {
-  F16MatvecPush mp{inAddr, w.address, outAddr, K, N};
+  MatvecPush mp{inAddr, w.address, outAddr, K, N};
   g.dispatch(st.pF16Mv, mp, N, 1u, 1u);
+}
+
+void rec_bf16_mv(vk::Gpu &g, NcState &st, const vk::Buffer &w, uint64_t inAddr, uint64_t outAddr,
+                 uint32_t K, uint32_t N) {
+  MatvecPush mp{inAddr, w.address, outAddr, K, N};
+  g.dispatch(st.pBf16Mv, mp, N, 1u, 1u);
+}
+
+void rec_rms_single(vk::Gpu &g, NcState &st, uint64_t inAddr, const vk::Buffer &normW,
+                    uint64_t outAddr, uint32_t D, float eps) {
+  WrReadPush rp{inAddr, 0ull, normW.address, outAddr, D, 1u, 1u, eps};
+  g.dispatch(st.pRmsSingle, rp, 1u, 1u, 1u);
 }
 
 bool env_flag(const char *name, bool defVal) {
@@ -303,8 +342,10 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
 
-  st.pWrRead = mk("nc_wr_read_norm", sizeof(WrReadPush));
+  st.pWrRead = mk("nc_wr_read_norm", sizeof(WrReadPush), {0u});
+  st.pRmsSingle = mk("nc_wr_read_norm", sizeof(WrReadPush), {1u});
   st.pWrWrite = mk("nc_wr_write", sizeof(WrWritePush));
+  st.pRelu2 = mk("nc_clamped_relu2", sizeof(Relu2Push));
   st.pGdpConv = mk("nc_gdp_conv", sizeof(GdpConvPush));
   st.pGdpRec = mk("nc_gdp_rec", sizeof(GdpRecPush));
   st.pGdpGn = mk("nc_gdp_gate_norm", sizeof(GdpGnPush));
@@ -313,13 +354,15 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pDsaScore = mk("nc_dsa_score", sizeof(DsaScorePush), {idxFp16});
   st.pDsaTopk = mk("nc_dsa_topk", sizeof(DsaTopkPush));
   st.pDsaAttn = mk(st.kvQ4 ? "nc_dsa_attn_q4" : "nc_dsa_attn", sizeof(DsaAttnPush));
-  st.pMoeRouter = mk("nc_moe_router", sizeof(MoeRouterPush));
+  st.pMoeRouter = mk("nc_moe_router", sizeof(MoeRouterPush), {0u, 0u});
+  st.pMoeRouterMtp = mk("nc_moe_router", sizeof(MoeRouterPush), {1u, 1u});
   st.pMoeAccum = mk("nc_moe_accum", sizeof(MoeAccumPush));
   st.pMoeIndQ0 = mk("nc_moe_ind_quant", sizeof(MoeIndQuantPush), {0u, resBody});
   st.pMoeIndQ1 = mk("nc_moe_ind_quant", sizeof(MoeIndQuantPush), {1u, resBody});
   for (uint32_t b : {2u, 25u, 3u})
     st.pMoeIndG[b] = mk("nc_moe_ind_gemv", sizeof(MoeIndGemvPush), {b, resBody, 0u, 1u});
-  st.pF16Mv = mk("nc_f16_matvec", sizeof(F16MatvecPush));
+  st.pF16Mv = mk("nc_f16_matvec", sizeof(MatvecPush));
+  st.pBf16Mv = mk("nc_bf16_matvec", sizeof(MatvecPush));
   st.pVecAdd = mk("nc_vec_add", sizeof(VecAddPush));
   st.pQuantBody = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, resBody});
   st.pQuantHead = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 1u});
@@ -334,8 +377,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.finalNorm = upload_raw(gpu_, ck_, "text.final_norm");
   st.lmHead = upload_exl3(gpu_, ck_, "text.output_head");
 
-  const uint32_t H = c.hidden;
-  const uint32_t S = c.wideStreams;
+  const uint32_t H = c.hidden, S = c.wideStreams;
   const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
   const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
   const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
@@ -386,8 +428,12 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
       lb.gdpALog = upload_raw(gpu_, ck_, sp + "gdp_a_log");
       lb.gdpDtBias = upload_raw(gpu_, ck_, sp + "gdp_dt_bias");
       lb.gdpONorm = upload_raw(gpu_, ck_, sp + "gdp_o_norm");
-      lb.gdpConvState = gpu_.alloc(uint64_t(dTot) * (c.gdpConvKernel - 1u) * 4ull, "nc_gdp_cst");
-      lb.gdpRecState = gpu_.alloc(uint64_t(c.gdpHeads) * c.gdpVDim * c.gdpQkDim * 4ull, "nc_gdp_rst");
+      uint64_t csBytes = uint64_t(dTot) * (c.gdpConvKernel - 1u) * 4ull;
+      uint64_t rsBytes = uint64_t(c.gdpHeads) * c.gdpVDim * c.gdpQkDim * 4ull;
+      lb.gdpConvState = gpu_.alloc(csBytes, "nc_gdp_cst");
+      lb.gdpRecState = gpu_.alloc(rsBytes, "nc_gdp_rst");
+      lb.snapConv = gpu_.alloc(csBytes, "nc_gdp_scst");
+      lb.snapRec = gpu_.alloc(rsBytes, "nc_gdp_srst");
       gpu_.fill_zero(lb.gdpConvState);
       gpu_.fill_zero(lb.gdpRecState);
     }
@@ -411,7 +457,6 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
       lb.moeUp = upload_exl3(gpu_, ck_, sp + "moe_up");
       lb.sharedW1 = upload_exl3(gpu_, ck_, sp + "shared_w1");
       lb.sharedW2 = upload_exl3(gpu_, ck_, sp + "shared_w2");
-
       const auto &erefs = ck_.nemochonk_experts(L);
       lb.experts.resize(erefs.size());
       std::vector<NcExpertDesc> d1(erefs.size()), d2(erefs.size());
@@ -430,6 +475,63 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     }
   }
 
+  // Optional s125 MTP head upload (only when opt_.mtp && ck_.has_mtp())
+  if (opt_.mtp && ck_.has_mtp()) {
+    auto &m = st.mtp;
+    m.preEmbNorm = upload_raw(gpu_, ck_, "nc.mtp.pre_emb_norm");
+    m.preHidNorm = upload_raw(gpu_, ck_, "nc.mtp.pre_hid_norm");
+    m.fc = upload_raw(gpu_, ck_, "nc.mtp.fc");
+    m.norm = upload_raw(gpu_, ck_, "nc.mtp.norm");
+    m.attnNorm = upload_raw(gpu_, ck_, "nc.mtp.attn_norm");
+    m.q = upload_raw(gpu_, ck_, "nc.mtp.q");
+    m.k = upload_raw(gpu_, ck_, "nc.mtp.k");
+    m.v = upload_raw(gpu_, ck_, "nc.mtp.v");
+    m.o = upload_raw(gpu_, ck_, "nc.mtp.o");
+    m.idxQNormW = upload_raw(gpu_, ck_, "nc.mtp.idx_qnorm_w");
+    m.idxQNormB = upload_raw(gpu_, ck_, "nc.mtp.idx_qnorm_b");
+    m.idxWq = upload_raw(gpu_, ck_, "nc.mtp.idx_wq");
+    m.idxWk = upload_raw(gpu_, ck_, "nc.mtp.idx_wk");
+    m.idxKNormW = upload_raw(gpu_, ck_, "nc.mtp.idx_knorm_w");
+    m.idxKNormB = upload_raw(gpu_, ck_, "nc.mtp.idx_knorm_b");
+    m.idxWp = upload_raw(gpu_, ck_, "nc.mtp.idx_wp");
+    m.ffnNorm = upload_raw(gpu_, ck_, "nc.mtp.ffn_norm");
+    m.scPreNorm = upload_raw(gpu_, ck_, "nc.mtp.sc_pre_norm");
+    m.moeGate = upload_raw(gpu_, ck_, "nc.mtp.moe_gate");
+    m.moeBias = upload_raw(gpu_, ck_, "nc.mtp.moe_bias");
+    m.moeDown = upload_raw(gpu_, ck_, "nc.mtp.moe_down");
+    m.moeLatNorm = upload_raw(gpu_, ck_, "nc.mtp.moe_lat_norm");
+    m.moeUp = upload_raw(gpu_, ck_, "nc.mtp.moe_up");
+    m.sharedW1 = upload_raw(gpu_, ck_, "nc.mtp.shared_w1");
+    m.sharedW2 = upload_raw(gpu_, ck_, "nc.mtp.shared_w2");
+    const auto &mrefs = ck_.nemochonk_mtp_experts();
+    m.experts.resize(mrefs.size());
+    std::vector<NcExpertDesc> d1(mrefs.size()), d2(mrefs.size());
+    for (size_t e = 0; e < mrefs.size(); ++e) {
+      m.experts[e].w1 = upload_exl3(gpu_, ck_, mrefs[e].w1);
+      m.experts[e].w2 = upload_exl3(gpu_, ck_, mrefs[e].w2);
+      d1[e] = {m.experts[e].w1.trellis.address, m.experts[e].w1.suh.address,
+               m.experts[e].w1.svh.address, m.experts[e].w1.bits, 0u};
+      d2[e] = {m.experts[e].w2.trellis.address, m.experts[e].w2.suh.address,
+               m.experts[e].w2.svh.address, m.experts[e].w2.bits, 0u};
+    }
+    m.descW1 = gpu_.alloc(d1.size() * sizeof(NcExpertDesc), "nc_mtp_d1");
+    m.descW2 = gpu_.alloc(d2.size() * sizeof(NcExpertDesc), "nc_mtp_d2");
+    gpu_.upload(m.descW1, 0, d1.data(), d1.size() * sizeof(NcExpertDesc));
+    gpu_.upload(m.descW2, 0, d2.data(), d2.size() * sizeof(NcExpertDesc));
+    m.kCache = gpu_.alloc(uint64_t(cap) * kvRowBytes, "nc_mtp_kc");
+    m.vCache = gpu_.alloc(uint64_t(cap) * kvRowBytes, "nc_mtp_vc");
+    m.idxKCache = gpu_.alloc(uint64_t(cap) * idxRowBytes, "nc_mtp_ikc");
+    gpu_.fill_zero(m.kCache); gpu_.fill_zero(m.vCache); gpu_.fill_zero(m.idxKCache);
+    m.catBuf = gpu_.alloc(uint64_t(2u * H) * 4ull, "nc_mtp_cat");
+    m.x = gpu_.alloc(uint64_t(H) * 4ull, "nc_mtp_x");
+    m.xPre = gpu_.alloc(uint64_t(H) * 4ull, "nc_mtp_xpre");
+    m.xNorm = gpu_.alloc(uint64_t(H) * 4ull, "nc_mtp_xnorm");
+    m.lastHid = gpu_.alloc(uint64_t(H) * 4ull, "nc_mtp_lhid");
+    gpu_.fill_zero(m.lastHid);
+    m.loaded = true;
+    mtpEnabled_ = true;
+  }
+
   st.emb = gpu_.alloc(uint64_t(H) * 4ull, "nc_emb");
   st.streams = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams");
   st.streamsPre = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams_pre");
@@ -439,14 +541,12 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.u = gpu_.alloc(uint64_t(H) * 4ull, "nc_u");
   st.uShared = gpu_.alloc(uint64_t(H) * 4ull, "nc_u_shared");
   st.uRouted = gpu_.alloc(uint64_t(H) * 4ull, "nc_u_routed");
-
   st.qkv = gpu_.alloc(uint64_t(std::max(dTot, 1u)) * 4ull, "nc_qkv");
   st.qkvConv = gpu_.alloc(uint64_t(std::max(dTot, 1u)) * 4ull, "nc_qkv_conv");
   st.aIn = gpu_.alloc(uint64_t(std::max(c.gdpHeads, 1u)) * 4ull, "nc_ain");
   st.bIn = gpu_.alloc(uint64_t(std::max(c.gdpHeads * c.gdpHouseholder, 1u)) * 4ull, "nc_bin");
   st.zIn = gpu_.alloc(uint64_t(std::max(dO, 1u)) * 4ull, "nc_zin");
   st.gdpO = gpu_.alloc(uint64_t(std::max(dO, 1u)) * 4ull, "nc_gdpo");
-
   st.dsaQ = gpu_.alloc(uint64_t(std::max(dsaQ, 1u)) * 4ull, "nc_dsaq");
   st.dsaK = gpu_.alloc(uint64_t(std::max(dsaKv, 1u)) * 4ull, "nc_dsak");
   st.dsaV = gpu_.alloc(uint64_t(std::max(dsaKv, 1u)) * 4ull, "nc_dsav");
@@ -457,7 +557,6 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.dsaScores = gpu_.alloc(uint64_t(cap) * 4ull, "nc_dsasc");
   st.dsaSel = gpu_.alloc(uint64_t(std::max(c.dsaTopK, 1u)) * 4ull, "nc_dsasel");
   st.dsaO = gpu_.alloc(uint64_t(std::max(dsaQ, 1u)) * 4ull, "nc_dsao");
-
   const uint32_t maxFf = std::max({c.sharedFf, c.expertFf, 1u});
   const uint32_t maxLat = std::max(c.expertLatent, 1u);
   const uint32_t maxTopK = std::max(c.topK, 1u);
@@ -468,7 +567,6 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.moeExpH = gpu_.alloc(uint64_t(maxTopK) * maxFf * 4ull, "nc_moeeh");
   st.moeExpOut = gpu_.alloc(uint64_t(maxTopK) * maxLat * 4ull, "nc_moeeo");
   st.moeLatOut = gpu_.alloc(uint64_t(maxLat) * 4ull, "nc_moelo");
-
   const uint32_t maxK = std::max({H, dO, dsaQ, maxFf, maxLat});
   st.aRec = gpu_.alloc(uint64_t(rec_stride_b(maxK, true)) + 64ull, "nc_arec");
   st.moeARec = gpu_.alloc(uint64_t(maxTopK) * rec_stride_b(std::max(maxFf, maxLat), st.bodyRes) + 64ull, "nc_moe_arec");
@@ -477,8 +575,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.ready = true;
   g_ncStates[this] = std::move(stPtr);
   pos_ = 0;
-  std::fprintf(stderr, "nemochonk: initialized %u layers (cap=%u, kv=%s, body_res=%d, gtt=%.2f GiB, embed=file-backed, zero-sync MoE)\n",
-               c.layers, cap, st.kvQ4 ? "q4_0" : "fp32", int(st.bodyRes),
+  std::fprintf(stderr, "nemochonk: initialized %u layers (cap=%u, kv=%s, body_res=%d, mtp=%d, gtt=%.2f GiB, embed=file-backed, zero-sync MoE)\n",
+               c.layers, cap, st.kvQ4 ? "q4_0" : "fp32", int(st.bodyRes), int(st.mtp.loaded),
                double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -488,6 +586,8 @@ void Model::nemochonk_reset() {
     if (lb.gdpConvState.buffer) gpu_.fill_zero(lb.gdpConvState);
     if (lb.gdpRecState.buffer) gpu_.fill_zero(lb.gdpRecState);
   }
+  if (st.mtp.loaded) gpu_.fill_zero(st.mtp.lastHid);
+  st.hasSnap = false;
   pos_ = 0;
 }
 
@@ -496,8 +596,7 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity) throw sq::Error("nemochonk context capacity exhausted");
   NcState &st = nc_state(this);
-  const uint32_t H = c.hidden;
-  const uint32_t S = c.wideStreams;
+  const uint32_t H = c.hidden, S = c.wideStreams;
   const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
   const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
   const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
@@ -506,11 +605,9 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
   const bool biasInScore = (c.routerBiasSpace == "score");
 
   std::vector<float> embRow(H);
-  if (!ck_.embed_exl3(token, embRow.data()))
-    throw sq::Error("nemochonk embed_exl3 failed");
+  if (!ck_.embed_exl3(token, embRow.data())) throw sq::Error("nemochonk embed_exl3 failed");
   gpu_.upload(st.emb, 0, embRow.data(), uint64_t(H) * 4ull);
 
-  // Single command buffer for ALL 40 layers + lm_head (0 intermediate host syncs!).
   gpu_.begin();
   for (uint32_t s = 0; s < S; ++s)
     gpu_.copy(st.emb, 0, st.streams, uint64_t(s) * H * 4ull, uint64_t(H) * 4ull);
@@ -518,11 +615,8 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
 
   for (uint32_t L = 0; L < c.layers; ++L) {
     auto &lb = st.layers[L];
-    if (c.isMoe[L]) {
-      gpu_.copy(st.streams, 0, st.streamsPre, 0, uint64_t(S) * H * 4ull);
-    }
-    WrReadPush rp{st.streams.address, lb.attnWrRead.address, lb.attnNorm.address, st.x.address,
-                  H, S, 1u, c.eps};
+    if (c.isMoe[L]) gpu_.copy(st.streams, 0, st.streamsPre, 0, uint64_t(S) * H * 4ull);
+    WrReadPush rp{st.streams.address, lb.attnWrRead.address, lb.attnNorm.address, st.x.address, H, S, 1u, c.eps};
     gpu_.dispatch(st.pWrRead, rp, 1u, 1u, 1u);
     gpu_.barrier();
 
@@ -534,23 +628,19 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       rec_f16_mv(gpu_, st, lb.gdpDecay, st.x.address, st.aIn.address, H, c.gdpHeads);
       rec_f16_mv(gpu_, st, lb.gdpBeta, st.x.address, st.bIn.address, H, c.gdpHeads * c.gdpHouseholder);
       gpu_.barrier();
-
       GdpConvPush cp{st.qkv.address, lb.gdpConvW.address, lb.gdpConvState.address, st.qkvConv.address,
                      1u, dTot, c.gdpConvKernel, 0u};
       gpu_.dispatch(st.pGdpConv, cp, (dTot + 255u) / 256u, 1u, 1u);
       gpu_.barrier();
-
       GdpRecPush recp{st.qkvConv.address, st.aIn.address, st.bIn.address, lb.gdpALog.address,
                       lb.gdpDtBias.address, lb.gdpRecState.address, st.gdpO.address,
                       1u, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u};
       gpu_.dispatch(st.pGdpRec, recp, c.gdpHeads, c.gdpVDim, 1u);
       gpu_.barrier();
-
       GdpGnPush gp{st.gdpO.address, st.zIn.address, lb.gdpONorm.address, st.gdpO.address,
                    c.gdpHeads, c.gdpVDim, c.eps, 0u};
       gpu_.dispatch(st.pGdpGn, gp, 1u, c.gdpHeads, 1u);
       gpu_.barrier();
-
       rec_exl3_gemv(gpu_, st, lb.gdpOExl, st.gdpO.address, st.u.address, 0u);
       gpu_.barrier();
     } else {
@@ -559,10 +649,8 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       rec_exl3_gemv(gpu_, st, lb.dsaVExl, st.x.address, st.dsaV.address, 0u);
       rec_f16_mv(gpu_, st, lb.dsaIdxWk, st.x.address, st.dsaIdxK.address, H, c.dsaDim);
       gpu_.barrier();
-
       if (st.kvQ4) {
-        DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
-                      st.dsaIdxK.address, c.dsaDim, c.dsaEps};
+        DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address, st.dsaIdxK.address, c.dsaDim, c.dsaEps};
         gpu_.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
         gpu_.barrier();
         DsaKvWrQ4Push kwp{st.dsaK.address, st.dsaV.address, st.dsaIdxK.address,
@@ -578,12 +666,10 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
         gpu_.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
         gpu_.barrier();
       }
-
       const uint32_t kvLen = pos_ + 1u;
       const uint32_t useSparse = (kvLen > c.dsaTopK) ? 1u : 0u;
       if (useSparse) {
-        DsaLnPush qnp{st.x.address, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address,
-                      st.dsaIdxX.address, H, c.dsaEps};
+        DsaLnPush qnp{st.x.address, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, st.dsaIdxX.address, H, c.dsaEps};
         gpu_.dispatch(st.pDsaLn, qnp, 1u, 1u, 1u);
         gpu_.barrier();
         rec_f16_mv(gpu_, st, lb.dsaIdxWq, st.dsaIdxX.address, st.dsaIdxQ.address, H, c.dsaHeads * c.dsaDim);
@@ -603,7 +689,6 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
                      st.dsaO.address, c.heads, c.headDim, pos_, c.dsaTopK, useSparse, aScale, 0u};
       gpu_.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
       gpu_.barrier();
-
       rec_exl3_gemv(gpu_, st, lb.dsaOExl, st.dsaO.address, st.u.address, 0u);
       gpu_.barrier();
     }
@@ -612,18 +697,15 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
                    st.streamsMid.address, 1u, S, H, c.wideMaxForget};
     gpu_.dispatch(st.pWrWrite, wp, (S * H + 255u) / 256u, 1u, 1u);
     gpu_.barrier();
-
     if (!c.isDenseFfn[L] && !c.isMoe[L]) {
       gpu_.copy(st.streamsMid, 0, st.streams, 0, uint64_t(S) * H * 4ull);
       gpu_.barrier();
       continue;
     }
 
-    WrReadPush frp{st.streamsMid.address, lb.ffnWrRead.address, lb.ffnNorm.address, st.x.address,
-                   H, S, 1u, c.eps};
+    WrReadPush frp{st.streamsMid.address, lb.ffnWrRead.address, lb.ffnNorm.address, st.x.address, H, S, 1u, c.eps};
     gpu_.dispatch(st.pWrRead, frp, 1u, 1u, 1u);
     gpu_.barrier();
-
     if (c.isDenseFfn[L]) {
       rec_exl3_gemv(gpu_, st, lb.denseW1, st.x.address, st.denseH.address, 0u);
       gpu_.barrier();
@@ -633,19 +715,15 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       rec_exl3_gemv(gpu_, st, lb.sharedW1, st.x.address, st.denseH.address, 0u);
       gpu_.barrier();
       rec_exl3_relu2_gemv(gpu_, st, lb.sharedW2, st.denseH.address, st.uShared.address, c.relu2Clamp);
-
-      WrReadPush srp{st.streamsPre.address, lb.scWrRead.address, lb.scPreNorm.address, st.xSc.address,
-                     H, S, 1u, c.eps};
+      WrReadPush srp{st.streamsPre.address, lb.scWrRead.address, lb.scPreNorm.address, st.xSc.address, H, S, 1u, c.eps};
       gpu_.dispatch(st.pWrRead, srp, 1u, 1u, 1u);
       gpu_.barrier();
-
       MoeRouterPush rtp{st.xSc.address, lb.moeGate.address, lb.moeBias.address,
                         st.moeIdx.address, st.moeW.address, H, c.experts, c.topK,
                         biasInScore ? 1u : 0u, c.routeScale, 0u};
       gpu_.dispatch(st.pMoeRouter, rtp, 1u, 1u, 1u);
       rec_exl3_gemv(gpu_, st, lb.moeDown, st.xSc.address, st.moeLatIn.address, 0u);
       gpu_.barrier();
-
       const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
       MoeIndQuantPush q1p{st.moeLatIn.address, lb.moeDescW1.address, st.moeIdx.address, st.moeARec.address,
                           c.expertLatent, c.expertLatent, aStrW1, 1u, c.relu2Clamp, 0u};
@@ -653,10 +731,8 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       gpu_.barrier();
       MoeIndGemvPush g1p{lb.moeDescW1.address, st.moeARec.address, st.moeExpH.address, st.moeIdx.address,
                          c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
-      for (uint32_t b : {2u, 25u, 3u})
-        gpu_.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, c.topK, 1u);
+      for (uint32_t b : {2u, 25u, 3u}) gpu_.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, c.topK, 1u);
       gpu_.barrier();
-
       const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
       MoeIndQuantPush q2p{st.moeExpH.address, lb.moeDescW2.address, st.moeIdx.address, st.moeARec.address,
                           c.expertFf, c.expertFf, aStrW2, 0u, c.relu2Clamp, 0u};
@@ -664,15 +740,12 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       gpu_.barrier();
       MoeIndGemvPush g2p{lb.moeDescW2.address, st.moeARec.address, st.moeExpOut.address, st.moeIdx.address,
                          c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
-      for (uint32_t b : {2u, 25u, 3u})
-        gpu_.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, c.topK, 1u);
+      for (uint32_t b : {2u, 25u, 3u}) gpu_.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, c.topK, 1u);
       gpu_.barrier();
-
       MoeAccumPush acp{st.moeExpOut.address, st.moeW.address, lb.moeLatNorm.address,
                        st.moeLatOut.address, c.expertLatent, c.topK, 1u, c.eps};
       gpu_.dispatch(st.pMoeAccum, acp, 1u, 1u, 1u);
       gpu_.barrier();
-
       rec_exl3_gemv(gpu_, st, lb.moeUp, st.moeLatOut.address, st.uRouted.address, 0u);
       gpu_.barrier();
       VecAddPush va{st.uRouted.address, st.uShared.address, st.u.address, H, 0u};
@@ -686,10 +759,10 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
     gpu_.barrier();
   }
 
-  WrReadPush outRp{st.streams.address, st.wrReadout.address, st.finalNorm.address, st.x.address,
-                   H, S, 1u, c.eps};
+  WrReadPush outRp{st.streams.address, st.wrReadout.address, st.finalNorm.address, st.x.address, H, S, 1u, c.eps};
   gpu_.dispatch(st.pWrRead, outRp, 1u, 1u, 1u);
   gpu_.barrier();
+  if (st.mtp.loaded) gpu_.copy(st.x, 0, st.mtp.lastHid, 0, uint64_t(H) * 4ull);
   rec_exl3_gemv(gpu_, st, st.lmHead, st.x.address, st.logits.address, 0u, true);
   gpu_.submit_wait();
 
@@ -701,6 +774,175 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
 
 void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
   for (uint32_t tok : ids) (void)nemochonk_step(tok, -1);
+}
+
+void Model::nemochonk_verify_forward(const std::vector<uint32_t> &tokens,
+                                     std::vector<std::vector<float>> &outLogits) {
+  NcState &st = nc_state(this);
+  // Snapshot GDP recurrent + conv state (~24.5 MiB total) before advancing.
+  gpu_.begin();
+  for (auto &lb : st.layers) {
+    if (lb.gdpConvState.buffer) gpu_.copy(lb.gdpConvState, 0, lb.snapConv, 0, lb.gdpConvState.size);
+    if (lb.gdpRecState.buffer) gpu_.copy(lb.gdpRecState, 0, lb.snapRec, 0, lb.gdpRecState.size);
+  }
+  gpu_.submit_wait();
+  st.snapPos = pos_;
+  st.hasSnap = true;
+
+  outLogits.clear();
+  outLogits.reserve(tokens.size());
+  for (uint32_t tok : tokens) outLogits.push_back(nemochonk_step(tok, -1));
+}
+
+void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                                    const std::vector<float> &finalLogits) {
+  (void)finalLogits;
+  NcState &st = nc_state(this);
+  if (!st.hasSnap) return;
+  if (keep < tokens.size()) {
+    // Restore exact GDP state & pos_, replay ONLY the accepted prefix!
+    gpu_.begin();
+    for (auto &lb : st.layers) {
+      if (lb.gdpConvState.buffer) gpu_.copy(lb.snapConv, 0, lb.gdpConvState, 0, lb.gdpConvState.size);
+      if (lb.gdpRecState.buffer) gpu_.copy(lb.snapRec, 0, lb.gdpRecState, 0, lb.gdpRecState.size);
+    }
+    gpu_.submit_wait();
+    pos_ = st.snapPos;
+    for (uint32_t i = 0; i < keep; ++i) (void)nemochonk_step(tokens[i], -1);
+  }
+  st.hasSnap = false;
+}
+
+std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos) {
+  NcState &st = nc_state(this);
+  if (!st.mtp.loaded) throw sq::Error("nemochonk_mtp_draft requires MTP enabled");
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden, dsaKv = c.kvHeads * c.headDim;
+  auto &m = st.mtp;
+  if (mtpPos >= opt_.capacity) throw sq::Error("nemochonk MTP capacity exhausted");
+
+  std::vector<float> embRow(H);
+  if (!ck_.embed_exl3(token, embRow.data())) throw sq::Error("nemochonk embed_exl3 failed");
+  gpu_.upload(st.emb, 0, embRow.data(), uint64_t(H) * 4ull);
+
+  gpu_.begin();
+  // fc(cat(pre_fc_norm_embedding(emb), pre_fc_norm_hidden(lastHid)))
+  rec_rms_single(gpu_, st, st.emb.address, m.preEmbNorm, m.catBuf.address, H, c.eps);
+  rec_rms_single(gpu_, st, m.lastHid.address, m.preHidNorm, m.catBuf.address + uint64_t(H) * 4ull, H, c.eps);
+  gpu_.barrier();
+  rec_bf16_mv(gpu_, st, m.fc, m.catBuf.address, m.x.address, 2u * H, H);
+  gpu_.barrier();
+
+  // Single-stream DSA mixer
+  rec_rms_single(gpu_, st, m.x.address, m.attnNorm, m.xNorm.address, H, c.eps);
+  gpu_.barrier();
+  rec_bf16_mv(gpu_, st, m.q, m.xNorm.address, st.dsaQ.address, H, c.heads * c.headDim);
+  rec_bf16_mv(gpu_, st, m.k, m.xNorm.address, st.dsaK.address, H, dsaKv);
+  rec_bf16_mv(gpu_, st, m.v, m.xNorm.address, st.dsaV.address, H, dsaKv);
+  rec_f16_mv(gpu_, st, m.idxWk, m.xNorm.address, st.dsaIdxK.address, H, c.dsaDim);
+  gpu_.barrier();
+  if (st.kvQ4) {
+    DsaLnPush knp{st.dsaIdxK.address, m.idxKNormW.address, m.idxKNormB.address, st.dsaIdxK.address, c.dsaDim, c.dsaEps};
+    gpu_.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
+    gpu_.barrier();
+    DsaKvWrQ4Push kwp{st.dsaK.address, st.dsaV.address, st.dsaIdxK.address,
+                      m.kCache.address, m.vCache.address, m.idxKCache.address, mtpPos, c.headDim, c.dsaDim, 0u};
+    gpu_.dispatch(st.pDsaKvWrQ4, kwp, 1u, 1u, 1u);
+    gpu_.barrier();
+  } else {
+    gpu_.copy(st.dsaK, 0, m.kCache, uint64_t(mtpPos) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+    gpu_.copy(st.dsaV, 0, m.vCache, uint64_t(mtpPos) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+    DsaLnPush knp{st.dsaIdxK.address, m.idxKNormW.address, m.idxKNormB.address,
+                  m.idxKCache.address + uint64_t(mtpPos) * c.dsaDim * 4ull, c.dsaDim, c.dsaEps};
+    gpu_.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
+    gpu_.barrier();
+  }
+  const uint32_t kvLen = mtpPos + 1u;
+  const uint32_t useSparse = (kvLen > c.dsaTopK) ? 1u : 0u;
+  if (useSparse) {
+    DsaLnPush qnp{m.xNorm.address, m.idxQNormW.address, m.idxQNormB.address, st.dsaIdxX.address, H, c.dsaEps};
+    gpu_.dispatch(st.pDsaLn, qnp, 1u, 1u, 1u);
+    gpu_.barrier();
+    rec_f16_mv(gpu_, st, m.idxWq, st.dsaIdxX.address, st.dsaIdxQ.address, H, c.dsaHeads * c.dsaDim);
+    rec_f16_mv(gpu_, st, m.idxWp, m.xNorm.address, st.dsaIdxW.address, H, c.dsaHeads);
+    gpu_.barrier();
+    const float wScale = 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim));
+    DsaScorePush sp{st.dsaIdxQ.address, m.idxKCache.address, st.dsaIdxW.address, st.dsaScores.address,
+                    mtpPos, kvLen, c.dsaHeads, c.dsaDim, kvLen, wScale};
+    gpu_.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
+    gpu_.barrier();
+    DsaTopkPush tp{st.dsaScores.address, st.dsaSel.address, mtpPos, c.dsaTopK, kvLen, 0u};
+    gpu_.dispatch(st.pDsaTopk, tp, 1u, 1u, 1u);
+    gpu_.barrier();
+  }
+  DsaAttnPush ap{st.dsaQ.address, m.kCache.address, m.vCache.address, st.dsaSel.address, st.dsaO.address,
+                 c.heads, c.headDim, mtpPos, c.dsaTopK, useSparse, 1.0f / std::sqrt(float(c.headDim)), 0u};
+  gpu_.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+  gpu_.barrier();
+  rec_bf16_mv(gpu_, st, m.o, st.dsaO.address, st.u.address, c.heads * c.headDim, H);
+  gpu_.barrier();
+  gpu_.copy(m.x, 0, m.xPre, 0, uint64_t(H) * 4ull);
+  VecAddPush va0{m.x.address, st.u.address, m.x.address, H, 0u};
+  gpu_.dispatch(st.pVecAdd, va0, (H + 255u) / 256u, 1u, 1u);
+  gpu_.barrier();
+
+  // Single-stream Shortcut MoE (BF16 dense + 2-bit EXL3 experts!)
+  rec_rms_single(gpu_, st, m.x.address, m.ffnNorm, m.xNorm.address, H, c.eps);
+  rec_rms_single(gpu_, st, m.xPre.address, m.scPreNorm, st.xSc.address, H, c.eps);
+  gpu_.barrier();
+  rec_bf16_mv(gpu_, st, m.sharedW1, m.xNorm.address, st.denseH.address, H, c.expertFf);
+  gpu_.barrier();
+  Relu2Push r2{st.denseH.address, st.denseH.address, c.expertFf, c.relu2Clamp};
+  gpu_.dispatch(st.pRelu2, r2, (c.expertFf + 255u) / 256u, 1u, 1u);
+  gpu_.barrier();
+  rec_bf16_mv(gpu_, st, m.sharedW2, st.denseH.address, st.uShared.address, c.expertFf, H);
+
+  MoeRouterPush rtp{st.xSc.address, m.moeGate.address, m.moeBias.address,
+                    st.moeIdx.address, st.moeW.address, H, c.experts, c.topK,
+                    (c.routerBiasSpace == "score") ? 1u : 0u, c.routeScale, 0u};
+  gpu_.dispatch(st.pMoeRouterMtp, rtp, 1u, 1u, 1u);
+  rec_bf16_mv(gpu_, st, m.moeDown, st.xSc.address, st.moeLatIn.address, H, c.expertLatent);
+  gpu_.barrier();
+
+  const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
+  MoeIndQuantPush q1p{st.moeLatIn.address, m.descW1.address, st.moeIdx.address, st.moeARec.address,
+                      c.expertLatent, c.expertLatent, aStrW1, 1u, c.relu2Clamp, 0u};
+  gpu_.dispatch(st.pMoeIndQ0, q1p, c.topK, 1u, 1u);
+  gpu_.barrier();
+  MoeIndGemvPush g1p{m.descW1.address, st.moeARec.address, st.moeExpH.address, st.moeIdx.address,
+                     c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
+  for (uint32_t b : {2u, 25u, 3u}) gpu_.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, c.topK, 1u);
+  gpu_.barrier();
+  const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
+  MoeIndQuantPush q2p{st.moeExpH.address, m.descW2.address, st.moeIdx.address, st.moeARec.address,
+                      c.expertFf, c.expertFf, aStrW2, 0u, c.relu2Clamp, 0u};
+  gpu_.dispatch(st.pMoeIndQ1, q2p, c.topK, 1u, 1u);
+  gpu_.barrier();
+  MoeIndGemvPush g2p{m.descW2.address, st.moeARec.address, st.moeExpOut.address, st.moeIdx.address,
+                     c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
+  for (uint32_t b : {2u, 25u, 3u}) gpu_.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, c.topK, 1u);
+  gpu_.barrier();
+  MoeAccumPush acp{st.moeExpOut.address, st.moeW.address, m.moeLatNorm.address,
+                   st.moeLatOut.address, c.expertLatent, c.topK, 1u, c.eps};
+  gpu_.dispatch(st.pMoeAccum, acp, 1u, 1u, 1u);
+  gpu_.barrier();
+  rec_bf16_mv(gpu_, st, m.moeUp, st.moeLatOut.address, st.uRouted.address, c.expertLatent, H);
+  gpu_.barrier();
+  VecAddPush va1{st.uRouted.address, st.uShared.address, st.u.address, H, 0u};
+  gpu_.dispatch(st.pVecAdd, va1, (H + 255u) / 256u, 1u, 1u);
+  gpu_.barrier();
+  VecAddPush va2{m.x.address, st.u.address, m.x.address, H, 0u};
+  gpu_.dispatch(st.pVecAdd, va2, (H + 255u) / 256u, 1u, 1u);
+  gpu_.barrier();
+
+  rec_rms_single(gpu_, st, m.x.address, m.norm, m.xNorm.address, H, c.eps);
+  gpu_.barrier();
+  rec_exl3_gemv(gpu_, st, st.lmHead, m.xNorm.address, st.logits.address, 0u, true);
+  gpu_.submit_wait();
+
+  std::vector<float> logits(c.vocab);
+  gpu_.download(st.logits, 0, logits.data(), uint64_t(c.vocab) * 4ull);
+  return logits;
 }
 
 } // namespace eng

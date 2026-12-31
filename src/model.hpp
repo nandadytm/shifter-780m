@@ -139,6 +139,7 @@ public:
   void ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok);
   void verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                      const std::vector<float> &finalLogits, bool mtpHasFirst = true);
+  std::vector<float> nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos);
   // Debug: run one layer at position() on residual x (state as it stands).
   std::vector<float> layer_once(uint32_t layer, const std::vector<float> &x,
                                 std::vector<uint32_t> *experts = nullptr);
@@ -361,6 +362,8 @@ private:
   void nemochonk_reset();
   std::vector<float> nemochonk_step(uint32_t token, int stopAfter);
   void nemochonk_prefill(const std::vector<uint32_t> &ids);
+  void nemochonk_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
+  void nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);

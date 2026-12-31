@@ -6,6 +6,7 @@
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SINGLE_STREAM = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t streams, readLogit, normW, out_;
@@ -20,7 +21,9 @@ void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
 
-  if (tid < p.S) {
+  if (SINGLE_STREAM != 0u) {
+    if (tid == 0u) s_alpha[0] = 1.0;
+  } else if (tid < p.S) {
     s_alpha[tid] = sigmoid(bf16_at(p.readLogit, tid));
   }
   barrier();

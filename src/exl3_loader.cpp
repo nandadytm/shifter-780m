@@ -943,7 +943,6 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
   std::string embedShard;
   for (auto &[name, fn] : idx["weight_map"].items()) {
     if (name.rfind("model.vision_", 0) == 0 || name.rfind("model.multi_modal_", 0) == 0) continue;
-    if (name.rfind("mtp.", 0) == 0) continue; // loaded separately in Phase 4
     std::string fns = fn.get<std::string>();
     if (name == "model.language_model.embed_tokens.weight") embedShard = fns;
     shardFiles.insert(fns);
@@ -975,7 +974,6 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
     for (auto &[name, info] : hdr.items()) {
       if (name == "__metadata__") continue;
       if (name.rfind("model.vision_", 0) == 0 || name.rfind("model.multi_modal_", 0) == 0) continue;
-      if (name.rfind("mtp.", 0) == 0) continue;
       uint64_t o0 = info["data_offsets"][0], o1 = info["data_offsets"][1];
       StTensor t;
       t.data = dataBase + o0;
@@ -1157,6 +1155,46 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
       reg_exl3(hfP + "ffn.w1", shP + "dense_w1", k.sharedFf, H);
       reg_exl3(hfP + "ffn.w2", shP + "dense_w2", H, k.sharedFf);
     }
+  }
+
+  // 4. Optional s125 MTP head (mtp-s125-bf16-overlay.safetensors + indexer + 2-bit experts).
+  if (st.has("mtp.fc.weight") && st.has("mtp.layers.0.ffn.experts.0.w1.trellis")) {
+    const std::string mp = "mtp.layers.0.";
+    reg_raw("mtp.pre_fc_norm_embedding.weight", "nc.mtp.pre_emb_norm", "", Codec::BF16, H);
+    reg_raw("mtp.pre_fc_norm_hidden.weight", "nc.mtp.pre_hid_norm", "", Codec::BF16, H);
+    reg_raw("mtp.fc.weight", "nc.mtp.fc", "", Codec::BF16, H * 2u * H);
+    reg_raw("mtp.norm.weight", "nc.mtp.norm", "", Codec::BF16, H);
+    reg_raw(mp + "attention_norm.weight", "nc.mtp.attn_norm", "", Codec::BF16, H);
+    reg_raw(mp + "mixer.q_proj.weight", "nc.mtp.q", "", Codec::BF16, DSA_Q * H);
+    reg_raw(mp + "mixer.k_proj.weight", "nc.mtp.k", "", Codec::BF16, DSA_KV * H);
+    reg_raw(mp + "mixer.v_proj.weight", "nc.mtp.v", "", Codec::BF16, DSA_KV * H);
+    reg_raw(mp + "mixer.o_proj.weight", "nc.mtp.o", "", Codec::BF16, H * DSA_Q);
+    reg_raw(mp + "mixer.indexer_q_input_norm.weight", "nc.mtp.idx_qnorm_w", "", raw_codec(st.at(mp + "mixer.indexer_q_input_norm.weight").dtype), H);
+    reg_raw(mp + "mixer.indexer_q_input_norm.bias", "nc.mtp.idx_qnorm_b", "", raw_codec(st.at(mp + "mixer.indexer_q_input_norm.bias").dtype), H);
+    reg_raw(mp + "mixer.indexer_wq_b.weight", "nc.mtp.idx_wq", "", raw_codec(st.at(mp + "mixer.indexer_wq_b.weight").dtype), DSA_IDX_Q * H);
+    reg_raw(mp + "mixer.indexer_wk.weight", "nc.mtp.idx_wk", "", raw_codec(st.at(mp + "mixer.indexer_wk.weight").dtype), uint64_t(k.dsaDim) * H);
+    reg_raw(mp + "mixer.indexer_k_norm.weight", "nc.mtp.idx_knorm_w", "", raw_codec(st.at(mp + "mixer.indexer_k_norm.weight").dtype), k.dsaDim);
+    reg_raw(mp + "mixer.indexer_k_norm.bias", "nc.mtp.idx_knorm_b", "", raw_codec(st.at(mp + "mixer.indexer_k_norm.bias").dtype), k.dsaDim);
+    reg_raw(mp + "mixer.indexer_weights_proj.weight", "nc.mtp.idx_wp", "", raw_codec(st.at(mp + "mixer.indexer_weights_proj.weight").dtype), uint64_t(k.dsaHeads) * H);
+    reg_raw(mp + "ffn_norm.weight", "nc.mtp.ffn_norm", "", Codec::BF16, H);
+    reg_raw(mp + "ffn.shortcut_moe_pre_norm.weight", "nc.mtp.sc_pre_norm", "", Codec::BF16, H);
+    reg_raw(mp + "ffn.gate.weight", "nc.mtp.moe_gate", "", Codec::BF16, uint64_t(k.experts) * H);
+    reg_raw(mp + "ffn.router_biases", "nc.mtp.moe_bias", "", Codec::F32, k.experts);
+    reg_raw(mp + "ffn.routed_expert_down_proj.weight", "nc.mtp.moe_down", "", Codec::BF16, uint64_t(k.expertLatent) * H);
+    reg_raw(mp + "ffn.routed_expert_norm.weight", "nc.mtp.moe_lat_norm", "", Codec::BF16, k.expertLatent);
+    reg_raw(mp + "ffn.routed_expert_up_proj.weight", "nc.mtp.moe_up", "", Codec::BF16, H * uint64_t(k.expertLatent));
+    reg_raw(mp + "ffn.shared_w1.weight", "nc.mtp.shared_w1", "", Codec::BF16, uint64_t(k.expertFf) * H);
+    reg_raw(mp + "ffn.shared_w2.weight", "nc.mtp.shared_w2", "", Codec::BF16, H * uint64_t(k.expertFf));
+    ncMtpExperts_.resize(k.experts);
+    for (uint32_t e = 0; e < k.experts; ++e) {
+      const std::string ep = mp + "ffn.experts." + std::to_string(e) + ".";
+      const std::string sp = "nc.mtp.experts." + std::to_string(e) + ".";
+      ncMtpExperts_[e].w1 = sp + "w1";
+      ncMtpExperts_[e].w2 = sp + "w2";
+      ncMtpExperts_[e].w1Bits = reg_exl3(ep + "w1", ncMtpExperts_[e].w1, k.expertFf, k.expertLatent);
+      ncMtpExperts_[e].w2Bits = reg_exl3(ep + "w2", ncMtpExperts_[e].w2, k.expertLatent, k.expertFf);
+    }
+    hasMtp_ = true;
   }
 
   std::string bitSummary;

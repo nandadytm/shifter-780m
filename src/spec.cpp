@@ -230,6 +230,10 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
     glimmer_verify_forward(tokens, outLogits);
     return;
   }
+  if (isNemochonk_) {
+    nemochonk_verify_forward(tokens, outLogits);
+    return;
+  }
   if (!mtpEnabled_)
     throw sq::Error("verify_forward requires MTP enabled");
   if (isInkling_) {
@@ -301,6 +305,10 @@ void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits, bool mtpHasFirst) {
   if (isGlimmer_) {
     glimmer_verify_commit(tokens, keep, finalLogits);
+    return;
+  }
+  if (isNemochonk_) {
+    nemochonk_verify_commit(tokens, keep, finalLogits);
     return;
   }
   if (isInkling_) {
