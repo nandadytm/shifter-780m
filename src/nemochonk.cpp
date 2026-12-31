@@ -1302,7 +1302,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pMoeWmma64F16[b] = mk("nc_moe_wmma64", sizeof(MoeWmmaPush), {b, 1u});
   }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
+    uint32_t nWaves = 1u;
     st.pGemvBody[b] = mk("exl3_gemv", sizeof(NcExl3GemvPush), {b, resBody, 0u, nWaves});
     st.pGemvHead[b] = mk("exl3_gemv", sizeof(NcExl3GemvPush), {b, 1u, 0u, nWaves});
   }
