@@ -1,0 +1,115 @@
+#version 460
+// FP16 WMMA Lightning Indexer scorer for NemoChonk DSA prefill (10x faster than scalar!).
+// score[t, s] = sum_{h=0..idxH-1} max(0.0, dot(qIdx[t, h], kIdx[s])) * (wRaw[t, h] * weightScale)
+// Grid: ((kvLen + 63) / 64, (T + 15) / 16, 1), local_size_x = 128 (4 waves -> 16 queries x 64 keys!).
+// Fixed fast geometry: idxH = 4, idxD = 128, kIdx = FP16.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIdx, kIdx, wRaw, scores;
+  uint pos0, T, kvLen, idxH, idxD, scoreStride;
+  float weightScale;
+  uint pad_;
+} p;
+
+const uint KS = 66u; // 132 halfs = 66 uints (bank-conflict-free)
+shared uint ShQ[16u * KS];    // 4,224 B: Q_h[16 x 128] FP16
+shared uint ShK[64u * KS];    // 16,896 B: K[64 x 128] FP16
+shared float tmpF[4][256];    // 4,096 B: 16x16 FP32 staging per wave
+shared float accSc[4][256];   // 4,096 B: running weighted ReLU sum per wave
+shared float sW[16][4];       //   256 B: wRaw[t, h] * weightScale
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID; // 0..3 -> keys [k0 + sg*16 .. +15]
+  uint lane = gl_SubgroupInvocationID;
+  uint k0 = gl_WorkGroupID.x * 64u;
+  uint t0 = gl_WorkGroupID.y * 16u;
+  if (k0 >= p.kvLen || t0 >= p.T) return;
+  uint nt = min(16u, p.T - t0);
+  uint nk = min(64u, p.kvLen - k0);
+
+  // Early causal skip if ALL 64 keys are strictly in the future of ALL 16 queries
+  if (k0 > p.pos0 + t0 + nt - 1u) {
+    for (uint i = tid; i < nt * nk; i += 128u) {
+      uint r = i / nk, c = i - r * nk;
+      F32(p.scores + uint64_t(t0 + r) * uint64_t(p.scoreStride) * 4ul).v[k0 + c] = -1e30;
+    }
+    return;
+  }
+
+  // Zero running accumulators & load wRaw
+  [[unroll]] for (uint i = 0u; i < 8u; ++i) accSc[sg][lane + i * 32u] = 0.0;
+  if (tid < 64u) {
+    uint r = tid >> 2u, h = tid & 3u;
+    float w = 0.0;
+    if (r < nt && h < p.idxH) {
+      w = F32(p.wRaw + uint64_t(t0 + r) * uint64_t(p.idxH) * 4ul).v[h] * p.weightScale;
+    }
+    sW[r][h] = w;
+  }
+
+  // Load K[64 x 128] FP16 once into ShK (128 threads x 32 u32 pairs = 4096 uints = 64*64)
+  for (uint i = tid; i < 4096u; i += 128u) {
+    uint r = i >> 6u;     // 0..63
+    uint c2 = i & 63u;    // 0..63 (x2 = 0..126)
+    uint val = 0u;
+    if (r < nk) {
+      uint64_t kp = p.kIdx + uint64_t(k0 + r) * 128ul * 2ul;
+      val = U32(kp).v[c2];
+    }
+    ShK[r * KS + c2] = val;
+  }
+  barrier();
+
+  for (uint h = 0u; h < p.idxH; ++h) {
+    // Load Q_h[16 x 128] FP32 -> packed FP16 into ShQ
+    for (uint i = tid; i < 1024u; i += 128u) {
+      uint r = i >> 6u;  // 0..15
+      uint c2 = i & 63u; // 0..63
+      uint pk = 0u;
+      if (r < nt) {
+        uint64_t qp = p.qIdx + ((uint64_t(t0 + r) * uint64_t(p.idxH) + h) * 128ul) * 4ul;
+        pk = packHalf2x16(vec2(F32(qp).v[c2 * 2u], F32(qp).v[c2 * 2u + 1u]));
+      }
+      ShQ[r * KS + c2] = pk;
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    [[unroll]] for (uint kk = 0u; kk < 8u; ++kk) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, ShQ, kk * 8u, KS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, ShK, (sg * 16u) * KS + kk * 8u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+      c = coopMatMulAdd(a, b, c);
+    }
+    coopMatStore(c, tmpF[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+      uint idx = lane + i * 32u;
+      uint r = idx >> 4u;
+      float d = tmpF[sg][idx];
+      accSc[sg][idx] += max(0.0, d) * sW[r][h];
+    }
+    barrier();
+  }
+
+  // Write causal scores out
+  [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+    uint idx = lane + i * 32u;
+    uint r = idx >> 4u;
+    uint cc = idx & 15u;
+    uint gK = k0 + sg * 16u + cc;
+    if (r < nt && gK < p.kvLen) {
+      float outV = (gK <= p.pos0 + t0 + r) ? accSc[sg][idx] : -1e30;
+      F32(p.scores + uint64_t(t0 + r) * uint64_t(p.scoreStride) * 4ul).v[gK] = outV;
+    }
+  }
+}

@@ -1,10 +1,13 @@
 #version 460
-// NemoChonk NoPE Sparse Multi-Query Attention reading Q4_0 KV cache (7x smaller than FP32!).
+// NemoChonk NoPE Sparse Multi-Query Attention reading Q4_0 KV cache (zero-barrier Wave32!).
 // Uses exact common.glsl kvq4_decode layout: rowBytes = headDim / 2 + (headDim / 32) * 2.
-// Grid: (T, nh, 1), local_size_x = 128 (supports headDim <= 256).
+// Each lane owns 8 consecutive dims = 1 uint32 (8 Q4 nibbles) inside a single 32-dim block (1 FP16 scale).
+// Grid: (T, nh, 1), local_size_x = 32 (1 Wave32 per head, ZERO shared memory, ZERO barriers!).
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 32) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kCache, vCache, selIdx, out_;
@@ -13,40 +16,69 @@ layout(push_constant, scalar) uniform P {
   uint pad_;
 } p;
 
-shared float s_red[128];
+const float LOG2E = 1.4426950408889634;
 
-float wg_sum(float v, uint tid) {
-  s_red[tid] = v;
-  barrier();
-  for (uint off = 64u; off > 0u; off >>= 1u) {
-    if (tid < off) s_red[tid] += s_red[tid + off];
-    barrier();
+void process_key(uint ks, uint scaleOff, uint rowBytes, bool isAct, uint lane,
+                 float q0, float q1, float q2, float q3,
+                 float q4, float q5, float q6, float q7,
+                 inout float m, inout float l,
+                 inout float a0, inout float a1, inout float a2, inout float a3,
+                 inout float a4, inout float a5, inout float a6, inout float a7) {
+  float part = 0.0;
+  uint64_t kRow = p.kCache + uint64_t(ks) * uint64_t(rowBytes);
+  uint64_t vRow = p.vCache + uint64_t(ks) * uint64_t(rowBytes);
+  if (isAct) {
+    int kw = int(U32(kRow).v[lane]);
+    float ksc = float(F16(kRow + uint64_t(scaleOff)).v[lane >> 2u]) * (1.0 / 7.0);
+    float d = q0 * float(bitfieldExtract(kw, 0, 4))
+            + q1 * float(bitfieldExtract(kw, 4, 4))
+            + q2 * float(bitfieldExtract(kw, 8, 4))
+            + q3 * float(bitfieldExtract(kw, 12, 4))
+            + q4 * float(bitfieldExtract(kw, 16, 4))
+            + q5 * float(bitfieldExtract(kw, 20, 4))
+            + q6 * float(bitfieldExtract(kw, 24, 4))
+            + q7 * float(bitfieldExtract(kw, 28, 4));
+    part = d * ksc;
   }
-  float r = s_red[0];
-  barrier();
-  return r;
-}
+  float sc = subgroupAdd(part) * p.scale;
 
-float load_q4(uint64_t row, uint d, uint scaleOff) {
-  uint byteVal = uint(U8(row).v[d >> 1u]);
-  int c = int((byteVal >> ((d & 1u) * 4u)) & 0xFu);
-  if ((c & 8) != 0) c -= 16;
-  float s = float(F16(row + uint64_t(scaleOff)).v[d >> 5u]);
-  return float(c) * (s / 7.0);
+  float mNew = max(m, sc);
+  float alpha = (m <= -1e29) ? 0.0 : exp2((m - mNew) * LOG2E);
+  float beta = exp2((sc - mNew) * LOG2E);
+  l = l * alpha + beta;
+  if (isAct) {
+    int vw = int(U32(vRow).v[lane]);
+    float bv = beta * float(F16(vRow + uint64_t(scaleOff)).v[lane >> 2u]) * (1.0 / 7.0);
+    a0 = a0 * alpha + bv * float(bitfieldExtract(vw, 0, 4));
+    a1 = a1 * alpha + bv * float(bitfieldExtract(vw, 4, 4));
+    a2 = a2 * alpha + bv * float(bitfieldExtract(vw, 8, 4));
+    a3 = a3 * alpha + bv * float(bitfieldExtract(vw, 12, 4));
+    a4 = a4 * alpha + bv * float(bitfieldExtract(vw, 16, 4));
+    a5 = a5 * alpha + bv * float(bitfieldExtract(vw, 20, 4));
+    a6 = a6 * alpha + bv * float(bitfieldExtract(vw, 24, 4));
+    a7 = a7 * alpha + bv * float(bitfieldExtract(vw, 28, 4));
+  }
+  m = mNew;
 }
 
 void main() {
   uint t = gl_WorkGroupID.x;
   uint h = gl_WorkGroupID.y;
-  uint tid = gl_LocalInvocationID.x;
-  uint d0 = tid;
-  uint d1 = tid + 128u;
+  uint lane = gl_LocalInvocationID.x;
+  uint d0 = lane * 8u;
+  bool isAct = (d0 < p.headDim);
   uint scaleOff = p.headDim >> 1u;
   uint rowBytes = scaleOff + (p.headDim >> 5u) * 2u;
 
+  float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+  float q4 = 0.0, q5 = 0.0, q6 = 0.0, q7 = 0.0;
   uint64_t qBase = p.qIn + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
-  float q0 = (d0 < p.headDim) ? F32(qBase).v[d0] : 0.0;
-  float q1 = (d1 < p.headDim) ? F32(qBase).v[d1] : 0.0;
+  if (isAct) {
+    vec4 qa = F4(qBase).v[lane * 2u + 0u];
+    vec4 qb = F4(qBase).v[lane * 2u + 1u];
+    q0 = qa.x; q1 = qa.y; q2 = qa.z; q3 = qa.w;
+    q4 = qb.x; q5 = qb.y; q6 = qb.z; q7 = qb.w;
+  }
 
   uint nValid = p.pos0 + t + 1u;
   uint nIter = (p.useSparse != 0u) ? min(p.topK, nValid) : nValid;
@@ -54,30 +86,103 @@ void main() {
 
   float m = -1e30;
   float l = 0.0;
-  float acc0 = 0.0;
-  float acc1 = 0.0;
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
-  for (uint i = 0u; i < nIter; ++i) {
-    uint ks = (p.useSparse != 0u) ? U32(idxBase).v[i] : i;
-    uint64_t kRow = p.kCache + uint64_t(ks) * uint64_t(rowBytes);
-    uint64_t vRow = p.vCache + uint64_t(ks) * uint64_t(rowBytes);
+  uint i = 0u;
+  // Unrolled 4-key loop with software-pipelined K loads to hide DDR5 latency!
+  for (; i + 4u <= nIter; i += 4u) {
+    uint ks0 = (p.useSparse != 0u) ? U32(idxBase).v[i + 0u] : (i + 0u);
+    uint ks1 = (p.useSparse != 0u) ? U32(idxBase).v[i + 1u] : (i + 1u);
+    uint ks2 = (p.useSparse != 0u) ? U32(idxBase).v[i + 2u] : (i + 2u);
+    uint ks3 = (p.useSparse != 0u) ? U32(idxBase).v[i + 3u] : (i + 3u);
 
-    float part = 0.0;
-    if (d0 < p.headDim) part += q0 * load_q4(kRow, d0, scaleOff);
-    if (d1 < p.headDim) part += q1 * load_q4(kRow, d1, scaleOff);
-    float sc = wg_sum(part, tid) * p.scale;
+    float d0k = 0.0, d1k = 0.0, d2k = 0.0, d3k = 0.0;
+    int vw0 = 0, vw1 = 0, vw2 = 0, vw3 = 0;
+    float vs0 = 0.0, vs1 = 0.0, vs2 = 0.0, vs3 = 0.0;
+    if (isAct) {
+      uint scIdx = lane >> 2u;
+      uint64_t k0 = p.kCache + uint64_t(ks0) * uint64_t(rowBytes);
+      uint64_t k1 = p.kCache + uint64_t(ks1) * uint64_t(rowBytes);
+      uint64_t k2 = p.kCache + uint64_t(ks2) * uint64_t(rowBytes);
+      uint64_t k3 = p.kCache + uint64_t(ks3) * uint64_t(rowBytes);
+      int kw0 = int(U32(k0).v[lane]); float s0 = float(F16(k0 + uint64_t(scaleOff)).v[scIdx]);
+      int kw1 = int(U32(k1).v[lane]); float s1 = float(F16(k1 + uint64_t(scaleOff)).v[scIdx]);
+      int kw2 = int(U32(k2).v[lane]); float s2 = float(F16(k2 + uint64_t(scaleOff)).v[scIdx]);
+      int kw3 = int(U32(k3).v[lane]); float s3 = float(F16(k3 + uint64_t(scaleOff)).v[scIdx]);
 
-    float mNew = max(m, sc);
-    float alpha = (m <= -1e29) ? 0.0 : exp(m - mNew);
-    float beta = exp(sc - mNew);
-    l = l * alpha + beta;
-    if (d0 < p.headDim) acc0 = acc0 * alpha + beta * load_q4(vRow, d0, scaleOff);
-    if (d1 < p.headDim) acc1 = acc1 * alpha + beta * load_q4(vRow, d1, scaleOff);
+      uint64_t v0 = p.vCache + uint64_t(ks0) * uint64_t(rowBytes);
+      uint64_t v1 = p.vCache + uint64_t(ks1) * uint64_t(rowBytes);
+      uint64_t v2 = p.vCache + uint64_t(ks2) * uint64_t(rowBytes);
+      uint64_t v3 = p.vCache + uint64_t(ks3) * uint64_t(rowBytes);
+      vw0 = int(U32(v0).v[lane]); vs0 = float(F16(v0 + uint64_t(scaleOff)).v[scIdx]) * (1.0 / 7.0);
+      vw1 = int(U32(v1).v[lane]); vs1 = float(F16(v1 + uint64_t(scaleOff)).v[scIdx]) * (1.0 / 7.0);
+      vw2 = int(U32(v2).v[lane]); vs2 = float(F16(v2 + uint64_t(scaleOff)).v[scIdx]) * (1.0 / 7.0);
+      vw3 = int(U32(v3).v[lane]); vs3 = float(F16(v3 + uint64_t(scaleOff)).v[scIdx]) * (1.0 / 7.0);
+
+      d0k = (q0 * float(bitfieldExtract(kw0, 0, 4)) + q1 * float(bitfieldExtract(kw0, 4, 4))
+           + q2 * float(bitfieldExtract(kw0, 8, 4)) + q3 * float(bitfieldExtract(kw0, 12, 4))
+           + q4 * float(bitfieldExtract(kw0, 16, 4)) + q5 * float(bitfieldExtract(kw0, 20, 4))
+           + q6 * float(bitfieldExtract(kw0, 24, 4)) + q7 * float(bitfieldExtract(kw0, 28, 4))) * (s0 * (1.0 / 7.0));
+      d1k = (q0 * float(bitfieldExtract(kw1, 0, 4)) + q1 * float(bitfieldExtract(kw1, 4, 4))
+           + q2 * float(bitfieldExtract(kw1, 8, 4)) + q3 * float(bitfieldExtract(kw1, 12, 4))
+           + q4 * float(bitfieldExtract(kw1, 16, 4)) + q5 * float(bitfieldExtract(kw1, 20, 4))
+           + q6 * float(bitfieldExtract(kw1, 24, 4)) + q7 * float(bitfieldExtract(kw1, 28, 4))) * (s1 * (1.0 / 7.0));
+      d2k = (q0 * float(bitfieldExtract(kw2, 0, 4)) + q1 * float(bitfieldExtract(kw2, 4, 4))
+           + q2 * float(bitfieldExtract(kw2, 8, 4)) + q3 * float(bitfieldExtract(kw2, 12, 4))
+           + q4 * float(bitfieldExtract(kw2, 16, 4)) + q5 * float(bitfieldExtract(kw2, 20, 4))
+           + q6 * float(bitfieldExtract(kw2, 24, 4)) + q7 * float(bitfieldExtract(kw2, 28, 4))) * (s2 * (1.0 / 7.0));
+      d3k = (q0 * float(bitfieldExtract(kw3, 0, 4)) + q1 * float(bitfieldExtract(kw3, 4, 4))
+           + q2 * float(bitfieldExtract(kw3, 8, 4)) + q3 * float(bitfieldExtract(kw3, 12, 4))
+           + q4 * float(bitfieldExtract(kw3, 16, 4)) + q5 * float(bitfieldExtract(kw3, 20, 4))
+           + q6 * float(bitfieldExtract(kw3, 24, 4)) + q7 * float(bitfieldExtract(kw3, 28, 4))) * (s3 * (1.0 / 7.0));
+    }
+
+    float r0 = subgroupAdd(d0k) * p.scale;
+    float r1 = subgroupAdd(d1k) * p.scale;
+    float r2 = subgroupAdd(d2k) * p.scale;
+    float r3 = subgroupAdd(d3k) * p.scale;
+
+    float mNew = max(m, max(max(r0, r1), max(r2, r3)));
+    float alpha = (m <= -1e29) ? 0.0 : exp2((m - mNew) * LOG2E);
+    float b0 = exp2((r0 - mNew) * LOG2E);
+    float b1 = exp2((r1 - mNew) * LOG2E);
+    float b2 = exp2((r2 - mNew) * LOG2E);
+    float b3 = exp2((r3 - mNew) * LOG2E);
+    l = l * alpha + (b0 + b1 + b2 + b3);
+    if (isAct) {
+      float bv0 = b0 * vs0, bv1 = b1 * vs1, bv2 = b2 * vs2, bv3 = b3 * vs3;
+      a0 = a0 * alpha + bv0 * float(bitfieldExtract(vw0, 0, 4)) + bv1 * float(bitfieldExtract(vw1, 0, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 0, 4)) + bv3 * float(bitfieldExtract(vw3, 0, 4));
+      a1 = a1 * alpha + bv0 * float(bitfieldExtract(vw0, 4, 4)) + bv1 * float(bitfieldExtract(vw1, 4, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 4, 4)) + bv3 * float(bitfieldExtract(vw3, 4, 4));
+      a2 = a2 * alpha + bv0 * float(bitfieldExtract(vw0, 8, 4)) + bv1 * float(bitfieldExtract(vw1, 8, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 8, 4)) + bv3 * float(bitfieldExtract(vw3, 8, 4));
+      a3 = a3 * alpha + bv0 * float(bitfieldExtract(vw0, 12, 4)) + bv1 * float(bitfieldExtract(vw1, 12, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 12, 4)) + bv3 * float(bitfieldExtract(vw3, 12, 4));
+      a4 = a4 * alpha + bv0 * float(bitfieldExtract(vw0, 16, 4)) + bv1 * float(bitfieldExtract(vw1, 16, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 16, 4)) + bv3 * float(bitfieldExtract(vw3, 16, 4));
+      a5 = a5 * alpha + bv0 * float(bitfieldExtract(vw0, 20, 4)) + bv1 * float(bitfieldExtract(vw1, 20, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 20, 4)) + bv3 * float(bitfieldExtract(vw3, 20, 4));
+      a6 = a6 * alpha + bv0 * float(bitfieldExtract(vw0, 24, 4)) + bv1 * float(bitfieldExtract(vw1, 24, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 24, 4)) + bv3 * float(bitfieldExtract(vw3, 24, 4));
+      a7 = a7 * alpha + bv0 * float(bitfieldExtract(vw0, 28, 4)) + bv1 * float(bitfieldExtract(vw1, 28, 4))
+                      + bv2 * float(bitfieldExtract(vw2, 28, 4)) + bv3 * float(bitfieldExtract(vw3, 28, 4));
+    }
     m = mNew;
   }
 
-  float invL = (l > 0.0) ? (1.0 / l) : 0.0;
-  uint64_t oBase = p.out_ + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
-  if (d0 < p.headDim) F32(oBase).v[d0] = acc0 * invL;
-  if (d1 < p.headDim) F32(oBase).v[d1] = acc1 * invL;
+  for (; i < nIter; ++i) {
+    uint ks = (p.useSparse != 0u) ? U32(idxBase).v[i] : i;
+    process_key(ks, scaleOff, rowBytes, isAct, lane,
+                q0, q1, q2, q3, q4, q5, q6, q7,
+                m, l, a0, a1, a2, a3, a4, a5, a6, a7);
+  }
+
+  if (isAct) {
+    float invL = (l > 0.0) ? (1.0 / l) : 0.0;
+    uint64_t oBase = p.out_ + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
+    F4(oBase).v[lane * 2u + 0u] = vec4(a0, a1, a2, a3) * invL;
+    F4(oBase).v[lane * 2u + 1u] = vec4(a4, a5, a6, a7) * invL;
+  }
 }

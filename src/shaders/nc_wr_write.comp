@@ -1,9 +1,5 @@
 #version 460
-// NemoChonk 3-stream Wide Residual writer.
-//   gamma[s] = 1.0 - max_forget * sigmoid(-retention_logit[s])
-//   w[s]     = 2.0 * sigmoid(write_logit[s])
-//   out[t, s, d] = gamma[s] * streams[t, s, d] + w[s] * upd[t, d]
-// Grid: ((T * S * D + 255) / 256, 1, 1), local_size_x = 256.
+// NemoChonk 3-stream Wide Residual writer (coalesced fast 1D path + F4 when D%4==0).
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
@@ -22,10 +18,7 @@ void main() {
   uint ts = idx / p.D;
   uint s = ts % p.S;
   uint t = ts / p.S;
-
   float w = 2.0 * sigmoid(bf16_at(p.writeLogit, s));
   float gamma = 1.0 - p.maxForget * sigmoid(-bf16_at(p.retLogit, s));
-  float x = F32(p.streams).v[idx];
-  float u = F32(p.upd).v[t * p.D + d];
-  F32(p.out_).v[idx] = gamma * x + w * u;
+  F32(p.out_).v[idx] = gamma * F32(p.streams).v[idx] + w * F32(p.upd).v[t * p.D + d];
 }

@@ -1,0 +1,114 @@
+#version 460
+// MQA-16 Fused Q4_0 Sparse Attention for NemoChonk Prefill (nh=16 query heads share 1 KV head!).
+// Loads K[ks], V[ks] ONCE per 16-key tile into LDS, cutting DRAM/L2 traffic & nibble unpacks by 16x!
+// Grid: (T, 1, 1), local_size_x = 512 (16 Wave32s = 1 head per wave, headDim = 256!).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 512) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIn, kCache, vCache, selIdx, out_;
+  uint nh, headDim, pos0, topK, useSparse;
+  float scale;
+  uint pad_;
+} p;
+
+const uint TK = 16u;
+const float LOG2E = 1.4426950408889634;
+
+shared int   s_kW[TK][32];   // 2,048 B: 16 keys x 32 uint32 (256 nibbles)
+shared float s_kS[TK][8];    //   512 B: 16 keys x 8 scales (/7.0 pre-applied)
+shared int   s_vW[TK][32];   // 2,048 B
+shared float s_vS[TK][8];    //   512 B
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_SubgroupID;             // 0..15 (1 head per Wave32)
+  uint lane = gl_SubgroupInvocationID; // 0..31 (8 dims per lane)
+  uint scaleOff = p.headDim >> 1u;
+  uint rowBytes = scaleOff + (p.headDim >> 5u) * 2u;
+  uint scIdx = lane >> 2u;
+
+  float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+  float q4 = 0.0, q5 = 0.0, q6 = 0.0, q7 = 0.0;
+  if (h < p.nh) {
+    uint64_t qBase = p.qIn + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
+    vec4 qa = F4(qBase).v[lane * 2u + 0u];
+    vec4 qb = F4(qBase).v[lane * 2u + 1u];
+    q0 = qa.x; q1 = qa.y; q2 = qa.z; q3 = qa.w;
+    q4 = qb.x; q5 = qb.y; q6 = qb.z; q7 = qb.w;
+  }
+
+  uint nValid = p.pos0 + t + 1u;
+  uint nIter = (p.useSparse != 0u) ? min(p.topK, nValid) : nValid;
+  uint64_t idxBase = p.selIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
+
+  float m = -1e30, l = 0.0;
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+  // Cooperative load mapping: 512 threads = 16 keys x 32 lanes!
+  uint ldKey = h;    // 0..15
+  uint ldLane = lane; // 0..31
+
+  for (uint base = 0u; base < nIter; base += TK) {
+    uint cnt = min(TK, nIter - base);
+    if (ldKey < cnt) {
+      uint ks = (p.useSparse != 0u) ? U32(idxBase).v[base + ldKey] : (base + ldKey);
+      uint64_t kRow = p.kCache + uint64_t(ks) * uint64_t(rowBytes);
+      uint64_t vRow = p.vCache + uint64_t(ks) * uint64_t(rowBytes);
+      s_kW[ldKey][ldLane] = int(U32(kRow).v[ldLane]);
+      s_vW[ldKey][ldLane] = int(U32(vRow).v[ldLane]);
+      if (ldLane < 8u) {
+        s_kS[ldKey][ldLane] = float(F16(kRow + uint64_t(scaleOff)).v[ldLane]) * (1.0 / 7.0);
+        s_vS[ldKey][ldLane] = float(F16(vRow + uint64_t(scaleOff)).v[ldLane]) * (1.0 / 7.0);
+      }
+    }
+    barrier();
+
+    if (h < p.nh) {
+      float scs[TK];
+      float mTile = m;
+      for (uint k = 0u; k < cnt; ++k) {
+        int kw = s_kW[k][lane];
+        float d = (q0 * float(bitfieldExtract(kw, 0, 4)) + q1 * float(bitfieldExtract(kw, 4, 4))
+                 + q2 * float(bitfieldExtract(kw, 8, 4)) + q3 * float(bitfieldExtract(kw, 12, 4))
+                 + q4 * float(bitfieldExtract(kw, 16, 4)) + q5 * float(bitfieldExtract(kw, 20, 4))
+                 + q6 * float(bitfieldExtract(kw, 24, 4)) + q7 * float(bitfieldExtract(kw, 28, 4))) * s_kS[k][scIdx];
+        float sc = subgroupAdd(d) * p.scale;
+        scs[k] = sc;
+        mTile = max(mTile, sc);
+      }
+      float alpha = (m <= -1e29) ? 0.0 : exp2((m - mTile) * LOG2E);
+      l *= alpha;
+      a0 *= alpha; a1 *= alpha; a2 *= alpha; a3 *= alpha;
+      a4 *= alpha; a5 *= alpha; a6 *= alpha; a7 *= alpha;
+      for (uint k = 0u; k < cnt; ++k) {
+        float w = exp2((scs[k] - mTile) * LOG2E);
+        l += w;
+        float bv = w * s_vS[k][scIdx];
+        int vw = s_vW[k][lane];
+        a0 += bv * float(bitfieldExtract(vw, 0, 4));
+        a1 += bv * float(bitfieldExtract(vw, 4, 4));
+        a2 += bv * float(bitfieldExtract(vw, 8, 4));
+        a3 += bv * float(bitfieldExtract(vw, 12, 4));
+        a4 += bv * float(bitfieldExtract(vw, 16, 4));
+        a5 += bv * float(bitfieldExtract(vw, 20, 4));
+        a6 += bv * float(bitfieldExtract(vw, 24, 4));
+        a7 += bv * float(bitfieldExtract(vw, 28, 4));
+      }
+      m = mTile;
+    }
+    barrier();
+  }
+
+  if (h < p.nh) {
+    float invL = (l > 0.0) ? (1.0 / l) : 0.0;
+    uint64_t oBase = p.out_ + (uint64_t(t) * uint64_t(p.nh) + uint64_t(h)) * uint64_t(p.headDim) * 4ul;
+    F4(oBase).v[lane * 2u + 0u] = vec4(a0, a1, a2, a3) * invL;
+    F4(oBase).v[lane * 2u + 1u] = vec4(a4, a5, a6, a7) * invL;
+  }
+}

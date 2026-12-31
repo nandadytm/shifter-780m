@@ -5,6 +5,7 @@
 #include "model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -144,6 +145,36 @@ struct Relu2Push {
   uint32_t n;
   float clampScale;
 };
+struct DsaScoreBPush {
+  uint64_t qIdx, kIdx, wRaw, scores;
+  uint32_t pos0, T, kvLen, idxH, idxD, scoreStride;
+  float weightScale;
+  uint32_t pad_;
+};
+struct F16GemmPush {
+  uint64_t x, w, y;
+  uint32_t T, K, N, yStride;
+};
+struct Gemm256Push {
+  uint64_t trellis, a_rec, svh, y;
+  uint32_t K, N, T, aStrideB, yStride, yColOff;
+};
+struct alignas(16) NcMoeTile {
+  uint32_t expert, pairStart, count, pad_;
+};
+struct MoeWmmaPush {
+  uint64_t desc, tiles, a_rec, y;
+  uint32_t K, N, aStrideB, yStride, tileOff, pad_;
+};
+struct MoeIndQuantGPush {
+  uint64_t x, desc, sel, tokMap, out_;
+  uint32_t K, xStride, outStride;
+  float clampScale;
+};
+struct MoeScatterPush {
+  uint64_t src, dstSlot, out_;
+  uint32_t D, pad_;
+};
 
 struct NcExl3Buf {
   vk::Buffer trellis, suh, svh;
@@ -172,6 +203,7 @@ struct NcLayerBuf {
   vk::Buffer expertArena;
   std::vector<NcExpertBuf> experts;
   vk::Buffer moeDescW1, moeDescW2;
+  std::vector<uint32_t> expertBitsW1, expertBitsW2;
 };
 
 struct NcMtpBuf {
@@ -207,7 +239,7 @@ struct NcState {
   uint32_t aRecSlotStride = 0;
   // Pipelines
   vk::Pipeline pWrRead, pWrWrite, pRmsSingle, pRelu2;
-  vk::Pipeline pGdpConv, pGdpRec, pGdpGn;
+  vk::Pipeline pGdpConv, pGdpConvSt, pGdpRec, pGdpGn;
   vk::Pipeline pDsaLn, pDsaKvWrQ4, pDsaScore, pDsaTopk, pDsaAttn;
   vk::Pipeline pMoeRouter, pMoeRouterMtp, pRouterLg, pRouterLgMtp, pRouterTk, pMoeAccum, pMoeIndQ0, pMoeIndQ1;
   std::map<uint32_t, vk::Pipeline> pMoeIndG;
@@ -217,6 +249,37 @@ struct NcState {
   std::map<uint32_t, vk::Pipeline> pSqQuant;
   vk::Pipeline pSqGemv, pSqGemvB;
   std::map<uint32_t, vk::Pipeline> pGemvB;
+  // WMMA Prefill pipelines
+  vk::Pipeline pQuantPf0, pQuantPfRelu2, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
+  vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter;
+  std::map<uint32_t, vk::Pipeline> pGemm256, pMoeWmma, pMoeWmmaF16, pMoeWmma64, pMoeWmma64F16;
+  // Lazy prefill scratch (allocated only when ids.size() >= 16)
+  struct PrefillBuf {
+    bool ready = false;
+    uint32_t maxT = 0, maxCap = 0;
+    static constexpr uint32_t DSA_SUB = 128u;
+    static constexpr uint32_t MAX_PAIRS = 8192u;
+    vk::Buffer str, strPre, strMid, x, xSc, u, uSh;
+    vk::Buffer qkv, qkvC, aIn, bIn, zIn, gdpO;
+    vk::Buffer dsaQ, dsaK, dsaV, dsaO, dsaIdxQ, dsaIdxK, dsaIdxW, dsaScores, dsaSel;
+    vk::Buffer denseH, aRec;
+    vk::Buffer moeLogits, moeIdx, moeW, moeLatIn, moeLatOut;
+    vk::Buffer moeExpH, moeARec, moeExpOut, moeSlotOut;
+    vk::Buffer pairExp, pairTok, pairDst, tilesW1, tilesW2;
+    void free_all(vk::Gpu &g) {
+      if (!ready) return;
+      g.free(str); g.free(strPre); g.free(strMid);
+      g.free(x); g.free(xSc); g.free(u); g.free(uSh);
+      g.free(qkv); g.free(qkvC); g.free(aIn); g.free(bIn); g.free(zIn); g.free(gdpO);
+      g.free(dsaQ); g.free(dsaK); g.free(dsaV); g.free(dsaO);
+      g.free(dsaIdxQ); g.free(dsaIdxK); g.free(dsaIdxW); g.free(dsaScores); g.free(dsaSel);
+      g.free(denseH); g.free(aRec);
+      g.free(moeLogits); g.free(moeIdx); g.free(moeW); g.free(moeLatIn); g.free(moeLatOut);
+      g.free(moeExpH); g.free(moeARec); g.free(moeExpOut); g.free(moeSlotOut);
+      g.free(pairExp); g.free(pairTok); g.free(pairDst); g.free(tilesW1); g.free(tilesW2);
+      ready = false;
+    }
+  } pf;
   vk::Buffer bEmb, bStr, bStrPre, bStrMid, bX, bXSc, bU, bUSh, bURt;
   vk::Buffer bQkv, bQkvC, bAIn, bBIn, bZIn, bGdpO;
   vk::Buffer bDsaQ, bDsaK, bDsaV, bDsaO, bDenseH, bMoeLatIn, bMoeLatOut;
@@ -268,6 +331,7 @@ struct NcState {
                     &aRec, &moeARec, &logits, &bEmb, &bStr, &bStrPre, &bStrMid, &bX, &bXSc, &bU, &bUSh, &bURt, &bQkv, &bQkvC, &bAIn, &bBIn, &bZIn, &bGdpO, &bDsaQ, &bDsaK, &bDsaV, &bDsaO, &bDenseH, &bMoeLatIn, &bMoeLatOut, &bARec, &bLogits, &bLastHidAll}) {
       g.free(*b);
     }
+    pf.free_all(g);
     ready = false;
   }
 };
@@ -713,6 +777,420 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
   }
   pos += T;
 }
+
+void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, uint32_t cap) {
+  auto &pf = st.pf;
+  if (pf.ready && pf.maxT >= maxT && pf.maxCap >= cap) return;
+  pf.free_all(g);
+  const uint64_t T = maxT;
+  const uint32_t H = c.hidden, S = c.wideStreams;
+  const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
+  const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
+  const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
+  const uint32_t dO = c.gdpHeads * c.gdpVDim;
+  const uint32_t dTot = dQ + dK + dV;
+  const uint32_t dsaQ = c.heads * c.headDim;
+  const uint32_t dsaKv = c.kvHeads * c.headDim;
+  const uint32_t maxFf = std::max({c.sharedFf, c.expertFf, 1u});
+  const uint32_t maxLat = std::max(c.expertLatent, 1u);
+  const uint32_t maxK = std::max({H, dO, dsaQ, maxFf, maxLat});
+  const uint32_t maxTopK = std::max(c.topK, 1u);
+  const uint32_t P = NcState::PrefillBuf::MAX_PAIRS;
+
+  pf.str = g.alloc(T * S * H * 4ull, "pf_str");
+  pf.strPre = g.alloc(T * S * H * 4ull, "pf_strp");
+  pf.strMid = g.alloc(T * S * H * 4ull, "pf_strm");
+  pf.x = g.alloc(T * H * 4ull, "pf_x");
+  pf.xSc = g.alloc(T * H * 4ull, "pf_xsc");
+  pf.u = g.alloc(T * H * 4ull, "pf_u");
+  pf.uSh = g.alloc(T * H * 4ull, "pf_ush");
+  pf.qkv = g.alloc(T * std::max(dTot, 1u) * 4ull, "pf_qkv");
+  pf.qkvC = g.alloc(T * std::max(dTot, 1u) * 4ull, "pf_qkvc");
+  pf.aIn = g.alloc(T * std::max(c.gdpHeads, 1u) * 4ull, "pf_ain");
+  pf.bIn = g.alloc(T * std::max(c.gdpHeads * c.gdpHouseholder, 1u) * 4ull, "pf_bin");
+  pf.zIn = g.alloc(T * std::max(dO, 1u) * 4ull, "pf_zin");
+  pf.gdpO = g.alloc(T * std::max(dO, 1u) * 4ull, "pf_gdpo");
+  pf.dsaQ = g.alloc(T * std::max(dsaQ, 1u) * 4ull, "pf_dsaq");
+  pf.dsaK = g.alloc(T * std::max(dsaKv, 1u) * 4ull, "pf_dsak");
+  pf.dsaV = g.alloc(T * std::max(dsaKv, 1u) * 4ull, "pf_dsav");
+  pf.dsaO = g.alloc(T * std::max(dsaQ, 1u) * 4ull, "pf_dsao");
+  pf.dsaIdxQ = g.alloc(T * std::max(c.dsaHeads * c.dsaDim, 1u) * 4ull, "pf_dsaiq");
+  pf.dsaIdxK = g.alloc(T * std::max(c.dsaDim, 1u) * 4ull, "pf_dsaik");
+  pf.dsaIdxW = g.alloc(T * std::max(c.dsaHeads, 1u) * 4ull, "pf_dsaiw");
+  pf.dsaScores = g.alloc(uint64_t(NcState::PrefillBuf::DSA_SUB) * std::max(cap, 1u) * 4ull, "pf_dsasc");
+  pf.dsaSel = g.alloc(uint64_t(NcState::PrefillBuf::DSA_SUB) * std::max(c.dsaTopK, 1u) * 4ull, "pf_dsasel");
+  pf.denseH = g.alloc(T * maxFf * 4ull, "pf_dh");
+  pf.aRec = g.alloc(T * rec_stride_b(maxK, false) + 64ull, "pf_arec");
+  pf.moeLogits = g.alloc(T * std::max(c.experts, 1u) * 4ull, "pf_mlg");
+  pf.moeIdx = g.alloc(T * maxTopK * 4ull, "pf_midx");
+  pf.moeW = g.alloc(T * maxTopK * 4ull, "pf_mw");
+  pf.moeLatIn = g.alloc(T * maxLat * 4ull, "pf_mli");
+  pf.moeLatOut = g.alloc(T * maxLat * 4ull, "pf_mlo");
+  pf.moeExpH = g.alloc(uint64_t(P) * std::max(c.expertFf, 1u) * 2ull, "pf_meh");
+  pf.moeARec = g.alloc(uint64_t(P) * rec_stride_b(std::max(c.expertFf, maxLat), false) + 64ull, "pf_marec");
+  pf.moeExpOut = g.alloc(uint64_t(P) * maxLat * 4ull, "pf_meo");
+  pf.moeSlotOut = g.alloc(T * maxTopK * maxLat * 4ull, "pf_mso");
+  pf.pairExp = g.alloc(uint64_t(P) * 4ull, "pf_pexp");
+  pf.pairTok = g.alloc(uint64_t(P) * 4ull, "pf_ptok");
+  pf.pairDst = g.alloc(uint64_t(P) * 4ull, "pf_pdst");
+  pf.tilesW1 = g.alloc(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw1");
+  pf.tilesW2 = g.alloc(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw2");
+  pf.maxT = maxT;
+  pf.maxCap = cap;
+  pf.ready = true;
+}
+
+void pf_exl3_gemm(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
+                  uint64_t outAddr, uint32_t yStride, uint32_t yColOff, uint32_t T) {
+  const uint32_t aStr = rec_stride_b(w.K, false);
+  NcQuantPush qp{inAddr, w.suh.address, st.pf.aRec.address, w.K, w.K, aStr, 0u};
+  g.dispatch(st.pQuantPf0, qp, T, 1u, 1u);
+  g.barrier();
+  Gemm256Push gp{w.trellis.address, st.pf.aRec.address, w.svh.address, outAddr,
+                 w.K, w.N, T, aStr, yStride, yColOff};
+  g.dispatch(st.pGemm256.at(w.bits), gp, w.N / 128u, (T + 255u) / 256u, 1u);
+  g.barrier();
+}
+
+void pf_exl3_relu2_gemm(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
+                        uint64_t outAddr, uint32_t yStride, uint32_t yColOff, uint32_t T, float clampScale) {
+  const uint32_t aStr = rec_stride_b(w.K, false);
+  QuantRelu2Push qp{inAddr, w.suh.address, st.pf.aRec.address, w.K, w.K, aStr, clampScale};
+  g.dispatch(st.pQuantPfRelu2, qp, T, 1u, 1u);
+  g.barrier();
+  Gemm256Push gp{w.trellis.address, st.pf.aRec.address, w.svh.address, outAddr,
+                 w.K, w.N, T, aStr, yStride, yColOff};
+  g.dispatch(st.pGemm256.at(w.bits), gp, w.N / 128u, (T + 255u) / 256u, 1u);
+  g.barrier();
+}
+
+void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &pos,
+                          uint32_t cap, const uint32_t *tokens, uint32_t T,
+                          std::vector<float> *lastLogitsOut) {
+  const auto &c = ck.config();
+  const uint32_t H = c.hidden, S = c.wideStreams;
+  const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
+  const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
+  const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
+  const uint32_t dO = c.gdpHeads * c.gdpVDim;
+  const uint32_t dTot = dQ + dK + dV;
+  const uint32_t dsaQ = c.heads * c.headDim;
+  const uint32_t dsaKv = c.kvHeads * c.headDim;
+  const bool biasInScore = (c.routerBiasSpace == "score");
+  const bool prof = env_flag("ENGINE_NC_PROFILE", false);
+  double tWr = 0, tGdp = 0, tGdpRec = 0, tDsa = 0, tDense = 0, tRouter = 0, tMoeGrp = 0, tMoeUp = 0;
+  double tDsaLin = 0, tDsaSc = 0, tDsaTk = 0, tDsaAt = 0;
+  double tMoeQ1 = 0, tMoeW1 = 0, tMoeQ2 = 0, tMoeW2 = 0, tMoeSc = 0, tMoeHost = 0;
+  auto now = []() { return std::chrono::steady_clock::now(); };
+  auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+
+  auto &pf = st.pf;
+  std::vector<float> embRow(H), embStr(size_t(T) * S * H);
+  for (uint32_t t = 0; t < T; ++t) {
+    if (!ck.embed_exl3(tokens[t], embRow.data()))
+      throw sq::Error("nemochonk prefill embed_exl3 failed");
+    for (uint32_t s = 0; s < S; ++s)
+      std::memcpy(embStr.data() + (size_t(t) * S + s) * H, embRow.data(), size_t(H) * 4ull);
+  }
+  g.upload(pf.str, 0, embStr.data(), embStr.size() * 4ull);
+
+  std::vector<uint32_t> moeIdxHost(size_t(T) * c.topK);
+  std::vector<std::vector<uint32_t>> buckets(c.experts);
+  std::vector<uint32_t> pExp, pTok, pDst;
+  struct ExpSpan { uint32_t exp, start, count, b1, b2; };
+  std::vector<ExpSpan> spans;
+  spans.reserve(512);
+  std::vector<NcMoeTile> tW1, tW2, tw1B[3], tw2B[3];
+  for (int i = 0; i < 3; ++i) { tw1B[i].reserve(512); tw2B[i].reserve(512); }
+  pExp.reserve(NcState::PrefillBuf::MAX_PAIRS);
+  pTok.reserve(NcState::PrefillBuf::MAX_PAIRS);
+  pDst.reserve(NcState::PrefillBuf::MAX_PAIRS);
+
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    auto &lb = st.layers[L];
+    auto t0 = now();
+    g.begin();
+    if (c.isMoe[L]) {
+      g.copy(pf.str, 0, pf.strPre, 0, uint64_t(T) * S * H * 4ull);
+      g.barrier();
+    }
+    WrReadPush rp{pf.str.address, lb.attnWrRead.address, lb.attnNorm.address, pf.x.address, H, S, 1u, c.eps};
+    g.dispatch(st.pWrRead, rp, T, 1u, 1u);
+    g.barrier();
+    if (prof) { g.submit_wait(); tWr += ms(t0, now()); t0 = now(); g.begin(); }
+
+    if (c.isGdp[L]) {
+      pf_exl3_gemm(g, st, lb.gdpQExl, pf.x.address, pf.qkv.address, dTot, 0u, T);
+      pf_exl3_gemm(g, st, lb.gdpKExl, pf.x.address, pf.qkv.address, dTot, dQ, T);
+      pf_exl3_gemm(g, st, lb.gdpVExl, pf.x.address, pf.qkv.address, dTot, dQ + dK, T);
+      pf_exl3_gemm(g, st, lb.gdpOGateExl, pf.x.address, pf.zIn.address, dO, 0u, T);
+      F16GemmPush dcp{pf.x.address, lb.gdpDecay.address, pf.aIn.address, T, H, c.gdpHeads, c.gdpHeads};
+      g.dispatch(st.pF16Gemm, dcp, (c.gdpHeads + 31u) / 32u, (T + 63u) / 64u, 1u);
+      F16GemmPush btp{pf.x.address, lb.gdpBeta.address, pf.bIn.address, T, H, c.gdpHeads * c.gdpHouseholder, c.gdpHeads * c.gdpHouseholder};
+      g.dispatch(st.pF16Gemm, btp, (c.gdpHeads * c.gdpHouseholder + 31u) / 32u, (T + 63u) / 64u, 1u);
+      g.barrier();
+      if (prof) { g.submit_wait(); tGdp += ms(t0, now()); t0 = now(); g.begin(); }
+      GdpConvPush cp{pf.qkv.address, lb.gdpConvW.address, lb.gdpConvState.address, pf.qkvC.address,
+                     T, dTot, c.gdpConvKernel, 0u};
+      if (c.gdpConvKernel == 4u && (dTot % 4u) == 0u && T >= 128u) {
+        g.dispatch(st.pGdpConv, cp, (dTot / 4u + 255u) / 256u, (T + 63u) / 64u, 1u);
+        g.barrier();
+        g.dispatch(st.pGdpConvSt, cp, (dTot + 255u) / 256u, 1u, 1u);
+      } else {
+        g.dispatch(st.pGdpConv, cp, (dTot + 255u) / 256u, 1u, 1u);
+      }
+      g.barrier();
+      GdpRecPush recp{pf.qkvC.address, pf.aIn.address, pf.bIn.address, lb.gdpALog.address,
+                      lb.gdpDtBias.address, lb.gdpRecState.address, pf.gdpO.address,
+                      T, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u};
+      if (c.gdpQkDim == 128u && c.gdpVDim == 64u && c.gdpHouseholder == 3u)
+        g.dispatch(st.pGdpRecWy, recp, c.gdpHeads, 1u, 1u);
+      else
+        g.dispatch(st.pGdpRec, recp, c.gdpHeads, c.gdpVDim, 1u);
+      g.barrier();
+      GdpGnPush gp{pf.gdpO.address, pf.zIn.address, lb.gdpONorm.address, pf.gdpO.address,
+                   c.gdpHeads, c.gdpVDim, c.eps, 0u};
+      g.dispatch(st.pGdpGn, gp, T, c.gdpHeads, 1u);
+      g.barrier();
+      if (prof) { g.submit_wait(); tGdpRec += ms(t0, now()); t0 = now(); g.begin(); }
+      pf_exl3_gemm(g, st, lb.gdpOExl, pf.gdpO.address, pf.u.address, H, 0u, T);
+      if (prof) { g.submit_wait(); tGdp += ms(t0, now()); t0 = now(); g.begin(); }
+    } else {
+      pf_exl3_gemm(g, st, lb.dsaQExl, pf.x.address, pf.dsaQ.address, dsaQ, 0u, T);
+      pf_exl3_gemm(g, st, lb.dsaKExl, pf.x.address, pf.dsaK.address, dsaKv, 0u, T);
+      pf_exl3_gemm(g, st, lb.dsaVExl, pf.x.address, pf.dsaV.address, dsaKv, 0u, T);
+      // Indexer K, Q, W in parallel via FP16 WMMA
+      F16GemmPush ikp{pf.x.address, lb.dsaIdxWk.address, pf.dsaIdxK.address, T, H, c.dsaDim, c.dsaDim};
+      g.dispatch(st.pF16Gemm, ikp, (c.dsaDim + 31u) / 32u, (T + 63u) / 64u, 1u);
+      DsaLnPush qnp{pf.x.address, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, pf.xSc.address, H, c.dsaEps};
+      g.dispatch(st.pDsaLn, qnp, T, 1u, 1u);
+      F16GemmPush iwp{pf.x.address, lb.dsaIdxWp.address, pf.dsaIdxW.address, T, H, c.dsaHeads, c.dsaHeads};
+      g.dispatch(st.pF16Gemm, iwp, (c.dsaHeads + 31u) / 32u, (T + 63u) / 64u, 1u);
+      g.barrier();
+      DsaLnPush knp{pf.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address, pf.dsaIdxK.address, c.dsaDim, c.dsaEps};
+      g.dispatch(st.pDsaLn, knp, T, 1u, 1u);
+      F16GemmPush iqp{pf.xSc.address, lb.dsaIdxWq.address, pf.dsaIdxQ.address, T, H, c.dsaHeads * c.dsaDim, c.dsaHeads * c.dsaDim};
+      g.dispatch(st.pF16Gemm, iqp, (c.dsaHeads * c.dsaDim + 31u) / 32u, (T + 63u) / 64u, 1u);
+      g.barrier();
+      DsaKvWrQ4Push kwp{pf.dsaK.address, pf.dsaV.address, pf.dsaIdxK.address,
+                        lb.dsaKCache.address, lb.dsaVCache.address, lb.dsaIdxKCache.address,
+                        pos, c.headDim, c.dsaDim, 0u};
+      g.dispatch(st.pDsaKvWrQ4B, kwp, T, 1u, 1u);
+      g.barrier();
+      const uint32_t sub = NcState::PrefillBuf::DSA_SUB;
+      const float wScale = 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim));
+      const float aScale = 1.0f / std::sqrt(float(c.headDim));
+      for (uint32_t ts = 0; ts < T; ts += sub) {
+        const uint32_t nt = std::min(sub, T - ts);
+        const uint32_t tp0 = pos + ts;
+        const uint32_t kvLen = tp0 + nt;
+        const uint32_t useSparse = (kvLen > c.dsaTopK) ? 1u : 0u;
+        if (useSparse) {
+          if (prof) { g.submit_wait(); tDsaLin += ms(t0, now()); t0 = now(); g.begin(); }
+          DsaScoreBPush sp{pf.dsaIdxQ.address + uint64_t(ts) * c.dsaHeads * c.dsaDim * 4ull,
+                           lb.dsaIdxKCache.address,
+                           pf.dsaIdxW.address + uint64_t(ts) * c.dsaHeads * 4ull,
+                           pf.dsaScores.address, tp0, nt, kvLen, c.dsaHeads, c.dsaDim, kvLen, wScale, 0u};
+          if (st.kvQ4 && c.dsaHeads == 4u && c.dsaDim == 128u)
+            g.dispatch(st.pDsaScoreWmma, sp, (kvLen + 63u) / 64u, (nt + 15u) / 16u, 1u);
+          else
+            g.dispatch(st.pDsaScoreB, sp, (kvLen + 3u) / 4u, (nt + 7u) / 8u, 1u);
+          g.barrier();
+          if (prof) { g.submit_wait(); tDsaSc += ms(t0, now()); t0 = now(); g.begin(); }
+          DsaTopkPush tkp{pf.dsaScores.address, pf.dsaSel.address, tp0, c.dsaTopK, kvLen, 0u};
+          g.dispatch(st.pDsaTopk, tkp, nt, 1u, 1u);
+          g.barrier();
+          if (prof) { g.submit_wait(); tDsaTk += ms(t0, now()); t0 = now(); g.begin(); }
+        }
+        DsaAttnPush ap{pf.dsaQ.address + uint64_t(ts) * dsaQ * 4ull,
+                       lb.dsaKCache.address, lb.dsaVCache.address, pf.dsaSel.address,
+                       pf.dsaO.address + uint64_t(ts) * dsaQ * 4ull,
+                       c.heads, c.headDim, tp0, c.dsaTopK, useSparse, aScale, 0u};
+        if (st.kvQ4 && c.headDim == 256u && c.heads <= 16u)
+          g.dispatch(st.pDsaAttnMqa, ap, nt, 1u, 1u);
+        else
+          g.dispatch(st.pDsaAttn, ap, nt, c.heads, 1u);
+        g.barrier();
+        if (prof) { g.submit_wait(); tDsaAt += ms(t0, now()); t0 = now(); g.begin(); }
+      }
+      pf_exl3_gemm(g, st, lb.dsaOExl, pf.dsaO.address, pf.u.address, H, 0u, T);
+      if (prof) { g.submit_wait(); tDsa += ms(t0, now()); t0 = now(); g.begin(); }
+    }
+
+    WrWritePush wp{pf.str.address, pf.u.address, lb.attnWrWrite.address, lb.attnWrRet.address,
+                   pf.strMid.address, T, S, H, c.wideMaxForget};
+    g.dispatch(st.pWrWrite, wp, (T * S * H + 255u) / 256u, 1u, 1u);
+    g.barrier();
+    if (!c.isDenseFfn[L] && !c.isMoe[L]) {
+      g.copy(pf.strMid, 0, pf.str, 0, uint64_t(T) * S * H * 4ull);
+      g.submit_wait();
+      continue;
+    }
+
+    WrReadPush frp{pf.strMid.address, lb.ffnWrRead.address, lb.ffnNorm.address, pf.x.address, H, S, 1u, c.eps};
+    g.dispatch(st.pWrRead, frp, T, 1u, 1u);
+    g.barrier();
+    if (prof) { g.submit_wait(); tWr += ms(t0, now()); t0 = now(); g.begin(); }
+
+    if (c.isDenseFfn[L]) {
+      pf_exl3_gemm(g, st, lb.denseW1, pf.x.address, pf.denseH.address, lb.denseW1.N, 0u, T);
+      pf_exl3_relu2_gemm(g, st, lb.denseW2, pf.denseH.address, pf.u.address, H, 0u, T, c.relu2Clamp);
+      if (prof) { g.submit_wait(); tDense += ms(t0, now()); t0 = now(); g.begin(); }
+    } else {
+      // Shared FFN + Shortcut pre-read + Router + MoE down
+      pf_exl3_gemm(g, st, lb.sharedW1, pf.x.address, pf.denseH.address, lb.sharedW1.N, 0u, T);
+      pf_exl3_relu2_gemm(g, st, lb.sharedW2, pf.denseH.address, pf.uSh.address, H, 0u, T, c.relu2Clamp);
+      WrReadPush srp{pf.strPre.address, lb.scWrRead.address, lb.scPreNorm.address, pf.xSc.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+      g.barrier();
+      pf_exl3_gemm(g, st, lb.moeDown, pf.xSc.address, pf.moeLatIn.address, c.expertLatent, 0u, T);
+      F16GemmPush rlg{pf.xSc.address, lb.moeGate.address, pf.moeLogits.address, T, H, c.experts, c.experts};
+      g.dispatch(st.pF16Gemm, rlg, (c.experts + 31u) / 32u, (T + 63u) / 64u, 1u);
+      g.barrier();
+      RouterTopkPush rtp{pf.moeLogits.address, lb.moeBias.address, pf.moeIdx.address, pf.moeW.address,
+                         c.experts, c.topK, biasInScore ? 1u : 0u, c.routeScale};
+      g.dispatch(st.pRouterTk, rtp, T, 1u, 1u);
+      g.submit_wait();
+      if (prof) { tRouter += ms(t0, now()); t0 = now(); }
+
+      g.download(pf.moeIdx, 0, moeIdxHost.data(), moeIdxHost.size() * 4ull);
+      for (auto &bk : buckets) bk.clear();
+      for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t k = 0; k < c.topK; ++k)
+          buckets[moeIdxHost[size_t(t) * c.topK + k]].push_back(t * c.topK + k);
+
+      const uint32_t aStrW1 = rec_stride_b(c.expertLatent, false);
+      const uint32_t aStrW2 = rec_stride_b(c.expertFf, false);
+      uint32_t e = 0;
+      while (e < c.experts) {
+        pExp.clear(); pTok.clear(); pDst.clear(); tW1.clear(); tW2.clear();
+        spans.clear();
+        while (e < c.experts && pExp.size() + buckets[e].size() <= NcState::PrefillBuf::MAX_PAIRS) {
+          if (!buckets[e].empty()) {
+            uint32_t start = uint32_t(pExp.size());
+            for (uint32_t tk : buckets[e]) {
+              pExp.push_back(e);
+              pTok.push_back(tk / c.topK);
+              pDst.push_back(tk);
+            }
+            spans.push_back({e, start, uint32_t(buckets[e].size()), lb.expertBitsW1[e], lb.expertBitsW2[e]});
+          }
+          ++e;
+        }
+        if (spans.empty()) continue;
+        const uint32_t nPairs = uint32_t(pExp.size());
+        g.upload(pf.pairExp, 0, pExp.data(), size_t(nPairs) * 4ull);
+        g.upload(pf.pairTok, 0, pTok.data(), size_t(nPairs) * 4ull);
+        g.upload(pf.pairDst, 0, pDst.data(), size_t(nPairs) * 4ull);
+
+        uint32_t off1[3] = {0, 0, 0}, cnt1[3] = {0, 0, 0};
+        uint32_t off2[3] = {0, 0, 0}, cnt2[3] = {0, 0, 0};
+        auto bSlot = [](uint32_t b) { return (b == 2u) ? 0u : ((b == 25u) ? 1u : 2u); };
+        const uint32_t bitsList[3] = {2u, 25u, 3u};
+
+        for (int i = 0; i < 3; ++i) { tw1B[i].clear(); tw2B[i].clear(); }
+        const bool useW64 = (T >= 1024u);
+        const uint32_t tileM = useW64 ? 64u : 32u;
+        for (const auto &sp : spans) {
+          uint32_t s1 = bSlot(sp.b1), s2 = bSlot(sp.b2);
+          for (uint32_t m = 0; m < sp.count; m += tileM) {
+            uint32_t cnt = std::min(tileM, sp.count - m);
+            tw1B[s1].push_back({sp.exp, sp.start + m, cnt, 0u});
+            tw2B[s2].push_back({sp.exp, sp.start + m, cnt, 0u});
+          }
+        }
+        for (uint32_t i = 0; i < 3; ++i) {
+          off1[i] = uint32_t(tW1.size()); cnt1[i] = uint32_t(tw1B[i].size());
+          tW1.insert(tW1.end(), tw1B[i].begin(), tw1B[i].end());
+          off2[i] = uint32_t(tW2.size()); cnt2[i] = uint32_t(tw2B[i].size());
+          tW2.insert(tW2.end(), tw2B[i].begin(), tw2B[i].end());
+        }
+        g.upload(pf.tilesW1, 0, tW1.data(), tW1.size() * sizeof(NcMoeTile));
+        g.upload(pf.tilesW2, 0, tW2.data(), tW2.size() * sizeof(NcMoeTile));
+
+        auto tm0 = now();
+        if (prof) { tMoeHost += ms(t0, tm0); t0 = tm0; }
+        g.begin();
+        MoeIndQuantGPush q1p{pf.moeLatIn.address, lb.moeDescW1.address, pf.pairExp.address, pf.pairTok.address,
+                             pf.moeARec.address, c.expertLatent, c.expertLatent, aStrW1, c.relu2Clamp};
+        g.dispatch(st.pMoeIndQ0G, q1p, nPairs, 1u, 1u);
+        g.barrier();
+        if (prof) { g.submit_wait(); tMoeQ1 += ms(t0, now()); t0 = now(); g.begin(); }
+        for (uint32_t i = 0; i < 3; ++i) {
+          if (!cnt1[i]) continue;
+          MoeWmmaPush m1p{lb.moeDescW1.address, pf.tilesW1.address, pf.moeARec.address, pf.moeExpH.address,
+                          c.expertLatent, c.expertFf, aStrW1, c.expertFf, off1[i], 0u};
+          g.dispatch((useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16).at(bitsList[i]), m1p, c.expertFf / 128u, cnt1[i], 1u);
+        }
+        g.barrier();
+        if (prof) { g.submit_wait(); tMoeW1 += ms(t0, now()); t0 = now(); g.begin(); }
+        MoeIndQuantGPush q2p{pf.moeExpH.address, lb.moeDescW2.address, pf.pairExp.address, 0ull,
+                             pf.moeARec.address, c.expertFf, c.expertFf, aStrW2, c.relu2Clamp};
+        g.dispatch(st.pMoeIndQ1G, q2p, nPairs, 1u, 1u);
+        g.barrier();
+        if (prof) { g.submit_wait(); tMoeQ2 += ms(t0, now()); t0 = now(); g.begin(); }
+        for (uint32_t i = 0; i < 3; ++i) {
+          if (!cnt2[i]) continue;
+          MoeWmmaPush m2p{lb.moeDescW2.address, pf.tilesW2.address, pf.moeARec.address, pf.moeExpOut.address,
+                          c.expertFf, c.expertLatent, aStrW2, c.expertLatent, off2[i], 0u};
+          g.dispatch((useW64 ? st.pMoeWmma64 : st.pMoeWmma).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
+        }
+        g.barrier();
+        if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
+        MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address, pf.moeSlotOut.address, c.expertLatent, 0u};
+        g.dispatch(st.pMoeScatter, scp, nPairs, 1u, 1u);
+        g.submit_wait();
+        if (prof) { tMoeSc += ms(t0, now()); t0 = now(); }
+      }
+      if (prof) { tMoeGrp += ms(t0, now()); t0 = now(); }
+
+      g.begin();
+      MoeAccumPush acp{pf.moeSlotOut.address, pf.moeW.address, lb.moeLatNorm.address,
+                       pf.moeLatOut.address, c.expertLatent, c.topK, 1u, c.eps};
+      g.dispatch(st.pMoeAccum, acp, T, 1u, 1u);
+      g.barrier();
+      pf_exl3_gemm(g, st, lb.moeUp, pf.moeLatOut.address, pf.x.address, H, 0u, T);
+      VecAddPush va{pf.x.address, pf.uSh.address, pf.u.address, T * H, 0u};
+      g.dispatch(st.pVecAdd, va, (T * H + 255u) / 256u, 1u, 1u);
+      g.barrier();
+      if (prof) { g.submit_wait(); tMoeUp += ms(t0, now()); t0 = now(); g.begin(); }
+    }
+
+    WrWritePush fwp{pf.strMid.address, pf.u.address, lb.ffnWrWrite.address, lb.ffnWrRet.address,
+                    pf.str.address, T, S, H, c.wideMaxForget};
+    g.dispatch(st.pWrWrite, fwp, (T * S * H + 255u) / 256u, 1u, 1u);
+    g.submit_wait();
+    if (prof) { tWr += ms(t0, now()); }
+  }
+
+  g.begin();
+  WrReadPush outRp{pf.str.address, st.wrReadout.address, st.finalNorm.address, pf.x.address, H, S, 1u, c.eps};
+  g.dispatch(st.pWrRead, outRp, T, 1u, 1u);
+  g.barrier();
+  if (st.mtp.loaded) {
+    g.copy(pf.x, uint64_t(T - 1u) * H * 4ull, st.mtp.lastHid, 0, uint64_t(H) * 4ull);
+  }
+  if (lastLogitsOut) {
+    rec_exl3_gemv(g, st, st.lmHead, pf.x.address + uint64_t(T - 1u) * H * 4ull, st.logits.address, 0u, true);
+  }
+  g.submit_wait();
+  if (lastLogitsOut) {
+    lastLogitsOut->resize(c.vocab);
+    g.download(st.logits, 0, lastLogitsOut->data(), uint64_t(c.vocab) * 4ull);
+  }
+  if (prof) {
+    double tot = tWr + tGdp + tGdpRec + tDsa + tDense + tRouter + tMoeGrp + tMoeUp;
+    std::fprintf(stderr,
+      "nc-pf-prof T=%u pos=%u total=%.1fms (%.1f tok/s) | wr=%.1f gdp_lin=%.1f gdp_rec=%.1f dsa=%.1f dense=%.1f router=%.1f moe_grp=%.1f moe_up=%.1f\n",
+      T, pos, tot, tot > 0 ? double(T) * 1000.0 / tot : 0.0,
+      tWr, tGdp, tGdpRec, tDsa, tDense, tRouter, tMoeGrp, tMoeUp);
+    std::fprintf(stderr,
+      "  sub: dsa=[lin=%.1f sc=%.1f tk=%.1f at=%.1f] moe=[host=%.1f q1=%.1f w1=%.1f q2=%.1f w2=%.1f sc=%.1f]\n",
+      tDsaLin, tDsaSc, tDsaTk, tDsaAt, tMoeHost, tMoeQ1, tMoeW1, tMoeQ2, tMoeW2, tMoeSc);
+  }
+  pos += T;
+}
+
 } // namespace
 
 void Model::nemochonk_destroy() {
@@ -741,6 +1219,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pWrWrite = mk("nc_wr_write", sizeof(WrWritePush));
   st.pRelu2 = mk("nc_clamped_relu2", sizeof(Relu2Push));
   st.pGdpConv = mk("nc_gdp_conv", sizeof(GdpConvPush));
+  st.pGdpConvSt = mk("nc_gdp_conv_st", sizeof(GdpConvPush));
   st.pGdpRec = mk("nc_gdp_rec", sizeof(GdpRecPush));
   st.pGdpGn = mk("nc_gdp_gate_norm", sizeof(GdpGnPush));
   st.pDsaLn = mk("nc_dsa_layernorm", sizeof(DsaLnPush));
@@ -770,6 +1249,25 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pSqGemvB = mk("gemv_sq_b", sizeof(SqGemvBPush), {4u, 32u, NcState::BMAX});
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
     st.pGemvB[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u});
+  st.pQuantPf0 = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 0u});
+  st.pQuantPfRelu2 = mk("nc_exl3_quant_relu2", sizeof(QuantRelu2Push), {0u});
+  st.pF16Gemm = mk("nc_f16_gemm", sizeof(F16GemmPush));
+  st.pDsaKvWrQ4B = mk("nc_dsa_kv_write_q4_b", sizeof(DsaKvWrQ4Push));
+  st.pDsaScoreB = mk("nc_dsa_score_b", sizeof(DsaScoreBPush), {idxFp16});
+  st.pDsaScoreWmma = mk("nc_dsa_score_wmma", sizeof(DsaScoreBPush));
+  st.pGdpRecWy = mk("nc_gdp_rec_wy", sizeof(GdpRecPush));
+  st.pDsaAttnMqa = mk("nc_dsa_attn_q4_mqa_wmma", sizeof(DsaAttnPush));
+  st.pMoeIndQ0G = mk("nc_moe_ind_quant_g", sizeof(MoeIndQuantGPush), {0u, 0u});
+  st.pMoeIndQ1G = mk("nc_moe_ind_quant_g", sizeof(MoeIndQuantGPush), {1u, 1u});
+  st.pMoeScatter = mk("nc_moe_scatter_slot", sizeof(MoeScatterPush));
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
+    st.pGemm256[b] = mk("glimmer_exl3_gemm256", sizeof(Gemm256Push), {b, 0u});
+  for (uint32_t b : {2u, 25u, 3u}) {
+    st.pMoeWmma[b] = mk("nc_moe_wmma32", sizeof(MoeWmmaPush), {b, 0u});
+    st.pMoeWmmaF16[b] = mk("nc_moe_wmma32", sizeof(MoeWmmaPush), {b, 1u});
+    st.pMoeWmma64[b] = mk("nc_moe_wmma64", sizeof(MoeWmmaPush), {b, 0u});
+    st.pMoeWmma64F16[b] = mk("nc_moe_wmma64", sizeof(MoeWmmaPush), {b, 1u});
+  }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
     st.pGemvBody[b] = mk("exl3_gemv", sizeof(NcExl3GemvPush), {b, resBody, 0u, nWaves});
@@ -870,6 +1368,12 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
         uint64_t t2 = arena.add(ck_, w2.core), u2 = arena.add(ck_, w2.suh), v2 = arena.add(ck_, w2.svh);
         d1[e] = {t1, u1, v1, w1.exl3Bits, 0u};
         d2[e] = {t2, u2, v2, w2.exl3Bits, 0u};
+      }
+      lb.expertBitsW1.resize(erefs.size());
+      lb.expertBitsW2.resize(erefs.size());
+      for (size_t e = 0; e < erefs.size(); ++e) {
+        lb.expertBitsW1[e] = d1[e].bits;
+        lb.expertBitsW2[e] = d2[e].bits;
       }
       lb.expertArena = arena.commit(gpu_, "nc_exp_arena");
       const uint64_t baseA = lb.expertArena.address;
@@ -1250,6 +1754,30 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
 
 void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
   NcState &st = nc_state(this);
+  const bool useWmma = !st.layers.empty() && !st.layers[0].gdpQExl.isSq4 && ids.size() >= 16;
+  if (useWmma) {
+    uint32_t maxChunk = 2048u;
+    if (const char *env = std::getenv("ENGINE_NC_PF_CHUNK")) {
+      int v = std::atoi(env);
+      if (v >= 16 && v <= 4096) maxChunk = uint32_t(v);
+    }
+    maxChunk = std::min<uint32_t>(maxChunk, uint32_t(ids.size()));
+    ensure_pf_buf(gpu_, ck_.config(), st, maxChunk, opt_.capacity);
+    size_t i = 0;
+    while (i < ids.size()) {
+      uint32_t n = uint32_t(std::min<size_t>(maxChunk, ids.size() - i));
+      bool last = (i + n == ids.size());
+      if (last) {
+        std::vector<float> lg;
+        run_nc_prefill_chunk(gpu_, ck_, st, pos_, opt_.capacity, ids.data() + i, n, &lg);
+        lastLogits_ = std::move(lg);
+      } else {
+        run_nc_prefill_chunk(gpu_, ck_, st, pos_, opt_.capacity, ids.data() + i, n, nullptr);
+      }
+      i += n;
+    }
+    return;
+  }
   size_t i = 0;
   while (i < ids.size()) {
     size_t n = std::min<size_t>(NcState::BMAX, ids.size() - i);

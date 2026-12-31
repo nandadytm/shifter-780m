@@ -1,0 +1,21 @@
+#version 460
+// Scatter grouped MoE expert outputs into canonical [T, topK, D] slot buffer (deterministic, zero atomics!).
+// Grid: (nPairs, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t src, dstSlot, out_;
+  uint D, pad_;
+} p;
+
+void main() {
+  uint pair = gl_WorkGroupID.x;
+  uint dstIdx = U32(p.dstSlot).v[pair];
+  uint64_t sBase = p.src + uint64_t(pair) * uint64_t(p.D) * 4ul;
+  uint64_t dBase = p.out_ + uint64_t(dstIdx) * uint64_t(p.D) * 4ul;
+  for (uint d = gl_LocalInvocationID.x; d < p.D; d += 256u) {
+    F32(dBase).v[d] = F32(sBase).v[d];
+  }
+}

@@ -1,0 +1,92 @@
+#version 460
+// Batched FP16 WMMA matmul: Y[T, N] = X[T, K] @ W[N, K]^T
+//   X: F32 [T, K] (row stride K)
+//   W: F16 [N, K] (row stride K)
+//   Y: F32 [T, N] (row stride yStride)
+// TM=64, TN=32, TK=32, 8 waves (4x2 tiles of 16x16), handles arbitrary T, N, K%32==0.
+// Grid: ((N + 31) / 32, (T + 63) / 64, 1), local_size_x = 256.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, y;
+  uint T, K, N, yStride;
+} p;
+
+const uint TM = 64u, TN = 32u, TK = 32u;
+const uint KS_U = 18u; // 36 halfs = 72 B (bank-conflict-free)
+
+shared uint ShX[TM * KS_U];   // 4,608 B
+shared uint ShW[TN * KS_U];   // 2,304 B
+shared float tmpF[8][256];    // 8,192 B
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint sgR = sg >> 1u; // 0..3
+  uint sgC = sg & 1u;  // 0..1
+
+  uint n0 = gl_WorkGroupID.x * TN;
+  uint t0 = gl_WorkGroupID.y * TM;
+  if (t0 >= p.T || n0 >= p.N) return;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  uint rBase = tid >> 4u; // 0..15
+  uint c2 = tid & 15u;    // 0..15 (2 elems each = 32 cols)
+
+  for (uint k0 = 0u; k0 < p.K; k0 += TK) {
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+      uint r = rBase + s * 16u;
+      uint gT = t0 + r;
+      uint pk = 0u;
+      if (gT < p.T && (k0 + c2 * 2u) < p.K) {
+        uint64_t xp = p.x + (uint64_t(gT) * uint64_t(p.K) + uint64_t(k0 + c2 * 2u)) * 4ul;
+        float v0 = F32(xp).v[0];
+        float v1 = ((k0 + c2 * 2u + 1u) < p.K) ? F32(xp).v[1] : 0.0;
+        pk = packHalf2x16(vec2(v0, v1));
+      }
+      ShX[r * KS_U + c2] = pk;
+    }
+    [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+      uint r = rBase + s * 16u;
+      uint gN = n0 + r;
+      uint pk = 0u;
+      if (gN < p.N && (k0 + c2 * 2u + 1u) < p.K) {
+        uint64_t wp = p.w + (uint64_t(gN) * uint64_t(p.K) + uint64_t(k0 + c2 * 2u)) * 2ul;
+        pk = U32(wp).v[0];
+      }
+      ShW[r * KS_U + c2] = pk;
+    }
+    barrier();
+
+    [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, ShX, (sgR * 16u) * KS_U + kk * 8u, KS_U, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, ShW, (sgC * 16u) * KS_U + kk * 8u, KS_U, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+    barrier();
+  }
+
+  coopMatStore(acc, tmpF[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+  uint lane = gl_SubgroupInvocationID;
+  uint row0 = t0 + sgR * 16u;
+  uint col0 = n0 + sgC * 16u;
+  for (uint i = lane; i < 256u; i += 32u) {
+    uint rr = i >> 4u;
+    uint cc = i & 15u;
+    uint gT = row0 + rr;
+    uint gN = col0 + cc;
+    if (gT < p.T && gN < p.N) {
+      F32(p.y + (uint64_t(gT) * uint64_t(p.yStride) + uint64_t(gN)) * 4ul).v[0] = tmpF[sg][i];
+    }
+  }
+}

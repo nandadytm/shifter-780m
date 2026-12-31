@@ -528,6 +528,138 @@ static void test_dsa(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   }
 }
 
+static void test_dsa_q4_sparse_large(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
+  std::mt19937 rng(2026);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  struct TkPush { uint64_t scores, outIdx; uint32_t pos0, topK, scoreStride, pad_; };
+  struct AtPush { uint64_t qIn, kCache, vCache, selIdx, out_; uint32_t nh, headDim, pos0, topK, useSparse; float scale; uint32_t pad_; };
+  auto pTk = gpu.pipeline(spvDir / "nc_dsa_topk.spv", sizeof(TkPush));
+  auto pAt = gpu.pipeline(spvDir / "nc_dsa_attn_q4.spv", sizeof(AtPush));
+
+  // 1) Test radix topK exactness at kvLen=4096 (reg path) and kvLen=16384 (streaming path), incl. negatives & ties
+  for (uint32_t kvLen : {4096u, 16384u}) {
+    const uint32_t topK = 2048u;
+    std::vector<float> sc(kvLen);
+    for (uint32_t i = 0; i < kvLen; ++i) sc[i] = dist(rng);
+    // Inject deliberate ties around negative and positive values
+    for (uint32_t i = 0; i < 64u; ++i) sc[(i * 197u) % kvLen] = -0.125f;
+    for (uint32_t i = 0; i < 64u; ++i) sc[(i * 251u + 3u) % kvLen] = 0.0f;
+
+    std::vector<std::pair<double, uint32_t>> ref(kvLen);
+    for (uint32_t i = 0; i < kvLen; ++i) ref[i] = {double(sc[i]), i};
+    std::stable_sort(ref.begin(), ref.end(), [](const auto &a, const auto &b) {
+      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    });
+    std::vector<uint32_t> refIdx(topK);
+    for (uint32_t i = 0; i < topK; ++i) refIdx[i] = ref[i].second;
+    std::sort(refIdx.begin(), refIdx.end());
+
+    auto bSc = gpu.alloc(kvLen * 4ull, "tk_sc");
+    auto bSel = gpu.alloc(topK * 4ull, "tk_sel");
+    gpu.upload(bSc, 0, sc.data(), kvLen * 4ull);
+    TkPush tkp{bSc.address, bSel.address, kvLen - 1u, topK, kvLen, 0u};
+    gpu.begin();
+    gpu.dispatch(pTk, tkp, 1u, 1u, 1u);
+    gpu.submit_wait();
+    std::vector<uint32_t> got(topK);
+    gpu.download(bSel, 0, got.data(), topK * 4ull);
+    std::sort(got.begin(), got.end());
+    assert(got == refIdx && "nc_dsa_topk radix mismatch!");
+    std::printf("DSA radix topK kvLen=%u topK=%u (neg+ties): EXACT\n", kvLen, topK);
+    gpu.free(bSc); gpu.free(bSel);
+  }
+
+  // 2) Test Wave32 Q4_0 sparse attention at real dims: nh=16, headDim=256, kvLen=4096, topK=2048
+  const uint32_t nh = 16, hd = 256, kvLen = 4096, topK = 2048;
+  const uint32_t scaleOff = hd / 2u, rowBytes = scaleOff + (hd / 32u) * 2u;
+  const float aScale = 1.0f / std::sqrt(float(hd));
+  std::vector<uint8_t> kQ4(size_t(kvLen) * rowBytes), vQ4(size_t(kvLen) * rowBytes);
+  std::vector<float> qIn(nh * hd), kDeq(size_t(kvLen) * hd), vDeq(size_t(kvLen) * hd);
+  for (auto &x : qIn) x = dist(rng) * 0.25f;
+  std::vector<uint32_t> sel(topK);
+  for (uint32_t i = 0; i < topK; ++i) sel[i] = (i * 2u + (i & 1u)) % kvLen;
+
+  auto f16_bits = [](float x) -> uint16_t {
+    uint32_t u; std::memcpy(&u, &x, 4);
+    // Exact half for simple powers of two / small quantized scales
+    int e = int((u >> 23) & 0xFF) - 127 + 15;
+    uint32_t s = (u >> 16) & 0x8000u;
+    uint32_t m = (u >> 13) & 0x3FFu;
+    if (e <= 0) return uint16_t(s);
+    if (e >= 31) return uint16_t(s | 0x7C00u);
+    return uint16_t(s | (uint32_t(e) << 10) | m);
+  };
+  auto f16_val = [](uint16_t h) -> float {
+    uint32_t s = uint32_t(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t u = (e == 0) ? s : (s | ((e + 112u) << 23) | (m << 13));
+    float f; std::memcpy(&f, &u, 4); return f;
+  };
+  auto pack_row = [&](uint8_t *dst, float *deq) {
+    for (uint32_t b = 0; b < hd / 32u; ++b) {
+      uint16_t sh = f16_bits(0.125f + 0.0625f * float((rng() & 7u)));
+      std::memcpy(dst + scaleOff + b * 2u, &sh, 2);
+      float sf = f16_val(sh) / 7.0f;
+      for (uint32_t j = 0; j < 16u; ++j) {
+        int c0 = int(rng() % 15u) - 7;
+        int c1 = int(rng() % 15u) - 7;
+        dst[b * 16u + j] = uint8_t((c0 & 0xF) | ((c1 & 0xF) << 4));
+        deq[b * 32u + j * 2u + 0u] = float(c0) * sf;
+        deq[b * 32u + j * 2u + 1u] = float(c1) * sf;
+      }
+    }
+  };
+  for (uint32_t s = 0; s < kvLen; ++s) {
+    pack_row(kQ4.data() + size_t(s) * rowBytes, kDeq.data() + size_t(s) * hd);
+    pack_row(vQ4.data() + size_t(s) * rowBytes, vDeq.data() + size_t(s) * hd);
+  }
+
+  std::vector<float> refOut(nh * hd, 0.0f);
+  for (uint32_t h = 0; h < nh; ++h) {
+    double m = -1e300;
+    std::vector<double> lg(topK);
+    for (uint32_t i = 0; i < topK; ++i) {
+      uint32_t ks = sel[i];
+      double dot = 0.0;
+      for (uint32_t d = 0; d < hd; ++d) dot += double(qIn[h * hd + d]) * double(kDeq[size_t(ks) * hd + d]);
+      lg[i] = dot * double(aScale);
+      m = std::max(m, lg[i]);
+    }
+    double l = 0.0;
+    std::vector<double> acc(hd, 0.0);
+    for (uint32_t i = 0; i < topK; ++i) {
+      double w = std::exp(lg[i] - m);
+      l += w;
+      uint32_t ks = sel[i];
+      for (uint32_t d = 0; d < hd; ++d) acc[d] += w * double(vDeq[size_t(ks) * hd + d]);
+    }
+    for (uint32_t d = 0; d < hd; ++d) refOut[h * hd + d] = float(acc[d] / l);
+  }
+
+  auto bQ = gpu.alloc(qIn.size() * 4ull, "aq4_q");
+  auto bK = gpu.alloc(kQ4.size(), "aq4_k");
+  auto bV = gpu.alloc(vQ4.size(), "aq4_v");
+  auto bSel = gpu.alloc(sel.size() * 4ull, "aq4_sel");
+  auto bOut = gpu.alloc(refOut.size() * 4ull, "aq4_out");
+  gpu.upload(bQ, 0, qIn.data(), qIn.size() * 4ull);
+  gpu.upload(bK, 0, kQ4.data(), kQ4.size());
+  gpu.upload(bV, 0, vQ4.data(), vQ4.size());
+  gpu.upload(bSel, 0, sel.data(), sel.size() * 4ull);
+
+  AtPush atp{bQ.address, bK.address, bV.address, bSel.address, bOut.address, nh, hd, kvLen - 1u, topK, 1u, aScale, 0u};
+  gpu.begin();
+  gpu.dispatch(pAt, atp, 1u, nh, 1u);
+  gpu.submit_wait();
+
+  std::vector<float> got(refOut.size());
+  gpu.download(bOut, 0, got.data(), got.size() * 4ull);
+  double diff = max_abs_diff(got, refOut);
+  std::printf("DSA Q4_0 Wave32 sparse (nh=%u hd=%u kv=%u k=%u): max_abs_diff = %.6e\n", nh, hd, kvLen, topK, diff);
+  assert(diff < 1e-5);
+  gpu.free(bQ); gpu.free(bK); gpu.free(bV); gpu.free(bSel); gpu.free(bOut);
+}
+
 static void test_moe(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   std::mt19937 rng(999);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -643,6 +775,7 @@ int main() {
   test_wide_residual_and_relu2(gpu, spvDir);
   test_gdp(gpu, spvDir);
   test_dsa(gpu, spvDir);
+  test_dsa_q4_sparse_large(gpu, spvDir);
   test_moe(gpu, spvDir);
   std::puts("nemochonk_shaders_test (Slices 2-5): ALL PASS");
   return 0;

@@ -20,7 +20,7 @@ layout(push_constant, scalar) uniform P {
 const uint TM = 256u, TN = 128u, KS = 64u, KP_U32 = 18u;
 const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 
-shared uint s_g6[8][48];
+shared uint s_g6[16][48];
 shared uint Wp[2][TN * KP_U32];   // 18.43 KB
 shared uint Ap[2][TM * KP_U32];   // 36.86 KB
 shared float tokSc[TM];
@@ -96,7 +96,9 @@ void main() {
   uint KT = p.K >> 4u;
   uint NT = p.N >> 4u;
   uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
-  uint64_t wTileBase = p.trellis + uint64_t((nb0 + (sg & 7u)) * TILE_U32) * 4u;
+  uint uNb = sg & 7u;
+  uint uKt0 = (sg >> 3u) * 2u;
+  uint64_t wTileBase = p.trellis + uint64_t((nb0 + uNb) * TILE_U32) * 4u;
 
   uint kh_lo7 = 0u, kh_hi7 = 0u, kh_s7 = 0u, kh_lo3 = 0u, kh_hi3 = 0u, kh_s3 = 0u;
   if (BITS == 25u || BITS == 35u) {
@@ -144,13 +146,11 @@ void main() {
   // Prologue: load & decode tile 0 into buf 0
   uvec4 nxa0 = ok0 ? V4(xBase0).v[0] : uvec4(0u);
   uvec4 nxa1 = ok1 ? V4(xBase1).v[0] : uvec4(0u);
-  uint ntw[4], ntwB[4];
-  if (sg < 8u) {
-    [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
-      U32 Tbuf = U32(wTileBase + uint64_t(kti) * kTileStepBytes);
-      ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
-      ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : ((BITS == 5u) ? Tbuf.v[32u + (lane & 7u)] : 0u);
-    }
+  uint ntw[2], ntwB[2];
+  [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
+    U32 Tbuf = U32(wTileBase + uint64_t(uKt0 + kti) * kTileStepBytes);
+    ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
+    ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : ((BITS == 5u) ? Tbuf.v[32u + (lane & 7u)] : 0u);
   }
 
   // Main K-loop with ping-pong LDS (buf = 0, 1 -> ONLY 1 barrier() per K-step!)
@@ -161,8 +161,7 @@ void main() {
     Ap[curBuf][d0+0u] = nxa0.x; Ap[curBuf][d0+1u] = nxa0.y; Ap[curBuf][d0+2u] = nxa0.z; Ap[curBuf][d0+3u] = nxa0.w;
     Ap[curBuf][d1+0u] = nxa1.x; Ap[curBuf][d1+1u] = nxa1.y; Ap[curBuf][d1+2u] = nxa1.z; Ap[curBuf][d1+3u] = nxa1.w;
 
-    if (sg < 8u) {
-      [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
+    [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
         if (BITS == 25u || BITS == 35u) {
           uint a7 = subgroupShuffle(ntw[kti], kh_lo7), b7 = subgroupShuffle(ntw[kti], kh_hi7);
           uint t7 = sh32(a7, b7, kh_s7);
@@ -170,20 +169,20 @@ void main() {
           uint t3 = sh32(a3, b3, kh_s3);
           if (BITS == 25u)
             store_i8_quads(curBuf, (t3>>8u)&0xFFFFu, (t3>>5u)&0xFFFFu, (t3>>3u)&0xFFFFu, t3&0xFFFFu,
-                           (t7>>8u)&0xFFFFu, (t7>>5u)&0xFFFFu, (t7>>3u)&0xFFFFu, t7&0xFFFFu, sg, lane, kti);
+                           (t7>>8u)&0xFFFFu, (t7>>5u)&0xFFFFu, (t7>>3u)&0xFFFFu, t7&0xFFFFu, uNb, lane, uKt0 + kti);
           else
             store_i8_quads(curBuf, (t3>>11u)&0xFFFFu, (t3>>7u)&0xFFFFu, (t3>>4u)&0xFFFFu, t3&0xFFFFu,
-                           (t7>>11u)&0xFFFFu, (t7>>7u)&0xFFFFu, (t7>>4u)&0xFFFFu, t7&0xFFFFu, sg, lane, kti);
+                           (t7>>11u)&0xFFFFu, (t7>>7u)&0xFFFFu, (t7>>4u)&0xFFFFu, t7&0xFFFFu, uNb, lane, uKt0 + kti);
         } else if (BITS == 2u) {
           uint u0 = subgroupShuffle(ntw[kti], k2_i0), u1 = subgroupShuffle(ntw[kti], k2_i1);
           uint lo = sh32(u0, u1, k2_sh);
           store_i8_quads(curBuf, (lo>>14u)&0xFFFFu, (lo>>12u)&0xFFFFu, (lo>>10u)&0xFFFFu, (lo>>8u)&0xFFFFu,
-                         (lo>>6u)&0xFFFFu, (lo>>4u)&0xFFFFu, (lo>>2u)&0xFFFFu, lo&0xFFFFu, sg, lane, kti);
+                         (lo>>6u)&0xFFFFu, (lo>>4u)&0xFFFFu, (lo>>2u)&0xFFFFu, lo&0xFFFFu, uNb, lane, uKt0 + kti);
         } else if (BITS == 4u) {
           uint b = ntw[kti], a = subgroupShuffle(b, shuf4);
           uint s = (b >> 20u) | (a << 12u);
           store_i8_quads(curBuf, (s>>8u)&0xFFFFu, (s>>4u)&0xFFFFu, s&0xFFFFu, b>>16u,
-                         (b>>12u)&0xFFFFu, (b>>8u)&0xFFFFu, (b>>4u)&0xFFFFu, b&0xFFFFu, sg, lane, kti);
+                         (b>>12u)&0xFFFFu, (b>>8u)&0xFFFFu, (b>>4u)&0xFFFFu, b&0xFFFFu, uNb, lane, uKt0 + kti);
         } else if (BITS == 5u) {
           s_g6[sg][lane] = ntw[kti];
           if (lane < 8u) s_g6[sg][32u + lane] = ntwB[kti];
@@ -193,7 +192,7 @@ void main() {
           uint mid = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k5_sh);
           uint m0  = (lo >> 20u) | (mid << 12u);
           store_i8_quads(curBuf, (m0>>15u)&0xFFFFu, (m0>>10u)&0xFFFFu, (m0>>5u)&0xFFFFu, m0&0xFFFFu,
-                         (lo>>15u)&0xFFFFu, (lo>>10u)&0xFFFFu, (lo>>5u)&0xFFFFu, lo&0xFFFFu, sg, lane, kti);
+                         (lo>>15u)&0xFFFFu, (lo>>10u)&0xFFFFu, (lo>>5u)&0xFFFFu, lo&0xFFFFu, uNb, lane, uKt0 + kti);
         } else if (BITS == 6u) {
           s_g6[sg][lane] = ntw[kti];
           if (lane < 16u) s_g6[sg][32u + lane] = ntwB[kti];
@@ -203,28 +202,25 @@ void main() {
           uint hi = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k6_sh);
           store_i8_quads(curBuf, (hi>>10u)&0xFFFFu, (hi>>4u)&0xFFFFu,
                          ((lo>>30u)|(hi<<2u))&0xFFFFu, ((lo>>24u)|(hi<<8u))&0xFFFFu,
-                         ((lo>>18u)|(hi<<14u))&0xFFFFu, (lo>>12u)&0xFFFFu, (lo>>6u)&0xFFFFu, lo&0xFFFFu, sg, lane, kti);
+                         ((lo>>18u)|(hi<<14u))&0xFFFFu, (lo>>12u)&0xFFFFu, (lo>>6u)&0xFFFFu, lo&0xFFFFu, uNb, lane, uKt0 + kti);
         } else {
           uint a = subgroupShuffle(ntw[kti], k3_i0), b = subgroupShuffle(ntw[kti], k3_i2);
           uint64_t m64 = (uint64_t(a) << 32ul) | uint64_t(b);
           uint t7 = uint(m64 >> k3_s2), t3 = uint(m64 >> (k3_s2 + 12u));
           store_i8_quads(curBuf, (t3>>9u)&0xFFFFu, (t3>>6u)&0xFFFFu, (t3>>3u)&0xFFFFu, t3&0xFFFFu,
-                         (t7>>9u)&0xFFFFu, (t7>>6u)&0xFFFFu, (t7>>3u)&0xFFFFu, t7&0xFFFFu, sg, lane, kti);
+                         (t7>>9u)&0xFFFFu, (t7>>6u)&0xFFFFu, (t7>>3u)&0xFFFFu, t7&0xFFFFu, uNb, lane, uKt0 + kti);
         }
       }
-    }
     barrier();
 
     if (kt + 4u < KT) {
       uint kn = kt + 4u;
       nxa0 = ok0 ? V4(xBase0 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
       nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
-      if (sg < 8u) {
-        [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
-          U32 Tbuf = U32(wTileBase + uint64_t(kn + kti) * kTileStepBytes);
-          ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
-          ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : ((BITS == 5u) ? Tbuf.v[32u + (lane & 7u)] : 0u);
-        }
+      [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
+        U32 Tbuf = U32(wTileBase + uint64_t(kn + uKt0 + kti) * kTileStepBytes);
+        ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
+        ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : ((BITS == 5u) ? Tbuf.v[32u + (lane & 7u)] : 0u);
       }
     }
 

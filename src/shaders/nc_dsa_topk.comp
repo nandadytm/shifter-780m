@@ -1,86 +1,208 @@
 #version 460
-// NemoChonk DSA causal exact top-K selector (handles arbitrary kvLen via order-preserving
-// uint32 float radix binary search + deterministic ascending-index tie-break).
-// Grid: (T, 1, 1), local_size_x = 256.
+// NemoChonk DSA causal exact top-K selector via 8-bit MSB radix select (4 passes max vs 32!).
+// Order-preserving f2u() key handles arbitrary signed floats (including negative scores).
+// Parallel 256-bin descending subgroup scan, subgroup-coalesced atomicAdd, deterministic
+// ascending-index tie-break, early exit when unique threshold is found (hist[chosen] == 1).
+// Grid: (T, 1, 1), local_size_x = 512.
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 512) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t scores, outIdx;
   uint pos0, topK, scoreStride, pad_;
 } p;
 
-shared uint s_cnt[256];
-shared uint s_base;
-shared uint s_eqBase;
+shared uint hist[256];
+shared uint sPrefix;
+shared uint sMask;
+shared uint sRem;
+shared uint sDone;
+shared uint sWcnt[16];
 
 uint f2u(float f) {
   uint u = floatBitsToUint(f);
   return ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
 }
 
-uint wg_sum_u(uint v, uint tid) {
-  s_cnt[tid] = v;
-  barrier();
-  for (uint off = 128u; off > 0u; off >>= 1u) {
-    if (tid < off) s_cnt[tid] += s_cnt[tid + off];
-    barrier();
+void hist_add(uint key, bool act, uint shift, uint lane) {
+  if (subgroupAny(act)) {
+    uint bkt = (key >> shift) & 255u;
+    if (subgroupAll(act) && subgroupAllEqual(bkt)) {
+      if (lane == 0u) atomicAdd(hist[bkt], 32u);
+    } else if (act) {
+      atomicAdd(hist[bkt], 1u);
+    }
   }
-  uint r = s_cnt[0];
+}
+
+void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint rem, uint shift) {
+  uint c = (tid < 256u) ? hist[255u - tid] : 0u;
+  uint sgInc = subgroupInclusiveAdd(c);
+  uint sgSum = subgroupBroadcast(sgInc, 31u);
+  if (tid < 256u && lane == 0u) sWcnt[sg] = sgSum;
   barrier();
-  return r;
+  if (tid < 256u) {
+    uint wOff = 0u;
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+      if (w < sg) wOff += sWcnt[w];
+    }
+    uint inc = wOff + sgInc;
+    uint exc = inc - c;
+    if (exc < rem && inc >= rem) {
+      uint chosen = 255u - tid;
+      sPrefix = pref | (chosen << shift);
+      sMask = mask | (255u << shift);
+      sRem = rem - exc;
+      if (c == 1u) sDone = 1u;
+    }
+  }
+  barrier();
+}
+
+void emit_step(U32 OUT, uint idx, bool pred, uint sg, uint lane, inout uint outBase) {
+  uvec4 bal = subgroupBallot(pred);
+  uint wCnt = subgroupBallotBitCount(bal);
+  uint wRank = subgroupBallotExclusiveBitCount(bal);
+  if (lane == 0u) sWcnt[sg] = wCnt;
+  barrier();
+  uint wOff = 0u, blockTot = 0u;
+  [[unroll]] for (uint w = 0u; w < 16u; ++w) {
+    uint c = sWcnt[w];
+    if (w < sg) wOff += c;
+    blockTot += c;
+  }
+  if (pred) OUT.v[outBase + wOff + wRank] = idx;
+  outBase += blockTot;
+  barrier();
+}
+
+void emit_eq_step(U32 OUT, uint idx, bool pred, uint sg, uint lane, uint outBase, uint need, inout uint emitted) {
+  uvec4 bal = subgroupBallot(pred);
+  uint wCnt = subgroupBallotBitCount(bal);
+  uint wRank = subgroupBallotExclusiveBitCount(bal);
+  if (lane == 0u) sWcnt[sg] = wCnt;
+  barrier();
+  uint wOff = 0u, blockTot = 0u;
+  [[unroll]] for (uint w = 0u; w < 16u; ++w) {
+    uint c = sWcnt[w];
+    if (w < sg) wOff += c;
+    blockTot += c;
+  }
+  if (pred) {
+    uint r = emitted + wOff + wRank;
+    if (r < need) OUT.v[outBase + r] = idx;
+  }
+  emitted += blockTot;
+  barrier();
 }
 
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
   uint nValid = p.pos0 + t + 1u;
   uint kSel = min(p.topK, nValid);
   uint64_t sBase = p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul;
   uint64_t oBase = p.outIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
+  F32 SC = F32(sBase);
+  U32 OUT = U32(oBase);
 
   if (nValid <= p.topK) {
-    for (uint s = tid; s < kSel; s += 256u) U32(oBase).v[s] = s;
+    for (uint s = tid; s < kSel; s += 512u) OUT.v[s] = s;
     return;
   }
 
-  // Find exact k-th largest order-preserving uint32 key via 32-bit binary search
-  uint lo = 0u;
-  uint hi = 0xFFFFFFFFu;
-  for (int b = 31; b >= 0; --b) {
-    uint cand = lo | (1u << uint(b));
-    uint c = 0u;
-    for (uint s = tid; s < nValid; s += 256u) {
-      if (f2u(F32(sBase).v[s]) >= cand) c++;
-    }
-    uint total = wg_sum_u(c, tid);
-    if (total >= kSel) lo = cand;
-    else hi = cand - 1u;
-  }
-  uint thresh = lo;
-
-  // Deterministic write: all strictly > thresh first, then fill == thresh up to kSel
   if (tid == 0u) {
-    s_base = 0u;
-    s_eqBase = 0u;
+    sPrefix = 0u;
+    sMask = 0u;
+    sRem = kSel;
+    sDone = 0u;
   }
-  uint gt = 0u;
-  for (uint s = tid; s < nValid; s += 256u) {
-    if (f2u(F32(sBase).v[s]) > thresh) gt++;
-  }
-  uint nGt = wg_sum_u(gt, tid);
-  if (tid == 0u) s_eqBase = nGt;
   barrier();
 
-  for (uint s = tid; s < nValid; s += 256u) {
-    uint key = f2u(F32(sBase).v[s]);
-    if (key > thresh) {
-      uint dst = atomicAdd(s_base, 1u);
-      U32(oBase).v[dst] = s;
-    } else if (key == thresh) {
-      uint dst = atomicAdd(s_eqBase, 1u);
-      if (dst < kSel) U32(oBase).v[dst] = s;
+  // Fast 8-register path for nValid <= 4096 (single global read!)
+  if (nValid <= 4096u) {
+    uint kReg[8];
+    bool vReg[8];
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+      uint idx = r * 512u + tid;
+      vReg[r] = (idx < nValid);
+      kReg[r] = vReg[r] ? f2u(SC.v[idx]) : 0u;
     }
+
+    for (int pass = 0; pass < 4; ++pass) {
+      if (sDone != 0u) break;
+      uint shift = uint(24 - pass * 8);
+      uint pref = sPrefix;
+      uint mask = sMask;
+      uint rem = sRem;
+      if (tid < 256u) hist[tid] = 0u;
+      barrier();
+
+      [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        hist_add(kReg[r], vReg[r] && ((kReg[r] & mask) == pref), shift, lane);
+      }
+      barrier();
+      select_bucket(tid, sg, lane, pref, mask, rem, shift);
+    }
+
+    uint thresh = sPrefix;
+    uint tmask = sMask;
+    uint outBase = 0u;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+      uint idx = r * 512u + tid;
+      emit_step(OUT, idx, vReg[r] && ((kReg[r] & tmask) > thresh), sg, lane, outBase);
+    }
+    uint need = (kSel > outBase) ? (kSel - outBase) : 0u;
+    uint emitted = 0u;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+      if (emitted < need) {
+        uint idx = r * 512u + tid;
+        emit_eq_step(OUT, idx, vReg[r] && ((kReg[r] & tmask) == thresh), sg, lane, outBase, need, emitted);
+      }
+    }
+    return;
+  }
+
+  // Streaming path for arbitrary contexts (> 4096 tokens)
+  for (int pass = 0; pass < 4; ++pass) {
+    if (sDone != 0u) break;
+    uint shift = uint(24 - pass * 8);
+    uint pref = sPrefix;
+    uint mask = sMask;
+    uint rem = sRem;
+    if (tid < 256u) hist[tid] = 0u;
+    barrier();
+
+    for (uint base = 0u; base < nValid; base += 512u) {
+      uint idx = base + tid;
+      bool valid = idx < nValid;
+      uint key = valid ? f2u(SC.v[idx]) : 0u;
+      hist_add(key, valid && ((key & mask) == pref), shift, lane);
+    }
+    barrier();
+    select_bucket(tid, sg, lane, pref, mask, rem, shift);
+  }
+
+  uint thresh = sPrefix;
+  uint tmask = sMask;
+  uint outBase = 0u;
+  for (uint base = 0u; base < nValid; base += 512u) {
+    uint idx = base + tid;
+    bool gt = (idx < nValid) && ((f2u(SC.v[idx]) & tmask) > thresh);
+    emit_step(OUT, idx, gt, sg, lane, outBase);
+  }
+  uint need = (kSel > outBase) ? (kSel - outBase) : 0u;
+  uint emitted = 0u;
+  for (uint base = 0u; base < nValid && emitted < need; base += 512u) {
+    uint idx = base + tid;
+    bool eq = (idx < nValid) && ((f2u(SC.v[idx]) & tmask) == thresh);
+    emit_eq_step(OUT, idx, eq, sg, lane, outBase, need, emitted);
   }
 }

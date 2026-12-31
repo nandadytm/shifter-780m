@@ -1,0 +1,107 @@
+#version 460
+// Grouped MoE indirect EXL3 activation quantizer (RESIDUAL=0 for WMMA!).
+// Reads expert = sel[pair], xRow = (tokMap != 0) ? tokMap[pair] : pair, looks up desc[expert].suh,
+// optionally applies ClampedReLU2, then H128 -> INT8.
+// Grid: (nPairs, 1, 1), local_size_x = 256.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint CLAMP_RELU2 = 0;
+layout(constant_id = 1) const uint IN_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, desc, sel, tokMap, out_;
+  uint K, xStride, outStride;
+  float clampScale;
+} p;
+
+shared float shMax[8];
+shared float shSum[8];
+shared uvec2 shH[2048]; // K <= 8192
+
+vec4 load_row(uint64_t xBase, uint64_t suhAddr, uint qidx) {
+  vec4 v;
+  if (IN_FP16 != 0u) {
+    uvec2 xp = V2U(xBase).v[qidx];
+    v = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+  } else {
+    v = F4(xBase).v[qidx];
+  }
+  if (CLAMP_RELU2 != 0u) {
+    float c = p.clampScale;
+    float invC = 1.0 / c;
+    v.x = (v.x > 0.0) ? pow(c * tanh(clamp(v.x * invC, -18.0, 18.0)), 2.0) : 0.0;
+    v.y = (v.y > 0.0) ? pow(c * tanh(clamp(v.y * invC, -18.0, 18.0)), 2.0) : 0.0;
+    v.z = (v.z > 0.0) ? pow(c * tanh(clamp(v.z * invC, -18.0, 18.0)), 2.0) : 0.0;
+    v.w = (v.w > 0.0) ? pow(c * tanh(clamp(v.w * invC, -18.0, 18.0)), 2.0) : 0.0;
+  }
+  if (suhAddr != uint64_t(0)) {
+    uvec2 sp = V2U(suhAddr).v[qidx];
+    v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+  }
+  return v;
+}
+
+void main() {
+  uint slot = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nBlocks = p.K >> 7u;
+
+  uint expert = U32(p.sel).v[slot];
+  uint64_t dBase = p.desc + uint64_t(expert) * 32ul;
+  uint64_t suhAddr = U64(dBase + 8ul).v[0];
+  uint xSlot = (p.tokMap != uint64_t(0)) ? U32(p.tokMap).v[slot] : slot;
+  uint64_t xBase = p.x + uint64_t(xSlot) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2ul : 4ul);
+  bool useLds = (p.K <= 8192u);
+
+  float lmax = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 v = load_row(xBase, suhAddr, qidx);
+    had128_wave(v, lane);
+    if (useLds) {
+      vec4 vc = clamp(v, vec4(-65504.0), vec4(65504.0));
+      shH[qidx] = uvec2(packHalf2x16(vc.xy), packHalf2x16(vc.zw));
+    }
+    lmax = max(lmax, max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+  }
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shMax[sg] = lmax;
+  barrier();
+  float amax = subgroupMax(lane < 8u ? shMax[lane] : 0.0);
+  float q1 = max(amax, 1e-12) / 127.0;
+  float invQ1 = 1.0 / q1;
+
+  uint64_t outBase = p.out_ + uint64_t(slot) * uint64_t(p.outStride);
+  float lsum = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 v;
+    if (useLds) {
+      uvec2 hp = shH[qidx];
+      v = vec4(unpackHalf2x16(hp.x), unpackHalf2x16(hp.y));
+    } else {
+      v = load_row(xBase, suhAddr, qidx);
+      had128_wave(v, lane);
+    }
+    ivec4 qi1 = ivec4(clamp(round(v * invQ1), vec4(-127.0), vec4(127.0)));
+    uint pack1 = (uint(qi1.x) & 0xFFu) | ((uint(qi1.y) & 0xFFu) << 8u)
+               | ((uint(qi1.z) & 0xFFu) << 16u) | ((uint(qi1.w) & 0xFFu) << 24u);
+    U32(outBase + EXL3_A1_OFF).v[qidx] = pack1;
+    lsum += q1 * float(qi1.x + qi1.y + qi1.z + qi1.w);
+  }
+  lsum = subgroupAdd(lsum);
+  if (subgroupElect()) shSum[sg] = lsum;
+  barrier();
+  if (sg == 0u) {
+    float tot = subgroupAdd(lane < 8u ? shSum[lane] : 0.0);
+    if (lane == 0u) {
+      F32(outBase).v[0] = q1;
+      F32(outBase).v[1] = 0.0;
+      F32(outBase).v[2] = tot;
+      U32(outBase).v[3] = 0u;
+    }
+  }
+}

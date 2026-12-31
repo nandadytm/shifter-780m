@@ -1,0 +1,54 @@
+#version 460
+// Tiled batched NemoChonk DSA Lightning Indexer scorer (loads kIdx[s] ONCE per 8 queries!).
+// 8x less DRAM/L2 traffic than nc_dsa_score at 4K/16K prefill.
+// Grid: ((kvLen + 3) / 4, (T + 7) / 8, 1), local_size_x = 128 (4 subgroups = 4 key positions/WG).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint IDX_FP16 = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIdx, kIdx, wRaw, scores;
+  uint pos0, T, kvLen, idxH, idxD, scoreStride;
+  float weightScale;
+  uint pad_;
+} p;
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint s = gl_WorkGroupID.x * 4u + sg;
+  uint t0 = gl_WorkGroupID.y * 8u;
+  if (s >= p.kvLen) return;
+  uint nt = min(8u, p.T - t0);
+
+  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(p.idxD) * (IDX_FP16 != 0u ? 2ul : 4ul);
+  float k0 = (lane +  0u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane +  0u]) : F32(kBase).v[lane +  0u]) : 0.0;
+  float k1 = (lane + 32u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane + 32u]) : F32(kBase).v[lane + 32u]) : 0.0;
+  float k2 = (lane + 64u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane + 64u]) : F32(kBase).v[lane + 64u]) : 0.0;
+  float k3 = (lane + 96u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane + 96u]) : F32(kBase).v[lane + 96u]) : 0.0;
+
+  for (uint j = 0u; j < nt; ++j) {
+    uint t = t0 + j;
+    if (s > p.pos0 + t) {
+      if (lane == 0u) F32(p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul).v[s] = -1e30;
+      continue;
+    }
+    uint64_t qBase = p.qIdx + uint64_t(t) * uint64_t(p.idxH) * uint64_t(p.idxD) * 4ul;
+    uint64_t wBase = p.wRaw + uint64_t(t) * uint64_t(p.idxH) * 4ul;
+    float total = 0.0;
+    for (uint h = 0u; h < p.idxH; ++h) {
+      uint64_t qh = qBase + uint64_t(h) * uint64_t(p.idxD) * 4ul;
+      float acc = 0.0;
+      if (lane +  0u < p.idxD) acc += F32(qh).v[lane +  0u] * k0;
+      if (lane + 32u < p.idxD) acc += F32(qh).v[lane + 32u] * k1;
+      if (lane + 64u < p.idxD) acc += F32(qh).v[lane + 64u] * k2;
+      if (lane + 96u < p.idxD) acc += F32(qh).v[lane + 96u] * k3;
+      float dotv = subgroupAdd(acc);
+      float w = F32(wBase).v[h] * p.weightScale;
+      total += max(0.0, dotv) * w;
+    }
+    if (lane == 0u) F32(p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul).v[s] = total;
+  }
+}

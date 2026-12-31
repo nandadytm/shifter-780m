@@ -1,11 +1,10 @@
 #version 460
-// NemoChonk GDP Mamba2-style gated per-head RMSNorm (norm_before_gate = False).
-//   u = o * silu(z)
-//   out = u * rsqrt(mean_dv(u^2) + eps) * o_norm[h * Dv + d]
-// Grid: (T, H, 1), local_size_x = 64 (supports Dv <= 64).
+// NemoChonk GDP Mamba2-style gated per-head RMSNorm (zero-barrier Wave32!).
+// Grid: (T, H, 1), local_size_x = 32 (supports Dv <= 64).
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 32) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t oIn, zIn, oNorm, out_;
@@ -14,24 +13,17 @@ layout(push_constant, scalar) uniform P {
   uint pad_;
 } p;
 
-shared float s_red[64];
-
 void main() {
   uint t = gl_WorkGroupID.x;
   uint h = gl_WorkGroupID.y;
-  uint d = gl_LocalInvocationID.x;
+  uint lane = gl_LocalInvocationID.x;
 
-  uint idx = (t * p.H + h) * p.Dv + d;
-  float u = (d < p.Dv) ? (F32(p.oIn).v[idx] * silu(F32(p.zIn).v[idx])) : 0.0;
-  s_red[d] = u * u;
-  barrier();
-  for (uint off = 32u; off > 0u; off >>= 1u) {
-    if (d < off) s_red[d] += s_red[d + off];
-    barrier();
-  }
-  if (d < p.Dv) {
-    float inv = inversesqrt(s_red[0] / float(p.Dv) + p.eps);
-    float w = bf16_at(p.oNorm, h * p.Dv + d);
-    F32(p.out_).v[idx] = u * inv * w;
-  }
+  uint base = (t * p.H + h) * p.Dv;
+  uint d0 = lane, d1 = lane + 32u;
+  float u0 = (d0 < p.Dv) ? (F32(p.oIn).v[base + d0] * silu(F32(p.zIn).v[base + d0])) : 0.0;
+  float u1 = (d1 < p.Dv) ? (F32(p.oIn).v[base + d1] * silu(F32(p.zIn).v[base + d1])) : 0.0;
+  float ss = subgroupAdd(u0 * u0 + u1 * u1);
+  float inv = inversesqrt(ss / float(p.Dv) + p.eps);
+  if (d0 < p.Dv) F32(p.out_).v[base + d0] = u0 * inv * bf16_at(p.oNorm, h * p.Dv + d0);
+  if (d1 < p.Dv) F32(p.out_).v[base + d1] = u1 * inv * bf16_at(p.oNorm, h * p.Dv + d1);
 }

@@ -1,15 +1,13 @@
 #version 460
-// NemoChonk GDP (Gated DeltaProduct) P-Householder linear attention recurrence.
-// One workgroup per (head h, value row iv): keeps state[h, iv, 0..Dk-1] in 1 register/thread!
-//   qkv: [T, dTot] FP32 (q_tilde || k_tilde || v_tilde), head-before-Householder order.
-//   aIn: [T, H] FP32 raw decay logits,  bIn: [T, H, P] FP32 raw beta logits.
-//   aLog, dtBias: [H] BF16.
-//   state: [H, Dv, Dk] FP32 (updated in-place).
-//   out_:  [T, H, Dv] FP32.
-// Grid: (H, Dv, 1), local_size_x = 128 (supports Dk <= 128).
+// NemoChonk GDP (Gated DeltaProduct) P-Householder linear attention recurrence (zero-barrier Wave32!).
+// One Wave32 per (head h, value row iv): keeps state[h, iv, 0..Dk-1] 100% in VGPRs (4 floats/lane for Dk=128).
+// ZERO shared memory, ZERO barriers inside the T-step loop (uses subgroupAdd only!).
+// Grid: (H, Dv, 1), local_size_x = 32 (supports Dk <= 128).
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 32) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, aIn, bIn, aLog, dtBias, state, out_;
@@ -18,72 +16,111 @@ layout(push_constant, scalar) uniform P {
   uint hasDecayMin;
 } p;
 
-shared float s_red[128];
-
-float wg_sum(float v, uint tid) {
-  s_red[tid] = v;
-  barrier();
-  for (uint off = 64u; off > 0u; off >>= 1u) {
-    if (tid < off) s_red[tid] += s_red[tid + off];
-    barrier();
-  }
-  float res = s_red[0];
-  barrier();
-  return res;
-}
-
 void main() {
   uint h = gl_WorkGroupID.x;
   uint iv = gl_WorkGroupID.y;
-  uint d = gl_LocalInvocationID.x;
+  uint lane = gl_LocalInvocationID.x;
 
   uint dQ = p.H * p.Dk;
   uint dK = p.H * p.Ph * p.Dk;
   uint64_t stBase = p.state + (uint64_t(h) * uint64_t(p.Dv) + uint64_t(iv)) * uint64_t(p.Dk) * 4ul;
-  float s = (d < p.Dk) ? F32(stBase).v[d] : 0.0;
 
   float aLogH = bf16_at(p.aLog, h);
   float dtBiasH = bf16_at(p.dtBias, h);
   float negExpALog = -exp(aLogH);
   float qScale = inversesqrt(float(p.Dk));
 
+  // Fast coalesced vec4 path for real model Dk == 128 (4 consecutive dims/lane)
+  if (p.Dk == 128u) {
+    vec4 s = F4(stBase).v[lane];
+    uint64_t rowBase = p.qkv;
+    uint64_t rowStep = uint64_t(p.dTot) * 4ul;
+    uint64_t aPtr = p.aIn + uint64_t(h) * 4ul;
+    uint64_t aStep = uint64_t(p.H) * 4ul;
+    uint64_t bPtr = p.bIn + uint64_t(h) * uint64_t(p.Ph) * 4ul;
+    uint64_t bStep = uint64_t(p.H) * uint64_t(p.Ph) * 4ul;
+    uint64_t oPtr = p.out_ + (uint64_t(h) * uint64_t(p.Dv) + uint64_t(iv)) * 4ul;
+    uint64_t oStep = uint64_t(p.H) * uint64_t(p.Dv) * 4ul;
+    uint qVecOff = (h * 128u) >> 2u;
+    uint kBaseVec = (dQ + h * p.Ph * 128u) >> 2u;
+    uint vBaseF = dQ + dK + h * p.Ph * p.Dv + iv;
+
+    for (uint t = 0u; t < p.T; ++t) {
+      float aVal = F32(aPtr).v[0];
+      float g = negExpALog * softplus(aVal + dtBiasH);
+      if (p.hasDecayMin != 0u && g < p.decayMin) g = p.decayMin;
+      s *= exp(g);
+
+      for (uint hp = 0u; hp < p.Ph; ++hp) {
+        vec4 kv = F4(rowBase).v[kBaseVec + hp * 32u + lane];
+        float kNorm2 = subgroupAdd(dot(kv, kv));
+        kv *= inversesqrt(kNorm2 + 1e-6);
+
+        float pred = subgroupAdd(dot(s, kv));
+        float vt = F32(rowBase).v[vBaseF + hp * p.Dv];
+        float beta = sigmoid(F32(bPtr).v[hp]);
+        s += ((vt - pred) * beta) * kv;
+      }
+
+      vec4 qv = F4(rowBase).v[qVecOff + lane];
+      float qNorm2 = subgroupAdd(dot(qv, qv));
+      qv *= inversesqrt(qNorm2 + 1e-6) * qScale;
+      float ot = subgroupAdd(dot(s, qv));
+      if (lane == 0u) F32(oPtr).v[0] = ot;
+
+      rowBase += rowStep;
+      aPtr += aStep;
+      bPtr += bStep;
+      oPtr += oStep;
+    }
+    F4(stBase).v[lane] = s;
+    return;
+  }
+
+  // Generic Wave32 path for arbitrary Dk <= 128
+  float s0 = (lane +  0u < p.Dk) ? F32(stBase).v[lane +  0u] : 0.0;
+  float s1 = (lane + 32u < p.Dk) ? F32(stBase).v[lane + 32u] : 0.0;
+  float s2 = (lane + 64u < p.Dk) ? F32(stBase).v[lane + 64u] : 0.0;
+  float s3 = (lane + 96u < p.Dk) ? F32(stBase).v[lane + 96u] : 0.0;
+
   for (uint t = 0u; t < p.T; ++t) {
     uint64_t rowBase = p.qkv + uint64_t(t) * uint64_t(p.dTot) * 4ul;
-
     float aVal = F32(p.aIn + uint64_t(t) * uint64_t(p.H) * 4ul).v[h];
     float g = negExpALog * softplus(aVal + dtBiasH);
     if (p.hasDecayMin != 0u && g < p.decayMin) g = p.decayMin;
     float decay = exp(g);
-    s *= decay;
+    s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
 
-    // P Householder updates in order
     for (uint hp = 0u; hp < p.Ph; ++hp) {
       uint kOff = dQ + (h * p.Ph + hp) * p.Dk;
       uint vOff = dQ + dK + (h * p.Ph + hp) * p.Dv + iv;
-      float kv = (d < p.Dk) ? F32(rowBase).v[kOff + d] : 0.0;
-      float kNorm2 = wg_sum(kv * kv, d);
-      kv *= inversesqrt(kNorm2 + 1e-6);
-
-      float pred = wg_sum(s * kv, d);
+      float k0 = (lane +  0u < p.Dk) ? F32(rowBase).v[kOff + lane +  0u] : 0.0;
+      float k1 = (lane + 32u < p.Dk) ? F32(rowBase).v[kOff + lane + 32u] : 0.0;
+      float k2 = (lane + 64u < p.Dk) ? F32(rowBase).v[kOff + lane + 64u] : 0.0;
+      float k3 = (lane + 96u < p.Dk) ? F32(rowBase).v[kOff + lane + 96u] : 0.0;
+      float kInv = inversesqrt(subgroupAdd(k0*k0 + k1*k1 + k2*k2 + k3*k3) + 1e-6);
+      k0 *= kInv; k1 *= kInv; k2 *= kInv; k3 *= kInv;
+      float pred = subgroupAdd(s0*k0 + s1*k1 + s2*k2 + s3*k3);
       float vt = F32(rowBase).v[vOff];
       float bVal = F32(p.bIn + (uint64_t(t) * uint64_t(p.H) + h) * uint64_t(p.Ph) * 4ul).v[hp];
-      float beta = sigmoid(bVal);
-      float delta = (vt - pred) * beta;
-      s += delta * kv;
+      float delta = (vt - pred) * sigmoid(bVal);
+      s0 += delta * k0; s1 += delta * k1; s2 += delta * k2; s3 += delta * k3;
     }
 
-    // Read out with L2-normalized scaled query
     uint qOff = h * p.Dk;
-    float qv = (d < p.Dk) ? F32(rowBase).v[qOff + d] : 0.0;
-    float qNorm2 = wg_sum(qv * qv, d);
-    qv *= inversesqrt(qNorm2 + 1e-6) * qScale;
-    float ot = wg_sum(s * qv, d);
-    if (d == 0u) {
+    float q0 = (lane +  0u < p.Dk) ? F32(rowBase).v[qOff + lane +  0u] : 0.0;
+    float q1 = (lane + 32u < p.Dk) ? F32(rowBase).v[qOff + lane + 32u] : 0.0;
+    float q2 = (lane + 64u < p.Dk) ? F32(rowBase).v[qOff + lane + 64u] : 0.0;
+    float q3 = (lane + 96u < p.Dk) ? F32(rowBase).v[qOff + lane + 96u] : 0.0;
+    float qInv = inversesqrt(subgroupAdd(q0*q0 + q1*q1 + q2*q2 + q3*q3) + 1e-6) * qScale;
+    float ot = subgroupAdd(s0*q0 + s1*q1 + s2*q2 + s3*q3) * qInv;
+    if (lane == 0u) {
       F32(p.out_ + (uint64_t(t) * uint64_t(p.H) + h) * uint64_t(p.Dv) * 4ul).v[iv] = ot;
     }
   }
 
-  if (d < p.Dk) {
-    F32(stBase).v[d] = s;
-  }
+  if (lane +  0u < p.Dk) F32(stBase).v[lane +  0u] = s0;
+  if (lane + 32u < p.Dk) F32(stBase).v[lane + 32u] = s1;
+  if (lane + 64u < p.Dk) F32(stBase).v[lane + 64u] = s2;
+  if (lane + 96u < p.Dk) F32(stBase).v[lane + 96u] = s3;
 }

@@ -1,7 +1,6 @@
 #version 460
-// NemoChonk MoE router top-K selection + NORMALIZED_SIGMOID weighting.
-// Reads logits[0..E-1] FP32 produced by nc_moe_router_logits.comp (only 2 KB!).
-// Grid: (1, 1, 1), local_size_x = 256 (supports E <= 512).
+// NemoChonk MoE router top-K selection + NORMALIZED_SIGMOID weighting (supports batched T!).
+// Grid: (T, 1, 1), local_size_x = 256 (supports E <= 512).
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
@@ -19,9 +18,14 @@ shared float s_bestV[256];
 shared uint s_bestI[256];
 
 void main() {
+  uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
+  uint64_t lgBase = p.logits + uint64_t(t) * uint64_t(p.E) * 4ul;
+  uint64_t iBase  = p.outIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
+  uint64_t wBase  = p.outW   + uint64_t(t) * uint64_t(p.topK) * 4ul;
+
   for (uint e = tid; e < p.E; e += 256u) {
-    float lg = F32(p.logits).v[e];
+    float lg = F32(lgBase).v[e];
     float sc = sigmoid(lg);
     float b = (BIAS_F32 != 0u) ? F32(p.routerBias).v[e] : float(F16(p.routerBias).v[e]);
     s_score[e] = sc;
@@ -53,9 +57,9 @@ void main() {
     }
     if (tid == 0u) {
       uint chosen = s_bestI[0];
-      U32(p.outIdx).v[k] = chosen;
+      U32(iBase).v[k] = chosen;
       float w = s_score[chosen];
-      F32(p.outW).v[k] = w;
+      F32(wBase).v[k] = w;
       wSum += w;
       s_sel[chosen] = -1e31;
     }
@@ -63,6 +67,6 @@ void main() {
   }
   if (tid == 0u) {
     float inv = p.routedScale / max(wSum, 1e-20);
-    for (uint k = 0u; k < p.topK; ++k) F32(p.outW).v[k] *= inv;
+    for (uint k = 0u; k < p.topK; ++k) F32(wBase).v[k] *= inv;
   }
 }

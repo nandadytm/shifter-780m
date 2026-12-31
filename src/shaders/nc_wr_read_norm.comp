@@ -1,9 +1,9 @@
 #version 460
 // NemoChonk 3-stream Wide Residual reader fused with optional RMSNorm.
-//   mix[t, d] = sum_{s=0..S-1} sigmoid(read_logit[s]) * streams[t, s, d]
-//   out[t, d] = (hasNorm != 0) ? (mix * rsqrt(mean(mix^2) + eps) * norm_w[d]) : mix
+// Upgraded: coalesced vec4 (F4) loads, single-pass LDS cache (D <= 4096), subgroupAdd (1 barrier vs 8!).
 // Grid: (T, 1, 1), local_size_x = 256.
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SINGLE_STREAM = 0;
@@ -14,12 +14,15 @@ layout(push_constant, scalar) uniform P {
   float eps;
 } p;
 
-shared float s_red[256];
+shared float s_sum[8];
 shared float s_alpha[8];
+shared vec4  s_mix[1024]; // 16 KiB: holds up to D = 4096 in single pass!
 
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
 
   if (SINGLE_STREAM != 0u) {
     if (tid == 0u) s_alpha[0] = 1.0;
@@ -29,29 +32,53 @@ void main() {
   barrier();
 
   uint64_t base = p.streams + uint64_t(t) * uint64_t(p.S) * uint64_t(p.D) * 4ul;
+  uint64_t outBase = p.out_ + uint64_t(t) * uint64_t(p.D) * 4ul;
+  uint nVec = p.D >> 2u;
+  bool useVec = ((p.D & 3u) == 0u) && (nVec <= 1024u);
+
+  if (useVec) {
+    float ss = 0.0;
+    for (uint i = tid; i < nVec; i += 256u) {
+      vec4 acc = vec4(0.0);
+      for (uint s = 0u; s < p.S; ++s) {
+        acc += F4(base + uint64_t(s) * uint64_t(p.D) * 4ul).v[i] * s_alpha[s];
+      }
+      s_mix[i] = acc;
+      ss += dot(acc, acc);
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) s_sum[sg] = ss;
+    barrier();
+    float tot = subgroupAdd(lane < 8u ? s_sum[lane] : 0.0);
+    float inv = (p.hasNorm != 0u) ? inversesqrt(tot / float(p.D) + p.eps) : 1.0;
+
+    for (uint i = tid; i < nVec; i += 256u) {
+      vec4 y = s_mix[i] * inv;
+      if (p.hasNorm != 0u) {
+        uint d = i * 4u;
+        y *= vec4(bf16_at(p.normW, d + 0u), bf16_at(p.normW, d + 1u),
+                  bf16_at(p.normW, d + 2u), bf16_at(p.normW, d + 3u));
+      }
+      F4(outBase).v[i] = y;
+    }
+    return;
+  }
+
+  // Fallback for arbitrary D
   float ss = 0.0;
   for (uint d = tid; d < p.D; d += 256u) {
     float acc = 0.0;
-    for (uint s = 0u; s < p.S; ++s) {
-      acc += F32(base + uint64_t(s) * uint64_t(p.D) * 4ul).v[d] * s_alpha[s];
-    }
+    for (uint s = 0u; s < p.S; ++s) acc += F32(base + uint64_t(s) * uint64_t(p.D) * 4ul).v[d] * s_alpha[s];
     ss += acc * acc;
   }
-
-  s_red[tid] = ss;
+  ss = subgroupAdd(ss);
+  if (subgroupElect()) s_sum[sg] = ss;
   barrier();
-  for (uint off = 128u; off > 0u; off >>= 1u) {
-    if (tid < off) s_red[tid] += s_red[tid + off];
-    barrier();
-  }
-  float inv = (p.hasNorm != 0u) ? inversesqrt(s_red[0] / float(p.D) + p.eps) : 1.0;
-
-  uint64_t outBase = p.out_ + uint64_t(t) * uint64_t(p.D) * 4ul;
+  float tot = subgroupAdd(lane < 8u ? s_sum[lane] : 0.0);
+  float inv = (p.hasNorm != 0u) ? inversesqrt(tot / float(p.D) + p.eps) : 1.0;
   for (uint d = tid; d < p.D; d += 256u) {
     float acc = 0.0;
-    for (uint s = 0u; s < p.S; ++s) {
-      acc += F32(base + uint64_t(s) * uint64_t(p.D) * 4ul).v[d] * s_alpha[s];
-    }
+    for (uint s = 0u; s < p.S; ++s) acc += F32(base + uint64_t(s) * uint64_t(p.D) * 4ul).v[d] * s_alpha[s];
     float y = acc * inv;
     if (p.hasNorm != 0u) y *= bf16_at(p.normW, d);
     F32(outBase).v[d] = y;

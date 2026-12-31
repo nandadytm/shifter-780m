@@ -1,10 +1,7 @@
 #version 460
 // NemoChonk GDP fused depthwise causal conv1d (k=4) + SiLU + state shift.
-// qkvIn layout:  [T, dTot] FP32 (concat of q0, k0, v0)
-// convW layout:  [dTot, K] BF16 (HF mixer.conv1d.weight)
-// convState:     [dTot, K-1] FP32 (updated in-place with final K-1 inputs)
-// qkvOut layout: [T, dTot] FP32
-// Grid: ((dTot + 255) / 256, 1, 1), local_size_x = 256.
+// Supports 2D parallel T-tiled prefill: grid = ((dTot/4 + 63)/64, (T + 63)/64, 1) with ZERO extra syncs!
+// For gl_NumWorkGroups.y == 1: legacy single-WG-per-channel path (T=1 decode / small tests).
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
@@ -15,6 +12,43 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 void main() {
+  // Fast parallel T-tiled F4 path for prefill (p.K == 4 && dTot % 4 == 0 && grid.y > 1)
+  if (gl_NumWorkGroups.y > 1u && p.K == 4u && ((p.dTot & 3u) == 0u)) {
+    uint c4 = gl_GlobalInvocationID.x;
+    uint nVec = p.dTot >> 2u;
+    if (c4 >= nVec) return;
+    uint t0 = gl_WorkGroupID.y * 64u;
+    uint t1 = min(t0 + 64u, p.T);
+    uint c = c4 * 4u;
+    uint64_t sBase = p.convState + uint64_t(c) * 3ul * 4ul;
+
+    vec4 w0 = vec4(bf16_at(p.convW + (uint64_t(c+0u)*4ul)*2ul, 0u), bf16_at(p.convW + (uint64_t(c+1u)*4ul)*2ul, 0u),
+                   bf16_at(p.convW + (uint64_t(c+2u)*4ul)*2ul, 0u), bf16_at(p.convW + (uint64_t(c+3u)*4ul)*2ul, 0u));
+    vec4 w1 = vec4(bf16_at(p.convW + (uint64_t(c+0u)*4ul)*2ul, 1u), bf16_at(p.convW + (uint64_t(c+1u)*4ul)*2ul, 1u),
+                   bf16_at(p.convW + (uint64_t(c+2u)*4ul)*2ul, 1u), bf16_at(p.convW + (uint64_t(c+3u)*4ul)*2ul, 1u));
+    vec4 w2 = vec4(bf16_at(p.convW + (uint64_t(c+0u)*4ul)*2ul, 2u), bf16_at(p.convW + (uint64_t(c+1u)*4ul)*2ul, 2u),
+                   bf16_at(p.convW + (uint64_t(c+2u)*4ul)*2ul, 2u), bf16_at(p.convW + (uint64_t(c+3u)*4ul)*2ul, 2u));
+    vec4 w3 = vec4(bf16_at(p.convW + (uint64_t(c+0u)*4ul)*2ul, 3u), bf16_at(p.convW + (uint64_t(c+1u)*4ul)*2ul, 3u),
+                   bf16_at(p.convW + (uint64_t(c+2u)*4ul)*2ul, 3u), bf16_at(p.convW + (uint64_t(c+3u)*4ul)*2ul, 3u));
+
+    vec4 h0 = (t0 >= 3u) ? F4(p.qkvIn + uint64_t(t0 - 3u) * uint64_t(p.dTot) * 4ul).v[c4]
+                         : vec4(F32(sBase + (0ul * 3ul + t0) * 4ul).v[0], F32(sBase + (1ul * 3ul + t0) * 4ul).v[0],
+                                F32(sBase + (2ul * 3ul + t0) * 4ul).v[0], F32(sBase + (3ul * 3ul + t0) * 4ul).v[0]);
+    vec4 h1 = (t0 >= 2u) ? F4(p.qkvIn + uint64_t(t0 - 2u) * uint64_t(p.dTot) * 4ul).v[c4]
+                         : vec4(F32(sBase + (0ul * 3ul + t0 + 1u) * 4ul).v[0], F32(sBase + (1ul * 3ul + t0 + 1u) * 4ul).v[0],
+                                F32(sBase + (2ul * 3ul + t0 + 1u) * 4ul).v[0], F32(sBase + (3ul * 3ul + t0 + 1u) * 4ul).v[0]);
+    vec4 h2 = (t0 >= 1u) ? F4(p.qkvIn + uint64_t(t0 - 1u) * uint64_t(p.dTot) * 4ul).v[c4]
+                         : vec4(F32(sBase + 2ul * 4ul).v[0], F32(sBase + (1ul * 3ul + 2ul) * 4ul).v[0],
+                                F32(sBase + (2ul * 3ul + 2ul) * 4ul).v[0], F32(sBase + (3ul * 3ul + 2ul) * 4ul).v[0]);
+    for (uint t = t0; t < t1; ++t) {
+      vec4 x = F4(p.qkvIn + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c4];
+      vec4 a = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+      F4(p.qkvOut + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c4] = vec4(silu(a.x), silu(a.y), silu(a.z), silu(a.w));
+      h0 = h1; h1 = h2; h2 = x;
+    }
+    return;
+  }
+
   uint c = gl_GlobalInvocationID.x;
   if (c >= p.dTot) return;
 
@@ -33,24 +67,12 @@ void main() {
   for (uint t = 0u; t < p.T; ++t) {
     float x = F32(p.qkvIn + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c];
     float acc = 0.0;
-    if (p.K == 4u) {
-      acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
-      h0 = h1;
-      h1 = h2;
-      h2 = x;
-    } else if (p.K == 3u) {
-      acc = h0 * w0 + h1 * w1 + x * w2;
-      h0 = h1;
-      h1 = x;
-    } else if (p.K == 2u) {
-      acc = h0 * w0 + x * w1;
-      h0 = x;
-    } else {
-      acc = x * w0;
-    }
+    if (p.K == 4u) { acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3; h0 = h1; h1 = h2; h2 = x; }
+    else if (p.K == 3u) { acc = h0 * w0 + h1 * w1 + x * w2; h0 = h1; h1 = x; }
+    else if (p.K == 2u) { acc = h0 * w0 + x * w1; h0 = x; }
+    else { acc = x * w0; }
     F32(p.qkvOut + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c] = silu(acc);
   }
-
   if (pm1 >= 1u) F32(sBase).v[0] = h0;
   if (pm1 >= 2u) F32(sBase).v[1] = h1;
   if (pm1 >= 3u) F32(sBase).v[2] = h2;

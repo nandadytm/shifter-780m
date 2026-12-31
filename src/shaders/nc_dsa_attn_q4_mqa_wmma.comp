@@ -1,0 +1,186 @@
+#version 460
+// FlashAttention-2 MQA-16 Q4_0 Sparse Attention via FP16 WMMA (nh=16 heads share 1 KV head!).
+// Loads & unpacks K[16,256] / V[16,256] ONCE per 16-key tile, runs 16x16x256 FP16 WMMA for Q@K^T & P@V!
+// Grid: (T, 1, 1), local_size_x = 128 (4 Wave32s, 21.5 KiB LDS -> 2-3 WGs/CU on gfx1103!).
+// Fixed fast geometry: nh <= 16, headDim = 256, kvQ4 = 1.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qIn, kCache, vCache, selIdx, out_;
+  uint nh, headDim, pos0, topK, useSparse;
+  float scale;
+  uint pad_;
+} p;
+
+const uint TK = 16u;
+const uint KS = 130u; // 260 halfs = 130 uints (bank-conflict-free!)
+const uint PS = 10u;  // 20 halfs = 10 uints
+const float LOG2E = 1.4426950408889634;
+
+shared uint  ShQ[16u * KS];   // 8,320 B: Q[16, 256] FP16
+shared uint  ShKV[TK * KS];   // 8,320 B: K[16, 256] or V[16, 256] FP16
+shared float tmpS[4][256];    // 4,096 B: partial S[16, 16] per wave
+shared uint  ShP[16u * PS];   //   640 B: P[16, 16] FP16
+shared float sM[16];          //    64 B: running max per head
+shared float sL[16];          //    64 B: running denom per head
+shared float sAlpha[16];      //    64 B: rescale factor per head
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;             // 0..3
+  uint lane = gl_SubgroupInvocationID; // 0..31
+  uint scaleOff = 128u;
+  uint rowBytes = 144u;
+  uint scIdx = lane >> 2u;
+  float scLog2 = p.scale * LOG2E;
+
+  if (tid < 16u) {
+    sM[tid] = -1e30;
+    sL[tid] = 0.0;
+  }
+
+  // Load Q[16, 256] FP32 -> packed FP16 into ShQ (128 threads x 16 pairs = 2048 pairs)
+  for (uint i = tid; i < 2048u; i += 128u) {
+    uint h = i >> 7u;      // 0..15
+    uint c2 = i & 127u;    // 0..127
+    uint pk = 0u;
+    if (h < p.nh) {
+      uint64_t qPtr = p.qIn + ((uint64_t(t) * uint64_t(p.nh) + h) * 256ul) * 4ul;
+      pk = packHalf2x16(vec2(F32(qPtr).v[c2 * 2u], F32(qPtr).v[c2 * 2u + 1u]));
+    }
+    ShQ[h * KS + c2] = pk;
+  }
+
+  // Output accumulator O[0..3]: each wave owns cols [sg*64 .. sg*64 + 63] (4 tiles of 16x16 FP32!)
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O[4];
+  [[unroll]] for (uint j = 0u; j < 4u; ++j)
+    O[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  uint nValid = p.pos0 + t + 1u;
+  uint nIter = (p.useSparse != 0u) ? min(p.topK, nValid) : nValid;
+  uint64_t idxBase = p.selIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
+  barrier();
+
+  for (uint base = 0u; base < nIter; base += TK) {
+    uint cnt = min(TK, nIter - base);
+
+    // 1. Load & unpack K[16, 256] Q4_0 -> FP16 ShKV (4 waves x 4 keys = 16 keys)
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+      uint k = s * 4u + sg;
+      if (k < cnt) {
+        uint ks = (p.useSparse != 0u) ? U32(idxBase).v[base + k] : (base + k);
+        uint64_t kRow = p.kCache + uint64_t(ks) * uint64_t(rowBytes);
+        int kw = int(U32(kRow).v[lane]);
+        float sc = float(F16(kRow + uint64_t(scaleOff)).v[scIdx]) * (1.0 / 7.0);
+        uint dst = k * KS + lane * 4u;
+        ShKV[dst + 0u] = packHalf2x16(vec2(float(bitfieldExtract(kw,  0, 4)), float(bitfieldExtract(kw,  4, 4))) * sc);
+        ShKV[dst + 1u] = packHalf2x16(vec2(float(bitfieldExtract(kw,  8, 4)), float(bitfieldExtract(kw, 12, 4))) * sc);
+        ShKV[dst + 2u] = packHalf2x16(vec2(float(bitfieldExtract(kw, 16, 4)), float(bitfieldExtract(kw, 20, 4))) * sc);
+        ShKV[dst + 3u] = packHalf2x16(vec2(float(bitfieldExtract(kw, 24, 4)), float(bitfieldExtract(kw, 28, 4))) * sc);
+      } else {
+        uint dst = k * KS + lane * 4u;
+        ShKV[dst + 0u] = 0u; ShKV[dst + 1u] = 0u; ShKV[dst + 2u] = 0u; ShKV[dst + 3u] = 0u;
+      }
+    }
+    barrier();
+
+    // 2. Split-K FP16 WMMA: S = Q[16, 256] @ K[16, 256]^T (each wave does 64 dims = 4 k-steps!)
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Sc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, ShQ,  (sg * 4u + kk) * 8u, KS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, ShKV, (sg * 4u + kk) * 8u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+      Sc = coopMatMulAdd(a, b, Sc);
+    }
+    coopMatStore(Sc, tmpS[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // 3. Load & unpack V[16, 256] Q4_0 -> FP16 ShKV (all 4 waves)
+    //    AND threads 0..15 simultaneously compute online softmax over reduced S[h, 0..cnt-1]!
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+      uint k = s * 4u + sg;
+      if (k < cnt) {
+        uint ks = (p.useSparse != 0u) ? U32(idxBase).v[base + k] : (base + k);
+        uint64_t vRow = p.vCache + uint64_t(ks) * uint64_t(rowBytes);
+        int vw = int(U32(vRow).v[lane]);
+        float sc = float(F16(vRow + uint64_t(scaleOff)).v[scIdx]) * (1.0 / 7.0);
+        uint dst = k * KS + lane * 4u;
+        ShKV[dst + 0u] = packHalf2x16(vec2(float(bitfieldExtract(vw,  0, 4)), float(bitfieldExtract(vw,  4, 4))) * sc);
+        ShKV[dst + 1u] = packHalf2x16(vec2(float(bitfieldExtract(vw,  8, 4)), float(bitfieldExtract(vw, 12, 4))) * sc);
+        ShKV[dst + 2u] = packHalf2x16(vec2(float(bitfieldExtract(vw, 16, 4)), float(bitfieldExtract(vw, 20, 4))) * sc);
+        ShKV[dst + 3u] = packHalf2x16(vec2(float(bitfieldExtract(vw, 24, 4)), float(bitfieldExtract(vw, 28, 4))) * sc);
+      } else {
+        uint dst = k * KS + lane * 4u;
+        ShKV[dst + 0u] = 0u; ShKV[dst + 1u] = 0u; ShKV[dst + 2u] = 0u; ShKV[dst + 3u] = 0u;
+      }
+    }
+    if (tid < 16u) {
+      uint h = tid;
+      float mOld = sM[h];
+      float mNew = mOld;
+      float sv[16];
+      [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+        if (k < cnt) {
+          uint idx = h * 16u + k;
+          float sc = (tmpS[0][idx] + tmpS[1][idx] + tmpS[2][idx] + tmpS[3][idx]) * scLog2;
+          sv[k] = sc;
+          mNew = max(mNew, sc);
+        } else {
+          sv[k] = -1e30;
+        }
+      }
+      float alpha = (mOld <= -1e29) ? 0.0 : exp2(mOld - mNew);
+      float lSum = sL[h] * alpha;
+      [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+        float p0 = (u * 2u + 0u < cnt) ? exp2(sv[u * 2u + 0u] - mNew) : 0.0;
+        float p1 = (u * 2u + 1u < cnt) ? exp2(sv[u * 2u + 1u] - mNew) : 0.0;
+        lSum += p0 + p1;
+        ShP[h * PS + u] = packHalf2x16(vec2(p0, p1));
+      }
+      sM[h] = mNew;
+      sL[h] = lSum;
+      sAlpha[h] = alpha;
+    }
+    barrier();
+
+    // 4. Rescale O[0..3] (RDNA3 Wave32 coopmat layout: elem r has row = 2*r + (lane>>4))
+    //    AND accumulate O[j] += P[16, 16] @ V[16, sg*64 + j*16 .. +15]!
+    uint rHalf = lane >> 4u;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aP;
+    coopMatLoad(aP, ShP, 0u, PS, gl_CooperativeMatrixLayoutRowMajor);
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        O[j][r] *= sAlpha[2u * r + rHalf];
+      }
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bV;
+      coopMatLoad(bV, ShKV, (sg * 32u + j * 8u), KS, gl_CooperativeMatrixLayoutRowMajor);
+      O[j] = coopMatMulAdd(aP, bV, O[j]);
+    }
+    barrier();
+  }
+
+  // Final normalize & write O[nh, 256] FP32
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    coopMatStore(O[j], tmpS[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+      uint idx = lane + i * 32u;
+      uint h = idx >> 4u;
+      uint cc = idx & 15u;
+      if (h < p.nh) {
+        float invL = (sL[h] > 0.0) ? (1.0 / sL[h]) : 0.0;
+        uint col = sg * 64u + j * 16u + cc;
+        F32(p.out_ + (uint64_t(t) * uint64_t(p.nh) + h) * 256ul * 4ul).v[col] = tmpS[sg][idx] * invL;
+      }
+    }
+    subgroupMemoryBarrierShared();
+  }
+}
