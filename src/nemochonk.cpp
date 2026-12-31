@@ -1253,11 +1253,19 @@ void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
   size_t i = 0;
   while (i < ids.size()) {
     size_t n = std::min<size_t>(NcState::BMAX, ids.size() - i);
+    bool last = (i + n == ids.size());
     if (n == 1) {
-      (void)nemochonk_step(ids[i], -2);
+      auto lg = nemochonk_step(ids[i], last ? -1 : -2);
+      if (last) lastLogits_ = std::move(lg);
     } else {
       std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + i + n);
-      run_nc_batch(gpu_, ck_, st, pos_, chunk, nullptr);
+      if (last) {
+        std::vector<std::vector<float>> vl;
+        run_nc_batch(gpu_, ck_, st, pos_, chunk, &vl);
+        lastLogits_ = std::move(vl.back());
+      } else {
+        run_nc_batch(gpu_, ck_, st, pos_, chunk, nullptr);
+      }
     }
     i += n;
   }

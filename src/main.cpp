@@ -567,7 +567,34 @@ int main(int argc, char **argv) try {
   }
   if (hiddenLayer >= 0) return 0;
   std::vector<uint32_t> out{tok};
-  if (o.specK > 0 && m.mtp_enabled() && gen > 1) {
+  if (o.specK > 0 && m.mtp_enabled() && gen > 1 && m.config().modelType == "nemochonk_text") {
+    int done = 1, rounds = 0, accepted = 0, drafted = 0;
+    auto gt0 = std::chrono::steady_clock::now();
+    while (done < gen) {
+      uint32_t mp = m.position() - 1u;
+      auto dl = m.nemochonk_mtp_draft(tok, mp);
+      uint32_t d1 = uint32_t(std::max_element(dl.begin(), dl.end()) - dl.begin());
+      std::vector<uint32_t> batch{tok, d1};
+      std::vector<std::vector<float>> vl;
+      m.verify_forward(batch, vl);
+      uint32_t tv1 = uint32_t(std::max_element(vl[0].begin(), vl[0].end()) - vl[0].begin());
+      ++drafted; ++rounds;
+      if (tv1 == d1 && done + 1 < gen) {
+        m.verify_commit(batch, 2u, vl[1]);
+        uint32_t tv2 = uint32_t(std::max_element(vl[1].begin(), vl[1].end()) - vl[1].begin());
+        out.push_back(tv1); out.push_back(tv2);
+        tok = tv2; done += 2; ++accepted;
+      } else {
+        m.verify_commit(batch, 1u, vl[0]);
+        out.push_back(tv1);
+        tok = tv1; done += 1;
+      }
+    }
+    double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
+    std::fprintf(stderr, "spec decode (K=1): %d tokens in %.3f s (%.1f tok/s, rounds=%d, avg=%.2f tok/rnd, accept=%d/%d = %.1f%%)\n",
+                 done - 1, gsec, (done - 1) / gsec, rounds, double(done - 1) / std::max(rounds, 1),
+                 accepted, drafted, drafted ? 100.0 * accepted / drafted : 0.0);
+  } else if (o.specK > 0 && m.mtp_enabled() && gen > 1) {
     auto argmax = [](const std::vector<float> &v) -> uint32_t {
       return uint32_t(std::max_element(v.begin(), v.end()) - v.begin());
     };
@@ -683,41 +710,14 @@ int main(int argc, char **argv) try {
                  totalDrafted ? 100.0 * totalAccepted / totalDrafted : 0.0);
   } else {
     auto gt0 = std::chrono::steady_clock::now();
-    if (o.specK > 0 && m.mtp_enabled() && m.config().modelType == "nemochonk_text") {
-      int done = 1, rounds = 0, accepted = 0, drafted = 0;
-      while (done < gen) {
-        uint32_t mp = m.position() - 1u;
-        auto dl = m.nemochonk_mtp_draft(tok, mp);
-        uint32_t d1 = uint32_t(std::max_element(dl.begin(), dl.end()) - dl.begin());
-        std::vector<uint32_t> batch{tok, d1};
-        std::vector<std::vector<float>> vl;
-        m.verify_forward(batch, vl);
-        uint32_t t1 = uint32_t(std::max_element(vl[0].begin(), vl[0].end()) - vl[0].begin());
-        ++drafted; ++rounds;
-        if (t1 == d1 && done + 1 < gen) {
-          m.verify_commit(batch, 2u, vl[1]);
-          uint32_t t2 = uint32_t(std::max_element(vl[1].begin(), vl[1].end()) - vl[1].begin());
-          out.push_back(t1); out.push_back(t2);
-          tok = t2; done += 2; ++accepted;
-        } else {
-          m.verify_commit(batch, 1u, vl[0]);
-          out.push_back(t1);
-          tok = t1; done += 1;
-        }
-      }
+    for (int g = 1; g < gen; ++g) {
+      run(tok, true);
+      out.push_back(tok);
+    }
+    if (gen > 1) {
       double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
-      std::fprintf(stderr, "spec decode (K=1): %d tokens in %.3f s (%.1f tok/s, rounds=%d, avg=%.2f tok/rnd, accept=%d/%d)\n",
-                   done - 1, gsec, (done - 1) / gsec, rounds, double(done - 1) / std::max(rounds, 1), accepted, drafted);
-    } else {
-      for (int g = 1; g < gen; ++g) {
-        run(tok, true);
-        out.push_back(tok);
-      }
-      if (gen > 1) {
-        double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
-        std::fprintf(stderr, "decode: %d tokens in %.3f s (%.1f tok/s)\n",
-                     gen - 1, gsec, (gen - 1) / gsec);
-      }
+      std::fprintf(stderr, "decode: %d tokens in %.3f s (%.1f tok/s)\n",
+                   gen - 1, gsec, (gen - 1) / gsec);
     }
   }
   for (std::size_t i = 0; i < out.size(); ++i)
