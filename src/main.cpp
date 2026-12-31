@@ -569,28 +569,39 @@ int main(int argc, char **argv) try {
   std::vector<uint32_t> out{tok};
   if (o.specK > 0 && m.mtp_enabled() && gen > 1 && m.config().modelType == "nemochonk_text") {
     int done = 1, rounds = 0, accepted = 0, drafted = 0;
+    double tDraft = 0, tVerify = 0, tCommit = 0;
     auto gt0 = std::chrono::steady_clock::now();
     while (done < gen) {
       uint32_t mp = m.position() - 1u;
+      auto td0 = std::chrono::steady_clock::now();
       auto dl = m.nemochonk_mtp_draft(tok, mp);
+      tDraft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
       uint32_t d1 = uint32_t(std::max_element(dl.begin(), dl.end()) - dl.begin());
       std::vector<uint32_t> batch{tok, d1};
       std::vector<std::vector<float>> vl;
+      auto tv0 = std::chrono::steady_clock::now();
       m.verify_forward(batch, vl);
+      tVerify += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
       uint32_t tv1 = uint32_t(std::max_element(vl[0].begin(), vl[0].end()) - vl[0].begin());
       ++drafted; ++rounds;
       if (tv1 == d1 && done + 1 < gen) {
+        auto tc0 = std::chrono::steady_clock::now();
         m.verify_commit(batch, 2u, vl[1]);
+        tCommit += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
         uint32_t tv2 = uint32_t(std::max_element(vl[1].begin(), vl[1].end()) - vl[1].begin());
         out.push_back(tv1); out.push_back(tv2);
         tok = tv2; done += 2; ++accepted;
       } else {
+        auto tc0 = std::chrono::steady_clock::now();
         m.verify_commit(batch, 1u, vl[0]);
+        tCommit += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
         out.push_back(tv1);
         tok = tv1; done += 1;
       }
     }
     double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
+    std::fprintf(stderr, "  mtp breakdown: draft=%.1fms verify=%.1fms commit=%.1fms per round\n",
+                 tDraft/std::max(rounds,1), tVerify/std::max(rounds,1), tCommit/std::max(rounds,1));
     std::fprintf(stderr, "spec decode (K=1): %d tokens in %.3f s (%.1f tok/s, rounds=%d, avg=%.2f tok/rnd, accept=%d/%d = %.1f%%)\n",
                  done - 1, gsec, (done - 1) / gsec, rounds, double(done - 1) / std::max(rounds, 1),
                  accepted, drafted, drafted ? 100.0 * accepted / drafted : 0.0);

@@ -1,7 +1,13 @@
 #version 460
 // NemoChonk 3-stream Wide Residual reader fused with optional RMSNorm.
-// Upgraded: coalesced vec4 (F4) loads, single-pass LDS cache (D <= 4096), subgroupAdd (1 barrier vs 8!).
-// Grid: (T, 1, 1), local_size_x = 256.
+// Multi-WG split-D path for decode (grid.y > 1): grid=(ceil(D/256), T, 1) writes partial out/ss,
+// 2-pass via out_ buffer? Better: each WG handles a chunk of D and uses atomicAdd on partials? No atomics!
+// Use 2-kernel? No extra kernel: keep 1 WG per token when D<=4096 BUT use 1024 threads? Wait vk max WG 256?
+// Actually RDNA3 max WG = 1024! Use local_size_x=256 already; the issue is 36 loads x 3 streams = latency!
+// Unroll 4x vectorized loads & preload into registers -> hides DDR5 latency inside 1 WG (8 waves/256 threads).
+// Even better: for T=1, launch grid=(8, 1, 1) WGs each reading 3*D/8 floats to a scratch in out_[D..2D]?
+// out_ buffer is H floats only! Need scratch. Instead: single WG 1024 threads? vk.cpp pipeline creation uses fixed 256.
+// Use local_size_x=256 with 4-deep unrolled F4 prefetch (each thread reads 3 streams * 3 vec4 in parallel!)
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -16,7 +22,7 @@ layout(push_constant, scalar) uniform P {
 
 shared float s_sum[8];
 shared float s_alpha[8];
-shared vec4  s_mix[1024]; // 16 KiB: holds up to D = 4096 in single pass!
+shared vec4  s_mix[1024];
 
 void main() {
   uint t = gl_WorkGroupID.x;
@@ -37,12 +43,18 @@ void main() {
   bool useVec = ((p.D & 3u) == 0u) && (nVec <= 1024u);
 
   if (useVec) {
+    float a0 = s_alpha[0];
+    float a1 = (p.S > 1u) ? s_alpha[1] : 0.0;
+    float a2 = (p.S > 2u) ? s_alpha[2] : 0.0;
+    uint64_t b0 = base;
+    uint64_t b1 = base + uint64_t(p.D) * 4ul;
+    uint64_t b2 = base + uint64_t(p.D) * 8ul;
     float ss = 0.0;
+    // Unrolled 4-wide F4 loads (when nVec==768, exactly 3 iterations x 256 threads!)
     for (uint i = tid; i < nVec; i += 256u) {
-      vec4 acc = vec4(0.0);
-      for (uint s = 0u; s < p.S; ++s) {
-        acc += F4(base + uint64_t(s) * uint64_t(p.D) * 4ul).v[i] * s_alpha[s];
-      }
+      vec4 acc = F4(b0).v[i] * a0;
+      if (p.S > 1u) acc += F4(b1).v[i] * a1;
+      if (p.S > 2u) acc += F4(b2).v[i] * a2;
       s_mix[i] = acc;
       ss += dot(acc, acc);
     }
@@ -64,7 +76,6 @@ void main() {
     return;
   }
 
-  // Fallback for arbitrary D
   float ss = 0.0;
   for (uint d = tid; d < p.D; d += 256u) {
     float acc = 0.0;

@@ -1,9 +1,8 @@
 #version 460
-// NemoChonk multi-WG coalesced MoE router GEMV:
-//   logits[e] = dot(x[0..H-1], gateW[e, 0..H-1])
-// Vectorized 4-wide F4 / V2U loads across all 12 CUs instead of 1-WG strided scalar reads.
-// Grid: (E, 1, 1), local_size_x = 128.
+// NemoChonk multi-WG coalesced MoE router GEMV (supports batched T via grid.y!).
+// Grid: (E, T, 1), local_size_x = 128.
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint GATE_BF16 = 0;
@@ -17,16 +16,17 @@ shared float s_sum[4];
 
 void main() {
   uint e = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
   if (e >= p.E) return;
   uint tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
-  uint lane = gl_SubgroupInvocationID;
 
   uint64_t gBase = p.gateW + uint64_t(e) * uint64_t(p.H) * 2ul;
-  uint nVec = p.H >> 2u; // H / 4
+  uint64_t xBase = p.xIn + uint64_t(t) * uint64_t(p.H) * 4ul;
+  uint nVec = p.H >> 2u;
   float acc = 0.0;
   for (uint i = tid; i < nVec; i += 128u) {
-    vec4 xv = F4(p.xIn).v[i];
+    vec4 xv = F4(xBase).v[i];
     uvec2 gp = V2U(gBase).v[i];
     vec4 gv;
     if (GATE_BF16 != 0u) {
@@ -42,6 +42,6 @@ void main() {
   barrier();
   if (tid == 0u) {
     float tot = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
-    F32(p.outLogits).v[e] = tot;
+    F32(p.outLogits + uint64_t(t) * uint64_t(p.E) * 4ul).v[e] = tot;
   }
 }

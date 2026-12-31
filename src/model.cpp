@@ -494,8 +494,30 @@ uint64_t Model::addr(const std::string &tensor) {
 // MTP draft shortlist: the ids listed in ENGINE_MTP_VOCAB_FILE first, then the default order.
 std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab) {
   const char *path = std::getenv("ENGINE_MTP_VOCAB_FILE");
-  if (!path || !*path || prop.empty())
+  if (!path || !*path)
     return prop;
+  if (prop.empty()) {
+    // Allow a standalone vocab file (e.g. frequency-ranked top-K token ids)
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error(std::string("ENGINE_MTP_VOCAB_FILE: cannot open ") + path);
+    std::vector<uint32_t> out;
+    std::vector<uint8_t> seen(vocab, 0);
+    std::string line; size_t lineNo = 0, fromFile = 0;
+    while (std::getline(f, line)) {
+      ++lineNo;
+      const size_t hash = line.find('#');
+      if (hash != std::string::npos) line.resize(hash);
+      const size_t b = line.find_first_not_of(" \t\r");
+      if (b == std::string::npos) continue;
+      char *end = nullptr;
+      const unsigned long id = std::strtoul(line.c_str() + b, &end, 10);
+      if (end == line.c_str() + b || line.find_first_not_of(" \t\r", size_t(end - line.c_str())) != std::string::npos)
+        throw std::runtime_error(std::string("ENGINE_MTP_VOCAB_FILE: bad token id at line ") + std::to_string(lineNo));
+      if (id < vocab && !seen[id]) { seen[id] = 1; out.push_back(uint32_t(id)); ++fromFile; }
+    }
+    std::fprintf(stderr, "mtp: standalone draft shortlist from %s (%zu ids)\n", path, fromFile);
+    return out;
+  }
   std::ifstream f(path);
   if (!f)
     throw std::runtime_error(std::string("ENGINE_MTP_VOCAB_FILE: cannot open ") + path);
