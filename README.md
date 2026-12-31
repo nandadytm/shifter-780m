@@ -42,6 +42,25 @@ Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can c
 
 *Measured on an AMD Ryzen 7 8745HS (Zen 4 / Radeon 780M, DDR5-5600, Mesa RADV). See [`PERFORMANCE.md`](PERFORMANCE.md) for full `llama.cpp` Vulkan comparisons. On **RDNA2 / Radeon 680M (`gfx1033`)** (Ryzen 7 7735HS, 32 GB LPDDR5), the automatic Wave32 fallback path reaches **522 tok/s** prefill (`3.67× llama.cpp` Vulkan) and **31–34 tok/s** MTP decode on Qwen4 EXL3 `3.17bpw` with full ViT vision support (contributed by [`@milkboyinchina`](https://github.com/milkboyinchina) in #29).*
 
+### Fork Additions & Benchmarks (Radeon 780M, DDR5-4800)
+
+This fork (`main`, maintained by [`nandadytm`](https://github.com/nandadytm)) extends `shifter-780m` with:
+- **Muse-Glimmer 1.5 30B EXL3** (`2.5/3.5bpw` fractional trellis, `DFlash-2` EXL3 drafter, `PASTree-16` tree verify, `LazyLLM` progressive token-pruning prefill, KV prefix cache snapshots)
+- **Qwen4-35B-A3B EXL3 true 2-slot continuous batching** (`512K` dynamic shared paged `Q4` KV pool + per-slot `MTP` speculative decoding + opt-in `DFlash-2` drafter + fractional `2.5/3.5bpw` experts)
+- **NemoChonk-Nano-95B-A7B EXL3 port** (32× GDP linear attention, 8× NoPE DSA sparse MQA, indirect mixed-bpw `{2, 2.5, 3}` MoE, `Q4_0` DSA KV, file-backed `pread` embeddings, `s125` MTP verify/rollback)
+
+*Measured on an **AMD Radeon 780M (`gfx1103`, 12 CUs, `28 GiB` GTT, Mesa RADV)** with **32 GB DDR5-4800** (`~30.5 GiB` usable OS RAM):*
+
+| Model / Configuration | Context & KV | Prefill | Decode (1-slot) | Decode (2-slot / Spec) | GTT Used | Notes |
+|---|---|---:|---:|---:|---:|---|
+| **Qwen4-35B-A3B (`EXL3 3.65bpw` ablit, 2-slot)** | `512K` dynamic paged `Q4`, `SQ5`, `MTP K=2` | — | **41.4 tok/s** *(+56% vs `K=0` `26.5`)* | **43.2 agg tok/s** *(`26.9 + 23.9`)* | `23.17 GiB` | Live tool call `40.4 tok/s` (`82.6%` acc); 4K needle `39.6 tok/s` (`ok`); LCB v6 `31/50 (62.0%)` |
+| **Qwen4-35B-A3B (`EXL3 3.65bpw` ablit, 1-slot)** | `128K` `Q8`, `SQ5`, `MTP K=3` | — | — | **41.6–51.5 tok/s** | `19.73 GiB` | Single-slot baseline (`K=3` MTP) |
+| **Qwen4-35B-A3B (`SHI4`, 1-slot)** | `128K` `Q8`, `MTP K=3` | **852–868 tok/s** *(4K chunk)* / **780–793** *(7K–9K)* | — | **36.3–39.5 tok/s** *(1K)* / **29.6–31.9** *(7K–9K)* | `24.3–24.6 GiB` | `~62.9%` avg MTP accept |
+| **Muse-Glimmer 1.5 30B (`EXL3 2.5bpw`)** | `DFlash-2` EXL3 + `LazyLLM` | **450–550 tok/s** *(`LazyLLM`)* / **157** *(4K base)* | **5.60 tok/s** *(no draft)* | **20.4–26+ tok/s** *(greedy, `DFlash-2`)* | — | `8.36 tok/rnd` on `DFlash-2` (`TM=16` WMMA conv + `CandidateSelector`) |
+| **NemoChonk-Nano-95B-A7B (`EXL3 2.18bpw`)** | `64K` `Q4_0` DSA KV, `s125` MTP | *pending real-weights* | *pending real-weights* | *pending real-weights* | `~24.95 GiB` *(`~25.86` w/ MTP)* | Phases 1–4 implemented; all 6 Vulkan unit/e2e suites passing on `gfx1103` |
+
+*(Note: Qwen4 `3.65bpw` `K=1` hit `33.4` single / `44.0` agg tok/s; `K=3` hit `34.6` single / `43.6` agg tok/s; `K=2` gave the best balance. Qwen4 `DFlash-2` EXL3 was also ported and profiled — `T=8` MoE expert-union blowup made it slower than native `MTP`, so it remains opt-in via `ENGINE_QWEN4_DFLASH=1`.)*
+
 ---
 
 ## Quick Start
