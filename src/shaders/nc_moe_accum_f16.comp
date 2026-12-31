@@ -1,0 +1,57 @@
+#version 460
+// NemoChonk Latent Shortcut MoE weighted expert accumulation + routed_expert_norm (RMSNorm).
+// Reads FP16 expertOut [T, topK, D] (half DRAM traffic!), writes FP32 out [T, D].
+// Grid: (T, 1, 1), local_size_x = 256 (8 waves, subgroupAdd + F4 loads).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t expertOut, topW, normW, out_;
+  uint D, topK, hasNorm;
+  float eps;
+} p;
+
+shared float s_sum[8];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint64_t eBase = p.expertOut + uint64_t(t) * uint64_t(p.topK) * uint64_t(p.D) * 2ul;
+  uint64_t wBase = p.topW + uint64_t(t) * uint64_t(p.topK) * 4ul;
+  uint64_t oBase = p.out_ + uint64_t(t) * uint64_t(p.D) * 4ul;
+
+  float wArr[16];
+  uint kLim = (p.topK < 16u) ? p.topK : 16u;
+  for (uint k = 0u; k < kLim; ++k) wArr[k] = F32(wBase).v[k];
+
+  uint nVec = p.D >> 2u;
+  float ss = 0.0;
+  for (uint i = tid; i < nVec; i += 256u) {
+    vec4 acc = vec4(0.0);
+    for (uint k = 0u; k < kLim; ++k) {
+      uvec2 hp = V2U(eBase + uint64_t(k) * uint64_t(p.D) * 2ul).v[i];
+      vec4 ev = vec4(unpackHalf2x16(hp.x), unpackHalf2x16(hp.y));
+      acc += ev * wArr[k];
+    }
+    F4(oBase).v[i] = acc;
+    ss += dot(acc, acc);
+  }
+  ss = subgroupAdd(ss);
+  if (subgroupElect()) s_sum[sg] = ss;
+  barrier();
+  float tot = subgroupAdd(lane < 8u ? s_sum[lane] : 0.0);
+  float inv = (p.hasNorm != 0u) ? inversesqrt(tot / float(p.D) + p.eps) : 1.0;
+  if (p.hasNorm != 0u) {
+    for (uint i = tid; i < nVec; i += 256u) {
+      uint d = i * 4u;
+      vec4 wv = vec4(bf16_at(p.normW, d+0u), bf16_at(p.normW, d+1u),
+                     bf16_at(p.normW, d+2u), bf16_at(p.normW, d+3u));
+      F4(oBase).v[i] = F4(oBase).v[i] * inv * wv;
+    }
+  }
+}

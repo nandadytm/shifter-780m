@@ -203,7 +203,8 @@ struct NcLayerBuf {
   vk::Buffer expertArena;
   std::vector<NcExpertBuf> experts;
   vk::Buffer moeDescW1, moeDescW2;
-  std::vector<uint32_t> expertBitsW1, expertBitsW2;
+  std::vector<uint32_t> expertBitsW1, expertBitsW2, expOrderSorted;
+  std::vector<uint64_t> expertTrellisW1;
 };
 
 struct NcMtpBuf {
@@ -254,7 +255,7 @@ struct NcState {
   std::map<uint32_t, vk::Pipeline> pGemvB2, pGemvB3, pGemvB4;
   // WMMA Prefill pipelines
   vk::Pipeline pQuantPf0, pQuantPfRelu2, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
-  vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter;
+  vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter, pMoeScatterF16, pMoeAccumF16;
   std::map<uint32_t, vk::Pipeline> pGemm256, pMoeWmma, pMoeWmmaF16, pMoeWmma64, pMoeWmma64F16;
   // Lazy prefill scratch (allocated only when ids.size() >= 16)
   struct PrefillBuf {
@@ -837,7 +838,7 @@ void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, 
   pf.moeExpH = g.alloc(uint64_t(P) * std::max(c.expertFf, 1u) * 2ull, "pf_meh");
   pf.moeARec = g.alloc(uint64_t(P) * rec_stride_b(std::max(c.expertFf, maxLat), false) + 64ull, "pf_marec");
   pf.moeExpOut = g.alloc(uint64_t(P) * maxLat * 4ull, "pf_meo");
-  pf.moeSlotOut = g.alloc(T * maxTopK * maxLat * 4ull, "pf_mso");
+  pf.moeSlotOut = g.alloc(T * maxTopK * maxLat * 2ull, "pf_mso");
   pf.pairExp = g.alloc(uint64_t(P) * 4ull, "pf_pexp");
   pf.pairTok = g.alloc(uint64_t(P) * 4ull, "pf_ptok");
   pf.pairDst = g.alloc(uint64_t(P) * 4ull, "pf_pdst");
@@ -1063,6 +1064,17 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       if (prof) { tRouter += ms(t0, now()); t0 = now(); }
 
       g.download(pf.moeIdx, 0, moeIdxHost.data(), moeIdxHost.size() * 4ull);
+      if (lb.expertTrellisW1.size() == c.experts && lb.expOrderSorted.empty()) {
+        lb.expOrderSorted.resize(c.experts);
+        for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
+        std::stable_sort(lb.expOrderSorted.begin(), lb.expOrderSorted.end(),
+                         [&](uint32_t a, uint32_t b) {
+                           return lb.expertTrellisW1[a] < lb.expertTrellisW1[b];
+                         });
+      } else if (lb.expOrderSorted.size() != c.experts) {
+        lb.expOrderSorted.resize(c.experts);
+        for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
+      }
       for (auto &bk : buckets) bk.clear();
       for (uint32_t t = 0; t < T; ++t)
         for (uint32_t k = 0; k < c.topK; ++k)
@@ -1070,11 +1082,12 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
 
       const uint32_t aStrW1 = rec_stride_b(c.expertLatent, false);
       const uint32_t aStrW2 = rec_stride_b(c.expertFf, false);
-      uint32_t e = 0;
-      while (e < c.experts) {
+      uint32_t ei = 0;
+      while (ei < c.experts) {
         pExp.clear(); pTok.clear(); pDst.clear(); tW1.clear(); tW2.clear();
         spans.clear();
-        while (e < c.experts && pExp.size() + buckets[e].size() <= NcState::PrefillBuf::MAX_PAIRS) {
+        while (ei < c.experts && pExp.size() + buckets[lb.expOrderSorted[ei]].size() <= NcState::PrefillBuf::MAX_PAIRS) {
+          uint32_t e = lb.expOrderSorted[ei];
           if (!buckets[e].empty()) {
             uint32_t start = uint32_t(pExp.size());
             for (uint32_t tk : buckets[e]) {
@@ -1084,7 +1097,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
             }
             spans.push_back({e, start, uint32_t(buckets[e].size()), lb.expertBitsW1[e], lb.expertBitsW2[e]});
           }
-          ++e;
+          ++ei;
         }
         if (spans.empty()) continue;
         const uint32_t nPairs = uint32_t(pExp.size());
@@ -1147,7 +1160,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
         g.barrier();
         if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
         MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address, pf.moeSlotOut.address, c.expertLatent, 0u};
-        g.dispatch(st.pMoeScatter, scp, nPairs, 1u, 1u);
+        g.dispatch(st.pMoeScatterF16, scp, nPairs, 1u, 1u);
         g.submit_wait();
         if (prof) { tMoeSc += ms(t0, now()); t0 = now(); }
       }
@@ -1156,7 +1169,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       g.begin();
       MoeAccumPush acp{pf.moeSlotOut.address, pf.moeW.address, lb.moeLatNorm.address,
                        pf.moeLatOut.address, c.expertLatent, c.topK, 1u, c.eps};
-      g.dispatch(st.pMoeAccum, acp, T, 1u, 1u);
+      g.dispatch(st.pMoeAccumF16, acp, T, 1u, 1u);
       g.barrier();
       pf_exl3_gemm(g, st, lb.moeUp, pf.moeLatOut.address, pf.x.address, H, 0u, T);
       VecAddPush va{pf.x.address, pf.uSh.address, pf.u.address, T * H, 0u};
@@ -1272,6 +1285,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pMoeIndQ0G = mk("nc_moe_ind_quant_g", sizeof(MoeIndQuantGPush), {0u, 0u});
   st.pMoeIndQ1G = mk("nc_moe_ind_quant_g", sizeof(MoeIndQuantGPush), {1u, 1u});
   st.pMoeScatter = mk("nc_moe_scatter_slot", sizeof(MoeScatterPush));
+  st.pMoeScatterF16 = mk("nc_moe_scatter_f16", sizeof(MoeScatterPush));
+  st.pMoeAccumF16 = mk("nc_moe_accum_f16", sizeof(MoeAccumPush));
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
     st.pGemm256[b] = mk("glimmer_exl3_gemm256", sizeof(Gemm256Push), {b, 0u});
   for (uint32_t b : {2u, 25u, 3u}) {
@@ -1381,6 +1396,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
         d1[e] = {t1, u1, v1, w1.exl3Bits, 0u};
         d2[e] = {t2, u2, v2, w2.exl3Bits, 0u};
       }
+      lb.expertTrellisW1.resize(erefs.size());
+      for (size_t e = 0; e < erefs.size(); ++e) lb.expertTrellisW1[e] = d1[e].trellis;
       lb.expertBitsW1.resize(erefs.size());
       lb.expertBitsW2.resize(erefs.size());
       for (size_t e = 0; e < erefs.size(); ++e) {
