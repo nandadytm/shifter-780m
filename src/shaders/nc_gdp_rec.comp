@@ -3,7 +3,7 @@
 // One workgroup per (head h, value row iv): keeps state[h, iv, 0..Dk-1] in 1 register/thread!
 //   qkv: [T, dTot] FP32 (q_tilde || k_tilde || v_tilde), head-before-Householder order.
 //   aIn: [T, H] FP32 raw decay logits,  bIn: [T, H, P] FP32 raw beta logits.
-//   aLog, dtBias: [H] FP16.
+//   aLog, dtBias: [H] BF16.
 //   state: [H, Dv, Dk] FP32 (updated in-place).
 //   out_:  [T, H, Dv] FP32.
 // Grid: (H, Dv, 1), local_size_x = 128 (supports Dk <= 128).
@@ -42,8 +42,8 @@ void main() {
   uint64_t stBase = p.state + (uint64_t(h) * uint64_t(p.Dv) + uint64_t(iv)) * uint64_t(p.Dk) * 4ul;
   float s = (d < p.Dk) ? F32(stBase).v[d] : 0.0;
 
-  float aLogH = float(F16(p.aLog).v[h]);
-  float dtBiasH = float(F16(p.dtBias).v[h]);
+  float aLogH = bf16_at(p.aLog, h);
+  float dtBiasH = bf16_at(p.dtBias, h);
   float negExpALog = -exp(aLogH);
   float qScale = inversesqrt(float(p.Dk));
 

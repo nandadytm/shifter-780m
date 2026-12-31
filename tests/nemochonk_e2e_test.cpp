@@ -285,6 +285,10 @@ int main() {
     add_tensor(name, "BF16", shape, b);
   };
 
+  auto add_f32 = [&](const std::string &name, std::vector<uint64_t> sh, const std::vector<float> &vals) {
+    cpuVec[name] = vals;
+    std::vector<uint8_t> buf(vals.size() * 4); std::memcpy(buf.data(), vals.data(), buf.size()); add_tensor(name, "F32", sh, buf);
+  };
   auto add_f16 = [&](const std::string &name, const std::vector<uint64_t> &shape, const std::vector<float> &vals) {
     std::vector<uint8_t> b(vals.size() * 2);
     std::vector<float> q(vals.size());
@@ -379,9 +383,9 @@ int main() {
       add_exl3(p + "mixer.o_proj", H, DO, 5u, false);
       add_f16(p + "mixer.decay_proj.weight", {GDP_H, H}, rand_vec(GDP_H * H, 0.1f));
       add_f16(p + "mixer.beta_proj.weight", {GDP_H * GDP_P, H}, rand_vec(GDP_H * GDP_P * H, 0.1f));
-      add_f16(p + "mixer.conv1d.weight", {DTOT, 1, CONV_K}, rand_vec(DTOT * CONV_K, 0.3f));
-      add_f16(p + "mixer.A_log", {GDP_H}, rand_vec(GDP_H, 0.3f));
-      add_f16(p + "mixer.dt_bias", {GDP_H}, rand_vec(GDP_H, 0.3f));
+      add_bf16(p + "mixer.conv1d.weight", {DTOT, 1, CONV_K}, rand_vec(DTOT * CONV_K, 0.3f));
+      add_bf16(p + "mixer.A_log", {GDP_H}, rand_vec(GDP_H, 0.3f));
+      add_bf16(p + "mixer.dt_bias", {GDP_H}, rand_vec(GDP_H, 0.3f));
       add_bf16(p + "mixer.o_norm.weight", {DO}, rand_vec(DO, 1.0f));
     }
     if (li == 1u) continue;
@@ -396,7 +400,7 @@ int main() {
       add_bf16(p + "ffn.shortcut_moe_reader.read_logit", {3}, rand_vec(3, 0.4f));
       add_bf16(p + "ffn.shortcut_moe_pre_norm.weight", {H}, rand_vec(H, 1.0f));
       add_f16(p + "ffn.gate.weight", {E_NUM, H}, rand_vec(E_NUM * H, 0.2f));
-      add_f16(p + "ffn.router_biases", {E_NUM}, rand_vec(E_NUM, 0.1f));
+      add_f32(p + "ffn.router_biases", {E_NUM}, rand_vec(E_NUM, 0.1f));
       add_exl3(p + "ffn.routed_expert_down_proj", E_LAT, H, 6u, true);
       add_bf16(p + "ffn.routed_expert_norm.weight", {E_LAT}, rand_vec(E_LAT, 1.0f));
       add_exl3(p + "ffn.routed_expert_up_proj", H, E_LAT, 6u, false);

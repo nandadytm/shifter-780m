@@ -1,7 +1,7 @@
 #version 460
 // NemoChonk GDP fused depthwise causal conv1d (k=4) + SiLU + state shift.
 // qkvIn layout:  [T, dTot] FP32 (concat of q0, k0, v0)
-// convW layout:  [dTot, K] FP16 (HF mixer.conv1d.weight)
+// convW layout:  [dTot, K] BF16 (HF mixer.conv1d.weight)
 // convState:     [dTot, K-1] FP32 (updated in-place with final K-1 inputs)
 // qkvOut layout: [T, dTot] FP32
 // Grid: ((dTot + 255) / 256, 1, 1), local_size_x = 256.
@@ -25,10 +25,10 @@ void main() {
   float h0 = (pm1 >= 1u) ? F32(sBase).v[0] : 0.0;
   float h1 = (pm1 >= 2u) ? F32(sBase).v[1] : 0.0;
   float h2 = (pm1 >= 3u) ? F32(sBase).v[2] : 0.0;
-  float w0 = float(F16(wBase).v[0]);
-  float w1 = (p.K >= 2u) ? float(F16(wBase).v[1]) : 0.0;
-  float w2 = (p.K >= 3u) ? float(F16(wBase).v[2]) : 0.0;
-  float w3 = (p.K >= 4u) ? float(F16(wBase).v[3]) : 0.0;
+  float w0 = bf16_at(wBase, 0u);
+  float w1 = (p.K >= 2u) ? bf16_at(wBase, 1u) : 0.0;
+  float w2 = (p.K >= 3u) ? bf16_at(wBase, 2u) : 0.0;
+  float w3 = (p.K >= 4u) ? bf16_at(wBase, 3u) : 0.0;
 
   for (uint t = 0u; t < p.T; ++t) {
     float x = F32(p.qkvIn + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c];

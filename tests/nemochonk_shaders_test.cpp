@@ -207,9 +207,9 @@ static void test_gdp(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   std::vector<float> convStateCpu(dTot * (K - 1), 0.0f);
   std::vector<double> recurStateCpu(H * Dv * Dk, 0.0);
   std::vector<uint16_t> convW(dTot * K), aLog(H), dtBias(H), oNorm(dO);
-  for (auto &w : convW) w = f32_to_f16(dist(rng) * 0.5f);
-  for (auto &v : aLog) v = f32_to_f16(dist(rng) * 0.5f);
-  for (auto &v : dtBias) v = f32_to_f16(dist(rng) * 0.5f);
+  for (auto &w : convW) w = f32_to_bf16(dist(rng) * 0.5f);
+  for (auto &v : aLog) v = f32_to_bf16(dist(rng) * 0.5f);
+  for (auto &v : dtBias) v = f32_to_bf16(dist(rng) * 0.5f);
   for (auto &v : oNorm) v = f32_to_bf16(0.5f + std::fabs(dist(rng)));
 
   auto bConvW = gpu.alloc(convW.size() * 2, "gdp_cw");
@@ -256,8 +256,8 @@ static void test_gdp(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
     std::vector<float> qkvOutRef(stepT * dTot, 0.0f);
     for (uint32_t c = 0; c < dTot; ++c) {
       double h0 = convStateCpu[c * 3 + 0], h1 = convStateCpu[c * 3 + 1], h2 = convStateCpu[c * 3 + 2];
-      double w0 = f16_to_f32(convW[c * 4 + 0]), w1 = f16_to_f32(convW[c * 4 + 1]);
-      double w2 = f16_to_f32(convW[c * 4 + 2]), w3 = f16_to_f32(convW[c * 4 + 3]);
+      double w0 = bf16_to_f32(convW[c * 4 + 0]), w1 = bf16_to_f32(convW[c * 4 + 1]);
+      double w2 = bf16_to_f32(convW[c * 4 + 2]), w3 = bf16_to_f32(convW[c * 4 + 3]);
       for (uint32_t t = 0; t < stepT; ++t) {
         double x = qkvIn[t * dTot + c];
         double y = silu_d(h0 * w0 + h1 * w1 + h2 * w2 + x * w3);
@@ -273,7 +273,7 @@ static void test_gdp(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
     double qScale = 1.0 / std::sqrt(double(Dk));
     for (uint32_t t = 0; t < stepT; ++t) {
       for (uint32_t h = 0; h < H; ++h) {
-        double g = -std::exp(double(f16_to_f32(aLog[h]))) * sp_d(double(aIn[t * H + h]) + double(f16_to_f32(dtBias[h])));
+        double g = -std::exp(double(bf16_to_f32(aLog[h]))) * sp_d(double(aIn[t * H + h]) + double(bf16_to_f32(dtBias[h])));
         double decay = std::exp(g);
         for (uint32_t iv = 0; iv < Dv; ++iv)
           for (uint32_t d = 0; d < Dk; ++d)

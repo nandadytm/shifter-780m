@@ -279,6 +279,7 @@ void rec_exl3_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
   NcExl3GemvPush gp{w.trellis.address, st.aRec.address, w.svh.address, outAddr, 0ull,
                     w.K, w.N, 0u, aStride, w.N, outColOff};
   g.dispatch(pit->second, gp, w.N / 128u, 1u, 1u);
+  g.barrier();
 }
 
 void rec_exl3_relu2_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr, uint64_t outAddr,
@@ -293,6 +294,7 @@ void rec_exl3_relu2_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t i
   NcExl3GemvPush gp{w.trellis.address, st.aRec.address, w.svh.address, outAddr, 0ull,
                     w.K, w.N, 0u, aStride, w.N, 0u};
   g.dispatch(pit->second, gp, w.N / 128u, 1u, 1u);
+  g.barrier();
 }
 
 void rec_f16_mv(vk::Gpu &g, NcState &st, const vk::Buffer &w, uint64_t inAddr, uint64_t outAddr,
@@ -354,7 +356,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pDsaScore = mk("nc_dsa_score", sizeof(DsaScorePush), {idxFp16});
   st.pDsaTopk = mk("nc_dsa_topk", sizeof(DsaTopkPush));
   st.pDsaAttn = mk(st.kvQ4 ? "nc_dsa_attn_q4" : "nc_dsa_attn", sizeof(DsaAttnPush));
-  st.pMoeRouter = mk("nc_moe_router", sizeof(MoeRouterPush), {0u, 0u});
+  st.pMoeRouter = mk("nc_moe_router", sizeof(MoeRouterPush), {0u, 1u});
   st.pMoeRouterMtp = mk("nc_moe_router", sizeof(MoeRouterPush), {1u, 1u});
   st.pMoeAccum = mk("nc_moe_accum", sizeof(MoeAccumPush));
   st.pMoeIndQ0 = mk("nc_moe_ind_quant", sizeof(MoeIndQuantPush), {0u, resBody});
