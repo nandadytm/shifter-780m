@@ -265,18 +265,18 @@ struct NcState {
     static constexpr uint32_t MAX_PAIRS = 8192u;
     vk::Buffer str, strPre, strMid, x, xSc, u, uSh;
     vk::Buffer qkv, qkvC, aIn, bIn, zIn, gdpO;
-    vk::Buffer dsaQ, dsaK, dsaV, dsaO, dsaIdxQ, dsaIdxK, dsaIdxW, dsaScores, dsaSel;
+    vk::Buffer dsaQ, dsaK, dsaV, dsaO, dsaIdxX, dsaIdxQ, dsaIdxK, dsaIdxW, dsaScores, dsaSel;
     vk::Buffer denseH, aRec;
     vk::Buffer moeLogits, moeIdx, moeW, moeLatIn, moeLatOut;
     vk::Buffer moeExpH, moeARec, moeExpOut, moeSlotOut;
     vk::Buffer pairExp, pairTok, pairDst, tilesW1, tilesW2;
     void free_all(vk::Gpu &g) {
       if (!ready) return;
-      g.free(str); g.free(strPre); g.free(strMid);
+      g.free(str); g.free(strMid);
       g.free(x); g.free(xSc); g.free(u); g.free(uSh);
       g.free(qkv); g.free(qkvC); g.free(aIn); g.free(bIn); g.free(zIn); g.free(gdpO);
       g.free(dsaQ); g.free(dsaK); g.free(dsaV); g.free(dsaO);
-      g.free(dsaIdxQ); g.free(dsaIdxK); g.free(dsaIdxW); g.free(dsaScores); g.free(dsaSel);
+      g.free(dsaIdxX); g.free(dsaIdxQ); g.free(dsaIdxK); g.free(dsaIdxW); g.free(dsaScores); g.free(dsaSel);
       g.free(denseH); g.free(aRec);
       g.free(moeLogits); g.free(moeIdx); g.free(moeW); g.free(moeLatIn); g.free(moeLatOut);
       g.free(moeExpH); g.free(moeARec); g.free(moeExpOut); g.free(moeSlotOut);
@@ -807,7 +807,6 @@ void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, 
   const uint32_t P = NcState::PrefillBuf::MAX_PAIRS;
 
   pf.str = g.alloc(T * S * H * 4ull, "pf_str");
-  pf.strPre = g.alloc(T * S * H * 4ull, "pf_strp");
   pf.strMid = g.alloc(T * S * H * 4ull, "pf_strm");
   pf.x = g.alloc(T * H * 4ull, "pf_x");
   pf.xSc = g.alloc(T * H * 4ull, "pf_xsc");
@@ -823,6 +822,7 @@ void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, 
   pf.dsaK = g.alloc(T * std::max(dsaKv, 1u) * 4ull, "pf_dsak");
   pf.dsaV = g.alloc(T * std::max(dsaKv, 1u) * 4ull, "pf_dsav");
   pf.dsaO = g.alloc(T * std::max(dsaQ, 1u) * 4ull, "pf_dsao");
+  pf.dsaIdxX = g.alloc(T * H * 4ull, "pf_dsaix");
   pf.dsaIdxQ = g.alloc(T * std::max(c.dsaHeads * c.dsaDim, 1u) * 4ull, "pf_dsaiq");
   pf.dsaIdxK = g.alloc(T * std::max(c.dsaDim, 1u) * 4ull, "pf_dsaik");
   pf.dsaIdxW = g.alloc(T * std::max(c.dsaHeads, 1u) * 4ull, "pf_dsaiw");
@@ -920,12 +920,13 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
     auto &lb = st.layers[L];
     auto t0 = now();
     g.begin();
-    if (c.isMoe[L]) {
-      g.copy(pf.str, 0, pf.strPre, 0, uint64_t(T) * S * H * 4ull);
-      g.barrier();
-    }
     WrReadPush rp{pf.str.address, lb.attnWrRead.address, lb.attnNorm.address, pf.x.address, H, S, 1u, c.eps};
     g.dispatch(st.pWrRead, rp, T, 1u, 1u);
+    if (c.isMoe[L]) {
+      // Read pre-attention 3-stream state ONCE in parallel for both attnNorm (x) and scPreNorm (xSc)!
+      WrReadPush srp{pf.str.address, lb.scWrRead.address, lb.scPreNorm.address, pf.xSc.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+    }
     g.barrier();
     if (prof) { g.submit_wait(); tWr += ms(t0, now()); t0 = now(); g.begin(); }
 
@@ -972,14 +973,14 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       // Indexer K, Q, W in parallel via FP16 WMMA
       F16GemmPush ikp{pf.x.address, lb.dsaIdxWk.address, pf.dsaIdxK.address, T, H, c.dsaDim, c.dsaDim};
       g.dispatch(st.pF16Gemm, ikp, (c.dsaDim + 31u) / 32u, (T + 63u) / 64u, 1u);
-      DsaLnPush qnp{pf.x.address, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, pf.xSc.address, H, c.dsaEps};
+      DsaLnPush qnp{pf.x.address, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, pf.dsaIdxX.address, H, c.dsaEps};
       g.dispatch(st.pDsaLn, qnp, T, 1u, 1u);
       F16GemmPush iwp{pf.x.address, lb.dsaIdxWp.address, pf.dsaIdxW.address, T, H, c.dsaHeads, c.dsaHeads};
       g.dispatch(st.pF16Gemm, iwp, (c.dsaHeads + 31u) / 32u, (T + 63u) / 64u, 1u);
       g.barrier();
       DsaLnPush knp{pf.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address, pf.dsaIdxK.address, c.dsaDim, c.dsaEps};
       g.dispatch(st.pDsaLn, knp, T, 1u, 1u);
-      F16GemmPush iqp{pf.xSc.address, lb.dsaIdxWq.address, pf.dsaIdxQ.address, T, H, c.dsaHeads * c.dsaDim, c.dsaHeads * c.dsaDim};
+      F16GemmPush iqp{pf.dsaIdxX.address, lb.dsaIdxWq.address, pf.dsaIdxQ.address, T, H, c.dsaHeads * c.dsaDim, c.dsaHeads * c.dsaDim};
       g.dispatch(st.pF16Gemm, iqp, (c.dsaHeads * c.dsaDim + 31u) / 32u, (T + 63u) / 64u, 1u);
       g.barrier();
       DsaKvWrQ4Push kwp{pf.dsaK.address, pf.dsaV.address, pf.dsaIdxK.address,
@@ -1050,9 +1051,6 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       // Shared FFN + Shortcut pre-read + Router + MoE down
       pf_exl3_gemm(g, st, lb.sharedW1, pf.x.address, pf.denseH.address, lb.sharedW1.N, 0u, T);
       pf_exl3_relu2_gemm(g, st, lb.sharedW2, pf.denseH.address, pf.uSh.address, H, 0u, T, c.relu2Clamp);
-      WrReadPush srp{pf.strPre.address, lb.scWrRead.address, lb.scPreNorm.address, pf.xSc.address, H, S, 1u, c.eps};
-      g.dispatch(st.pWrRead, srp, T, 1u, 1u);
-      g.barrier();
       pf_exl3_gemm(g, st, lb.moeDown, pf.xSc.address, pf.moeLatIn.address, c.expertLatent, 0u, T);
       F16GemmPush rlg{pf.xSc.address, lb.moeGate.address, pf.moeLogits.address, T, H, c.experts, c.experts};
       g.dispatch(st.pF16Gemm, rlg, (c.experts + 31u) / 32u, (T + 63u) / 64u, 1u);
