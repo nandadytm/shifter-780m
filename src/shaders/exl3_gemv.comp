@@ -32,14 +32,14 @@ void acc_tile_dp4a(uint w0, uint w1, uint w2, uint w3,
                    int s1_0, int s1_1, int s1_2, int s1_3,
                    int s2_0, int s2_1, int s2_2, int s2_3,
                    inout ivec2 a1, inout ivec2 a2) {
-  int p0 = int(mul1_hash(w0) ^ 0x80808080u);
-  int p1 = int(mul1_hash(w1) ^ 0x80808080u);
-  int p2 = int(mul1_hash(w2) ^ 0x80808080u);
-  int p3 = int(mul1_hash(w3) ^ 0x80808080u);
-  int p4 = int(mul1_hash(w4) ^ 0x80808080u);
-  int p5 = int(mul1_hash(w5) ^ 0x80808080u);
-  int p6 = int(mul1_hash(w6) ^ 0x80808080u);
-  int p7 = int(mul1_hash(w7) ^ 0x80808080u);
+  int p0 = int(mul1_hash16(w0) ^ 0x80808080u);
+  int p1 = int(mul1_hash16(w1) ^ 0x80808080u);
+  int p2 = int(mul1_hash16(w2) ^ 0x80808080u);
+  int p3 = int(mul1_hash16(w3) ^ 0x80808080u);
+  int p4 = int(mul1_hash16(w4) ^ 0x80808080u);
+  int p5 = int(mul1_hash16(w5) ^ 0x80808080u);
+  int p6 = int(mul1_hash16(w6) ^ 0x80808080u);
+  int p7 = int(mul1_hash16(w7) ^ 0x80808080u);
 
   a1.x += dotPacked4x8EXT(p0, s1_0) + dotPacked4x8EXT(p1, s1_1)
         + dotPacked4x8EXT(p2, s1_2) + dotPacked4x8EXT(p3, s1_3);

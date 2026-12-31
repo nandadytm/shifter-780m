@@ -19,7 +19,7 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 const uint TM = 32u, TN = 128u, KS = 64u, KP_U32 = 18u;
-const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
+const uint TILE_U32 = (BITS == 25u) ? 20u : (8u * BITS);
 
 shared uint Wp[2][TN * KP_U32]; // 18.00 KiB
 shared uint Ap[2][TM * KP_U32]; //  4.50 KiB
@@ -86,7 +86,7 @@ void main() {
   uint64_t wTileBase = trellisAddr + uint64_t((nb0 + sg) * TILE_U32) * 4u;
 
   uint kh_lo7 = 0u, kh_hi7 = 0u, kh_s7 = 0u, kh_lo3 = 0u, kh_hi3 = 0u, kh_s3 = 0u;
-  if (BITS == 25u || BITS == 35u) {
+  if (BITS == 25u) {
     uint KA = (BITS == 25u) ? 2u : 3u;
     uint bits2 = 2u * KA + 1u;
     uint words = 4u * bits2;
@@ -135,7 +135,7 @@ void main() {
       ntw[kti] = Tbuf.v[k6_i0]; ntwB[kti] = Tbuf.v[k6_i1]; ntwC[kti] = Tbuf.v[k6_i2];
     } else {
       ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u]
-                 : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)]
+                 : ((BITS == 25u) ? Tbuf.v[min(lane, TILE_U32 - 1u)]
                  : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
       ntwB[kti] = 0u; ntwC[kti] = 0u;
     }
@@ -152,7 +152,7 @@ void main() {
     }
 
     [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
-      if (BITS == 25u || BITS == 35u) {
+      if (BITS == 25u) {
         uint a7 = subgroupShuffle(ntw[kti], kh_lo7), b7 = subgroupShuffle(ntw[kti], kh_hi7);
         uint t7 = sh32(a7, b7, kh_s7);
         uint a3 = subgroupShuffle(ntw[kti], kh_lo3), b3 = subgroupShuffle(ntw[kti], kh_hi3);
@@ -208,7 +208,7 @@ void main() {
           ntw[kti] = Tbuf.v[k6_i0]; ntwB[kti] = Tbuf.v[k6_i1]; ntwC[kti] = Tbuf.v[k6_i2];
         } else {
           ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u]
-                     : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)]
+                     : ((BITS == 25u) ? Tbuf.v[min(lane, TILE_U32 - 1u)]
                      : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
         }
       }

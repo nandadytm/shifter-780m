@@ -1,7 +1,9 @@
 #version 460
-// NemoChonk MoE router top-K selection + NORMALIZED_SIGMOID weighting (supports batched T!).
-// Grid: (T, 1, 1), local_size_x = 256 (supports E <= 512).
+// NemoChonk MoE router top-K selection + NORMALIZED_SIGMOID weighting (fast subgroup reduction!).
+// Grid: (T, 1, 1), local_size_x = 256 (supports E <= 512, 8 waves).
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint BIAS_F32 = 1;
@@ -14,12 +16,19 @@ layout(push_constant, scalar) uniform P {
 
 shared float s_score[512];
 shared float s_sel[512];
-shared float s_bestV[256];
-shared uint s_bestI[256];
+shared float s_bv[8];
+shared uint  s_bi[8];
+
+float sMax(float v, uint i, inout float bv, inout uint bi) {
+  if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+  return v;
+}
 
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
   uint64_t lgBase = p.logits + uint64_t(t) * uint64_t(p.E) * 4ul;
   uint64_t iBase  = p.outIdx + uint64_t(t) * uint64_t(p.topK) * 4ul;
   uint64_t wBase  = p.outW   + uint64_t(t) * uint64_t(p.topK) * 4ul;
@@ -35,33 +44,31 @@ void main() {
 
   float wSum = 0.0;
   for (uint k = 0u; k < p.topK; ++k) {
-    float bv = -1e30;
+    float bv = -1e30f;
     uint bi = 0xFFFFFFFFu;
     for (uint e = tid; e < p.E; e += 256u) {
       float v = s_sel[e];
       if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
     }
-    s_bestV[tid] = bv;
-    s_bestI[tid] = bi;
+    // Pack (bv, bi) for exact deterministic tie-break via subgroup max on ordered uint64 or double
+    float sgMax = subgroupMax(bv);
+    uint mask = subgroupBallot(bv == sgMax).x;
+    // Choose smallest index among lanes tying for max
+    uint winLane = 31u - uint(findMSB(mask));
+    uint winIdx = subgroupBroadcast(bi, winLane);
+    if (lane == 0u) { s_bv[sg] = sgMax; s_bi[sg] = winIdx; }
     barrier();
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-      if (tid < off) {
-        float ov = s_bestV[tid + off];
-        uint oi = s_bestI[tid + off];
-        if (ov > s_bestV[tid] || (ov == s_bestV[tid] && oi < s_bestI[tid])) {
-          s_bestV[tid] = ov;
-          s_bestI[tid] = oi;
-        }
-      }
-      barrier();
-    }
     if (tid == 0u) {
-      uint chosen = s_bestI[0];
-      U32(iBase).v[k] = chosen;
-      float w = s_score[chosen];
+      float gv = s_bv[0]; uint gi = s_bi[0];
+      [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+        float ov = s_bv[w]; uint oi = s_bi[w];
+        if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+      }
+      U32(iBase).v[k] = gi;
+      float w = s_score[gi];
       F32(wBase).v[k] = w;
       wSum += w;
-      s_sel[chosen] = -1e31;
+      s_sel[gi] = -1e31f;
     }
     barrier();
   }

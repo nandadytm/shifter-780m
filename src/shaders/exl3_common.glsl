@@ -35,7 +35,7 @@ uint sh32(uint hi, uint lo, uint s) {
 }
 
 uint decode_mul1_u8_byte(uint w) {
-  uint p = mul1_hash(w);
+  uint p = mul1_hash16(w);
   return (dotPacked4x8EXT(p, 0x01010101u) + 3u) >> 2u;
 }
 
@@ -47,10 +47,14 @@ uint decode_mul1_u8_byte16(uint w) {
 // Pack 4 EXL3 mul1 weights into 1 signed-INT8-quad word (identical 8-bit codebook to exl3_gemm.comp!).
 // Eliminates splat_u8 and cuts dp4a count 4x per token!
 int decode_mul1_i8_quad(uint w0, uint w1, uint w2, uint w3) {
-  uint b0 = decode_mul1_u8_byte(w0);
-  uint b1 = decode_mul1_u8_byte(w1);
-  uint b2 = decode_mul1_u8_byte(w2);
-  uint b3 = decode_mul1_u8_byte(w3);
+  uint p0 = mul1_hash16(w0);
+  uint p1 = mul1_hash16(w1);
+  uint p2 = mul1_hash16(w2);
+  uint p3 = mul1_hash16(w3);
+  uint b0 = (dotPacked4x8EXT(p0, 0x01010101u) + 3u) >> 2u;
+  uint b1 = ((dotPacked4x8EXT(p1, 0x01010101u) + 3u) >> 2u) & 0xFFu;
+  uint b2 = ((dotPacked4x8EXT(p2, 0x01010101u) + 3u) >> 2u) & 0xFFu;
+  uint b3 = ((dotPacked4x8EXT(p3, 0x01010101u) + 3u) >> 2u) & 0xFFu;
   return int((b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u)) ^ 0x80808080u);
 }
 
