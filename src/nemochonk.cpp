@@ -836,19 +836,19 @@ void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, 
   pf.denseH = g.alloc(T * maxFf * 4ull, "pf_dh");
   pf.aRec = g.alloc(T * rec_stride_b(maxK, false) + 64ull, "pf_arec");
   pf.moeLogits = g.alloc(T * std::max(c.experts, 1u) * 4ull, "pf_mlg");
-  pf.moeIdx = g.alloc(T * maxTopK * 4ull, "pf_midx");
-  pf.moeW = g.alloc(T * maxTopK * 4ull, "pf_mw");
+  pf.moeIdx = g.alloc_host(T * maxTopK * 4ull, "pf_midx");
+  pf.moeW = g.alloc_host(T * maxTopK * 4ull, "pf_mw");
   pf.moeLatIn = g.alloc(T * maxLat * 4ull, "pf_mli");
   pf.moeLatOut = g.alloc(T * maxLat * 4ull, "pf_mlo");
   pf.moeExpH = g.alloc(uint64_t(P) * std::max(c.expertFf, 1u) * 2ull, "pf_meh");
   pf.moeARec = g.alloc(uint64_t(P) * rec_stride_b(std::max(c.expertFf, maxLat), false) + 64ull, "pf_marec");
   pf.moeExpOut = g.alloc(uint64_t(P) * maxLat * 4ull, "pf_meo");
   pf.moeSlotOut = g.alloc(T * maxTopK * maxLat * 2ull, "pf_mso");
-  pf.pairExp = g.alloc(uint64_t(P) * 4ull, "pf_pexp");
-  pf.pairTok = g.alloc(uint64_t(P) * 4ull, "pf_ptok");
-  pf.pairDst = g.alloc(uint64_t(P) * 4ull, "pf_pdst");
-  pf.tilesW1 = g.alloc(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw1");
-  pf.tilesW2 = g.alloc(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw2");
+  pf.pairExp = g.alloc_host(uint64_t(P) * 4ull, "pf_pexp");
+  pf.pairTok = g.alloc_host(uint64_t(P) * 4ull, "pf_ptok");
+  pf.pairDst = g.alloc_host(uint64_t(P) * 4ull, "pf_pdst");
+  pf.tilesW1 = g.alloc_host(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw1");
+  pf.tilesW2 = g.alloc_host(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw2");
   pf.maxT = maxT;
   pf.maxCap = cap;
   pf.ready = true;
@@ -1513,7 +1513,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     mtpEnabled_ = true;
   }
 
-  st.emb = gpu_.alloc(uint64_t(H) * 4ull, "nc_emb");
+  st.emb = gpu_.alloc_host(uint64_t(H) * 4ull, "nc_emb");
   st.streams = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams");
   st.streamsPre = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams_pre");
   st.streamsMid = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams_mid");
