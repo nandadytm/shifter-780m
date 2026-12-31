@@ -1,5 +1,5 @@
 #version 460
-// NemoChonk 3-stream Wide Residual writer (coalesced fast 1D path + F4 when D%4==0).
+// NemoChonk 3-stream Wide Residual writer (coalesced fast 1D path).
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
