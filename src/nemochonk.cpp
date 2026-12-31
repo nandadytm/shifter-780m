@@ -127,6 +127,14 @@ struct SqGemvPush {
   uint64_t w, a8, scaleOut, out_, sel;
   uint32_t K, rowsPerExpert, a8Stride, outStride;
 };
+struct SqGemvBPush {
+  uint64_t w, a8, scaleOut, out_, actExp, cntBuf, offBuf;
+  uint32_t K, rowsPerExpert, a8Stride, outStride, T;
+};
+struct Exl3GemvBPush {
+  uint64_t trellis, a_rec, svh, out_;
+  uint32_t K, N, aStrideB, outStride, outColOff, T;
+};
 struct NcExl3GemvPush {
   uint64_t trellis, a_rec, svh, out_, sel;
   uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff;
@@ -207,7 +215,13 @@ struct NcState {
   vk::Pipeline pF16Mv, pBf16Mv, pVecAdd;
   std::map<uint32_t, vk::Pipeline> pGemvBody, pGemvHead;
   std::map<uint32_t, vk::Pipeline> pSqQuant;
-  vk::Pipeline pSqGemv;
+  vk::Pipeline pSqGemv, pSqGemvB;
+  std::map<uint32_t, vk::Pipeline> pGemvB;
+  vk::Buffer bEmb, bStr, bStrPre, bStrMid, bX, bXSc, bU, bUSh, bURt;
+  vk::Buffer bQkv, bQkvC, bAIn, bBIn, bZIn, bGdpO;
+  vk::Buffer bDsaQ, bDsaK, bDsaV, bDsaO, bDenseH, bMoeLatIn, bMoeLatOut;
+  vk::Buffer bARec, bLogits, bLastHidAll;
+  static constexpr uint32_t BMAX = 8u;
   bool ready = false;
 
   void free_exl(vk::Gpu &g, NcExl3Buf &e) { g.free(e.trellis); g.free(e.suh); g.free(e.svh); }
@@ -251,7 +265,7 @@ struct NcState {
                     &qkv, &qkvConv, &aIn, &bIn, &zIn, &gdpO,
                     &dsaQ, &dsaK, &dsaV, &dsaIdxX, &dsaIdxQ, &dsaIdxK, &dsaIdxW, &dsaScores, &dsaSel, &dsaO,
                     &denseH, &moeLatIn, &moeLogits, &moeIdx, &moeW, &moeExpH, &moeExpOut, &moeLatOut,
-                    &aRec, &moeARec, &logits}) {
+                    &aRec, &moeARec, &logits, &bEmb, &bStr, &bStrPre, &bStrMid, &bX, &bXSc, &bU, &bUSh, &bURt, &bQkv, &bQkvC, &bAIn, &bBIn, &bZIn, &bGdpO, &bDsaQ, &bDsaK, &bDsaV, &bDsaO, &bDenseH, &bMoeLatIn, &bMoeLatOut, &bARec, &bLogits, &bLastHidAll}) {
       g.free(*b);
     }
     ready = false;
@@ -420,6 +434,285 @@ bool env_flag(const char *name, bool defVal) {
   return v[0] != '0';
 }
 
+
+void rec_batch_quant(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
+                     uint32_t T, bool isHead = false) {
+  if (w.isSq4) {
+    const uint32_t aStr = sq_stride_b(w.K);
+    SqQuantPush qp{inAddr, w.suh.address, 0ull, 0ull, 0ull, 0ull, st.bARec.address,
+                   w.K, w.K, 0u, 0u, aStr, 0.0f, 0.0f};
+    g.dispatch(st.pSqQuant.at(w.K), qp, T, 1u, 1u);
+    return;
+  }
+  const uint32_t aStr = rec_stride_b(w.K, true);
+  NcQuantPush qp{inAddr, w.suh.address, st.bARec.address, w.K, w.K, aStr, 0u};
+  g.dispatch(isHead ? st.pQuantHead : st.pQuantHead, qp, T, 1u, 1u);
+}
+
+void rec_batch_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t outAddr,
+                    uint32_t outStride, uint32_t outColOff, uint32_t T) {
+  if (w.isSq4) {
+    const uint32_t aStr = sq_stride_b(w.K);
+    SqGemvBPush gp{w.trellis.address, st.bARec.address, w.svh.address,
+                   outAddr + uint64_t(outColOff) * 4ull, 0ull, 0ull, 0ull,
+                   w.K, w.N, aStr, outStride, T};
+    g.dispatch(st.pSqGemvB, gp, (w.N + 3u) / 4u, 1u, 1u);
+    return;
+  }
+  const uint32_t aStr = rec_stride_b(w.K, true);
+  Exl3GemvBPush gp{w.trellis.address, st.bARec.address, w.svh.address, outAddr,
+                   w.K, w.N, aStr, outStride, outColOff, T};
+  g.dispatch(st.pGemvB.at(w.bits), gp, w.N / 128u, 1u, 1u);
+}
+
+void rec_batch_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
+                   uint64_t outAddr, uint32_t outStride, uint32_t outColOff, uint32_t T, bool isHead = false) {
+  rec_batch_quant(g, st, w, inAddr, T, isHead);
+  g.barrier();
+  rec_batch_gemv(g, st, w, outAddr, outStride, outColOff, T);
+  g.barrier();
+}
+
+void rec_batch_relu2_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
+                         uint64_t outAddr, uint32_t outStride, uint32_t T, float clampScale) {
+  Relu2Push r2{inAddr, inAddr, T * w.K, clampScale};
+  g.dispatch(st.pRelu2, r2, (T * w.K + 255u) / 256u, 1u, 1u);
+  g.barrier();
+  rec_batch_lin(g, st, w, inAddr, outAddr, outStride, 0u, T, false);
+}
+
+void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &pos,
+                  const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> *outLogits) {
+  const auto &c = ck.config();
+  const uint32_t T = uint32_t(tokens.size());
+  const uint32_t H = c.hidden, S = c.wideStreams;
+  const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
+  const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
+  const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
+  const uint32_t dO = c.gdpHeads * c.gdpVDim;
+  const uint32_t dTot = dQ + dK + dV;
+  const uint32_t dsaQ = c.heads * c.headDim;
+  const uint32_t dsaKv = c.kvHeads * c.headDim;
+  const bool biasInScore = (c.routerBiasSpace == "score");
+
+  std::vector<float> embBuf(size_t(T) * H);
+  for (uint32_t t = 0; t < T; ++t) {
+    if (!ck.embed_exl3(tokens[t], embBuf.data() + size_t(t) * H))
+      throw sq::Error("nemochonk batch embed_exl3 failed");
+  }
+  g.upload(st.bEmb, 0, embBuf.data(), size_t(T) * H * 4ull);
+
+  g.begin();
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t s = 0; s < S; ++s)
+      g.copy(st.bEmb, uint64_t(t) * H * 4ull, st.bStr, (uint64_t(t) * S + s) * H * 4ull, uint64_t(H) * 4ull);
+  g.barrier();
+
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    auto &lb = st.layers[L];
+    if (c.isMoe[L]) g.copy(st.bStr, 0, st.bStrPre, 0, uint64_t(T) * S * H * 4ull);
+    WrReadPush rp{st.bStr.address, lb.attnWrRead.address, lb.attnNorm.address, st.bX.address, H, S, 1u, c.eps};
+    g.dispatch(st.pWrRead, rp, T, 1u, 1u);
+    g.barrier();
+
+    if (c.isGdp[L]) {
+      const bool shareG = lb.gdpQExl.isSq4 && lb.gdpKExl.isSq4 && lb.gdpVExl.isSq4 && lb.gdpOGateExl.isSq4;
+      if (shareG) {
+        rec_batch_quant(g, st, lb.gdpQExl, st.bX.address, T);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.gdpDecay, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull, H, c.gdpHeads);
+          rec_f16_mv(g, st, lb.gdpBeta, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull, H, c.gdpHeads * c.gdpHouseholder);
+        }
+        g.barrier();
+        rec_batch_gemv(g, st, lb.gdpQExl, st.bQkv.address, dTot, 0u, T);
+        rec_batch_gemv(g, st, lb.gdpKExl, st.bQkv.address, dTot, dQ, T);
+        rec_batch_gemv(g, st, lb.gdpVExl, st.bQkv.address, dTot, dQ + dK, T);
+        rec_batch_gemv(g, st, lb.gdpOGateExl, st.bZIn.address, dO, 0u, T);
+        g.barrier();
+      } else {
+        rec_batch_lin(g, st, lb.gdpQExl, st.bX.address, st.bQkv.address, dTot, 0u, T);
+        rec_batch_lin(g, st, lb.gdpKExl, st.bX.address, st.bQkv.address, dTot, dQ, T);
+        rec_batch_lin(g, st, lb.gdpVExl, st.bX.address, st.bQkv.address, dTot, dQ + dK, T);
+        rec_batch_lin(g, st, lb.gdpOGateExl, st.bX.address, st.bZIn.address, dO, 0u, T);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.gdpDecay, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull, H, c.gdpHeads);
+          rec_f16_mv(g, st, lb.gdpBeta, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull, H, c.gdpHeads * c.gdpHouseholder);
+        }
+        g.barrier();
+      }
+      GdpConvPush cp{st.bQkv.address, lb.gdpConvW.address, lb.gdpConvState.address, st.bQkvC.address,
+                     T, dTot, c.gdpConvKernel, 0u};
+      g.dispatch(st.pGdpConv, cp, (dTot + 255u) / 256u, 1u, 1u);
+      g.barrier();
+      GdpRecPush recp{st.bQkvC.address, st.bAIn.address, st.bBIn.address, lb.gdpALog.address,
+                      lb.gdpDtBias.address, lb.gdpRecState.address, st.bGdpO.address,
+                      T, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u};
+      g.dispatch(st.pGdpRec, recp, c.gdpHeads, c.gdpVDim, 1u);
+      g.barrier();
+      GdpGnPush gp{st.bGdpO.address, st.bZIn.address, lb.gdpONorm.address, st.bGdpO.address,
+                   c.gdpHeads, c.gdpVDim, c.eps, 0u};
+      g.dispatch(st.pGdpGn, gp, T, c.gdpHeads, 1u);
+      g.barrier();
+      rec_batch_lin(g, st, lb.gdpOExl, st.bGdpO.address, st.bU.address, H, 0u, T);
+    } else {
+      const bool shareD = lb.dsaQExl.isSq4 && lb.dsaKExl.isSq4 && lb.dsaVExl.isSq4;
+      if (shareD) {
+        rec_batch_quant(g, st, lb.dsaQExl, st.bX.address, T);
+        g.barrier();
+        rec_batch_gemv(g, st, lb.dsaQExl, st.bDsaQ.address, dsaQ, 0u, T);
+        rec_batch_gemv(g, st, lb.dsaKExl, st.bDsaK.address, dsaKv, 0u, T);
+        rec_batch_gemv(g, st, lb.dsaVExl, st.bDsaV.address, dsaKv, 0u, T);
+        g.barrier();
+      } else {
+        rec_batch_lin(g, st, lb.dsaQExl, st.bX.address, st.bDsaQ.address, dsaQ, 0u, T);
+        rec_batch_lin(g, st, lb.dsaKExl, st.bX.address, st.bDsaK.address, dsaKv, 0u, T);
+        rec_batch_lin(g, st, lb.dsaVExl, st.bX.address, st.bDsaV.address, dsaKv, 0u, T);
+      }
+      for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t tp = pos + t;
+        const uint64_t xT = st.bX.address + uint64_t(t) * H * 4ull;
+        const uint64_t qT = st.bDsaQ.address + uint64_t(t) * dsaQ * 4ull;
+        const uint64_t kT = st.bDsaK.address + uint64_t(t) * dsaKv * 4ull;
+        const uint64_t vT = st.bDsaV.address + uint64_t(t) * dsaKv * 4ull;
+        const uint64_t oT = st.bDsaO.address + uint64_t(t) * dsaQ * 4ull;
+        rec_f16_mv(g, st, lb.dsaIdxWk, xT, st.dsaIdxK.address, H, c.dsaDim);
+        g.barrier();
+        if (st.kvQ4) {
+          DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address, st.dsaIdxK.address, c.dsaDim, c.dsaEps};
+          g.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
+          g.barrier();
+          DsaKvWrQ4Push kwp{kT, vT, st.dsaIdxK.address, lb.dsaKCache.address, lb.dsaVCache.address, lb.dsaIdxKCache.address,
+                            tp, c.headDim, c.dsaDim, 0u};
+          g.dispatch(st.pDsaKvWrQ4, kwp, 1u, 1u, 1u);
+          g.barrier();
+        } else {
+          g.copy(st.bDsaK, uint64_t(t) * dsaKv * 4ull, lb.dsaKCache, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+          g.copy(st.bDsaV, uint64_t(t) * dsaKv * 4ull, lb.dsaVCache, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+          DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                        lb.dsaIdxKCache.address + uint64_t(tp) * c.dsaDim * 4ull, c.dsaDim, c.dsaEps};
+          g.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
+          g.barrier();
+        }
+        const uint32_t kvLen = tp + 1u;
+        const uint32_t useSparse = (kvLen > c.dsaTopK) ? 1u : 0u;
+        if (useSparse) {
+          DsaLnPush qnp{xT, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, st.dsaIdxX.address, H, c.dsaEps};
+          g.dispatch(st.pDsaLn, qnp, 1u, 1u, 1u);
+          g.barrier();
+          rec_f16_mv(g, st, lb.dsaIdxWq, st.dsaIdxX.address, st.dsaIdxQ.address, H, c.dsaHeads * c.dsaDim);
+          rec_f16_mv(g, st, lb.dsaIdxWp, xT, st.dsaIdxW.address, H, c.dsaHeads);
+          g.barrier();
+          DsaScorePush sp{st.dsaIdxQ.address, lb.dsaIdxKCache.address, st.dsaIdxW.address, st.dsaScores.address,
+                          tp, kvLen, c.dsaHeads, c.dsaDim, kvLen, 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim))};
+          g.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
+          g.barrier();
+          DsaTopkPush tp2{st.dsaScores.address, st.dsaSel.address, tp, c.dsaTopK, kvLen, 0u};
+          g.dispatch(st.pDsaTopk, tp2, 1u, 1u, 1u);
+          g.barrier();
+        }
+        DsaAttnPush ap{qT, lb.dsaKCache.address, lb.dsaVCache.address, st.dsaSel.address,
+                       oT, c.heads, c.headDim, tp, c.dsaTopK, useSparse, 1.0f / std::sqrt(float(c.headDim)), 0u};
+        g.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+        g.barrier();
+      }
+      rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
+    }
+
+    WrWritePush wp{st.bStr.address, st.bU.address, lb.attnWrWrite.address, lb.attnWrRet.address,
+                   st.bStrMid.address, T, S, H, c.wideMaxForget};
+    g.dispatch(st.pWrWrite, wp, (T * S * H + 255u) / 256u, 1u, 1u);
+    g.barrier();
+    if (!c.isDenseFfn[L] && !c.isMoe[L]) {
+      g.copy(st.bStrMid, 0, st.bStr, 0, uint64_t(T) * S * H * 4ull);
+      g.barrier();
+      continue;
+    }
+
+    WrReadPush frp{st.bStrMid.address, lb.ffnWrRead.address, lb.ffnNorm.address, st.bX.address, H, S, 1u, c.eps};
+    g.dispatch(st.pWrRead, frp, T, 1u, 1u);
+    g.barrier();
+    if (c.isDenseFfn[L]) {
+      rec_batch_lin(g, st, lb.denseW1, st.bX.address, st.bDenseH.address, c.sharedFf, 0u, T);
+      rec_batch_relu2_lin(g, st, lb.denseW2, st.bDenseH.address, st.bU.address, H, T, c.relu2Clamp);
+    } else {
+      rec_batch_lin(g, st, lb.sharedW1, st.bX.address, st.bDenseH.address, c.expertFf, 0u, T);
+      rec_batch_relu2_lin(g, st, lb.sharedW2, st.bDenseH.address, st.bUSh.address, H, T, c.relu2Clamp);
+      WrReadPush srp{st.bStrPre.address, lb.scWrRead.address, lb.scPreNorm.address, st.bXSc.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+      g.barrier();
+      rec_batch_lin(g, st, lb.moeDown, st.bXSc.address, st.bMoeLatIn.address, c.expertLatent, 0u, T);
+      // Run per-token MoE routing + indirect experts (only 14.7% of model bytes!)
+      const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
+      const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
+      for (uint32_t t = 0; t < T; ++t) {
+        const uint64_t xsT = st.bXSc.address + uint64_t(t) * H * 4ull;
+        const uint64_t mlInT = st.bMoeLatIn.address + uint64_t(t) * c.expertLatent * 4ull;
+        const uint64_t mlOutT = st.bMoeLatOut.address + uint64_t(t) * c.expertLatent * 4ull;
+        RouterLogitsPush rlp{xsT, lb.moeGate.address, st.moeLogits.address, H, c.experts};
+        g.dispatch(st.pRouterLg, rlp, c.experts, 1u, 1u);
+        g.barrier();
+        RouterTopkPush rtp{st.moeLogits.address, lb.moeBias.address, st.moeIdx.address, st.moeW.address,
+                           c.experts, c.topK, biasInScore ? 1u : 0u, c.routeScale};
+        g.dispatch(st.pRouterTk, rtp, 1u, 1u, 1u);
+        g.barrier();
+        MoeIndQuantPush q1p{mlInT, lb.moeDescW1.address, st.moeIdx.address, st.moeARec.address,
+                            c.expertLatent, c.expertLatent, aStrW1, 1u, c.relu2Clamp, 0u};
+        g.dispatch(st.pMoeIndQ0, q1p, c.topK, 1u, 1u);
+        g.barrier();
+        MoeIndGemvPush g1p{lb.moeDescW1.address, st.moeARec.address, st.moeExpH.address, st.moeIdx.address,
+                           c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
+        for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, c.topK, 1u);
+        g.barrier();
+        MoeIndQuantPush q2p{st.moeExpH.address, lb.moeDescW2.address, st.moeIdx.address, st.moeARec.address,
+                            c.expertFf, c.expertFf, aStrW2, 0u, c.relu2Clamp, 0u};
+        g.dispatch(st.pMoeIndQ1, q2p, c.topK, 1u, 1u);
+        g.barrier();
+        MoeIndGemvPush g2p{lb.moeDescW2.address, st.moeARec.address, st.moeExpOut.address, st.moeIdx.address,
+                           c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
+        for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, c.topK, 1u);
+        g.barrier();
+        MoeAccumPush acp{st.moeExpOut.address, st.moeW.address, lb.moeLatNorm.address,
+                         mlOutT, c.expertLatent, c.topK, 1u, c.eps};
+        g.dispatch(st.pMoeAccum, acp, 1u, 1u, 1u);
+        g.barrier();
+      }
+      rec_batch_lin(g, st, lb.moeUp, st.bMoeLatOut.address, st.bURt.address, H, 0u, T);
+      VecAddPush va{st.bURt.address, st.bUSh.address, st.bU.address, T * H, 0u};
+      g.dispatch(st.pVecAdd, va, (T * H + 255u) / 256u, 1u, 1u);
+      g.barrier();
+    }
+
+    WrWritePush fwp{st.bStrMid.address, st.bU.address, lb.ffnWrWrite.address, lb.ffnWrRet.address,
+                    st.bStr.address, T, S, H, c.wideMaxForget};
+    g.dispatch(st.pWrWrite, fwp, (T * S * H + 255u) / 256u, 1u, 1u);
+    g.barrier();
+  }
+
+  WrReadPush outRp{st.bStr.address, st.wrReadout.address, st.finalNorm.address, st.bX.address, H, S, 1u, c.eps};
+  g.dispatch(st.pWrRead, outRp, T, 1u, 1u);
+  g.barrier();
+  if (st.mtp.loaded) {
+    g.copy(st.bX, 0, st.bLastHidAll, 0, uint64_t(T) * H * 4ull);
+    g.copy(st.bX, uint64_t(T - 1u) * H * 4ull, st.mtp.lastHid, 0, uint64_t(H) * 4ull);
+  }
+  if (outLogits) {
+    rec_batch_lin(g, st, st.lmHead, st.bX.address, st.bLogits.address, c.vocab, 0u, T, true);
+  }
+  g.submit_wait();
+
+  if (outLogits) {
+    outLogits->resize(T);
+    for (uint32_t t = 0; t < T; ++t) {
+      (*outLogits)[t].resize(c.vocab);
+      g.download(st.bLogits, uint64_t(t) * c.vocab * 4ull, (*outLogits)[t].data(), uint64_t(c.vocab) * 4ull);
+    }
+  }
+  pos += T;
+}
 } // namespace
 
 void Model::nemochonk_destroy() {
@@ -474,6 +767,9 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   for (uint32_t k : {1536u, 3072u, 4096u, 12288u})
     st.pSqQuant[k] = mk("quant", sizeof(SqQuantPush), {k / 16u, 0u, 0u});
   st.pSqGemv = mk("gemv_sq", sizeof(SqGemvPush), {4u, 32u, 0u});
+  st.pSqGemvB = mk("gemv_sq_b", sizeof(SqGemvBPush), {4u, 32u, NcState::BMAX});
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
+    st.pGemvB[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u});
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
     st.pGemvBody[b] = mk("exl3_gemv", sizeof(NcExl3GemvPush), {b, resBody, 0u, nWaves});
@@ -692,6 +988,34 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.aRec = gpu_.alloc(uint64_t(st.aRecSlotStride) * 4ull, "nc_arec");
   st.moeARec = gpu_.alloc(uint64_t(maxTopK) * rec_stride_b(std::max(maxFf, maxLat), st.bodyRes) + 64ull, "nc_moe_arec");
   st.logits = gpu_.alloc(uint64_t(c.vocab) * 4ull, "nc_logits");
+  {
+    const uint64_t B = NcState::BMAX;
+    st.bEmb = gpu_.alloc(B * H * 4ull, "nc_b_emb");
+    st.bStr = gpu_.alloc(B * S * H * 4ull, "nc_b_str");
+    st.bStrPre = gpu_.alloc(B * S * H * 4ull, "nc_b_strp");
+    st.bStrMid = gpu_.alloc(B * S * H * 4ull, "nc_b_strm");
+    st.bX = gpu_.alloc(B * H * 4ull, "nc_b_x");
+    st.bXSc = gpu_.alloc(B * H * 4ull, "nc_b_xsc");
+    st.bU = gpu_.alloc(B * H * 4ull, "nc_b_u");
+    st.bUSh = gpu_.alloc(B * H * 4ull, "nc_b_ush");
+    st.bURt = gpu_.alloc(B * H * 4ull, "nc_b_urt");
+    st.bQkv = gpu_.alloc(B * std::max(dTot, 1u) * 4ull, "nc_b_qkv");
+    st.bQkvC = gpu_.alloc(B * std::max(dTot, 1u) * 4ull, "nc_b_qkvc");
+    st.bAIn = gpu_.alloc(B * std::max(c.gdpHeads, 1u) * 4ull, "nc_b_ain");
+    st.bBIn = gpu_.alloc(B * std::max(c.gdpHeads * c.gdpHouseholder, 1u) * 4ull, "nc_b_bin");
+    st.bZIn = gpu_.alloc(B * std::max(dO, 1u) * 4ull, "nc_b_zin");
+    st.bGdpO = gpu_.alloc(B * std::max(dO, 1u) * 4ull, "nc_b_gdpo");
+    st.bDsaQ = gpu_.alloc(B * std::max(dsaQ, 1u) * 4ull, "nc_b_dsaq");
+    st.bDsaK = gpu_.alloc(B * std::max(dsaKv, 1u) * 4ull, "nc_b_dsak");
+    st.bDsaV = gpu_.alloc(B * std::max(dsaKv, 1u) * 4ull, "nc_b_dsav");
+    st.bDsaO = gpu_.alloc(B * std::max(dsaQ, 1u) * 4ull, "nc_b_dsao");
+    st.bDenseH = gpu_.alloc(B * maxFf * 4ull, "nc_b_dh");
+    st.bMoeLatIn = gpu_.alloc(B * maxLat * 4ull, "nc_b_mli");
+    st.bMoeLatOut = gpu_.alloc(B * maxLat * 4ull, "nc_b_mlo");
+    st.bARec = gpu_.alloc(B * st.aRecSlotStride, "nc_b_arec");
+    st.bLogits = gpu_.alloc(B * c.vocab * 4ull, "nc_b_logits");
+    st.bLastHidAll = gpu_.alloc(B * H * 4ull, "nc_b_lhid");
+  }
 
   st.ready = true;
   g_ncStates[this] = std::move(stPtr);
@@ -925,14 +1249,24 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
 }
 
 void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
-  for (size_t i = 0; i < ids.size(); ++i)
-    (void)nemochonk_step(ids[i], (i + 1 < ids.size()) ? -2 : -1);
+  NcState &st = nc_state(this);
+  size_t i = 0;
+  while (i < ids.size()) {
+    size_t n = std::min<size_t>(NcState::BMAX, ids.size() - i);
+    if (n == 1) {
+      (void)nemochonk_step(ids[i], -2);
+    } else {
+      std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + i + n);
+      run_nc_batch(gpu_, ck_, st, pos_, chunk, nullptr);
+    }
+    i += n;
+  }
 }
 
 void Model::nemochonk_verify_forward(const std::vector<uint32_t> &tokens,
                                      std::vector<std::vector<float>> &outLogits) {
   NcState &st = nc_state(this);
-  // Snapshot GDP recurrent + conv state (~24.5 MiB total) before advancing.
+  // Snapshot GDP recurrent + conv state (~60 MiB live+snap across 32 layers) before advancing.
   gpu_.begin();
   for (auto &lb : st.layers) {
     if (lb.gdpConvState.buffer) gpu_.copy(lb.gdpConvState, 0, lb.snapConv, 0, lb.gdpConvState.size);
@@ -942,9 +1276,13 @@ void Model::nemochonk_verify_forward(const std::vector<uint32_t> &tokens,
   st.snapPos = pos_;
   st.hasSnap = true;
 
-  outLogits.clear();
-  outLogits.reserve(tokens.size());
-  for (uint32_t tok : tokens) outLogits.push_back(nemochonk_step(tok, -1));
+  if (tokens.size() >= 2 && tokens.size() <= NcState::BMAX) {
+    run_nc_batch(gpu_, ck_, st, pos_, tokens, &outLogits);
+  } else {
+    outLogits.clear();
+    outLogits.reserve(tokens.size());
+    for (uint32_t tok : tokens) outLogits.push_back(nemochonk_step(tok, -1));
+  }
 }
 
 void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
@@ -953,7 +1291,7 @@ void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_
   NcState &st = nc_state(this);
   if (!st.hasSnap) return;
   if (keep < tokens.size()) {
-    // Restore exact GDP state & pos_, replay ONLY the accepted prefix!
+    // Restore exact GDP state & pos_, replay ONLY the accepted prefix (batched, no lm_head)!
     gpu_.begin();
     for (auto &lb : st.layers) {
       if (lb.gdpConvState.buffer) gpu_.copy(lb.snapConv, 0, lb.gdpConvState, 0, lb.gdpConvState.size);
@@ -961,7 +1299,14 @@ void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_
     }
     gpu_.submit_wait();
     pos_ = st.snapPos;
-    for (uint32_t i = 0; i < keep; ++i) (void)nemochonk_step(tokens[i], -1);
+    if (keep == 1) {
+      (void)nemochonk_step(tokens[0], -2);
+    } else if (keep >= 2 && keep <= NcState::BMAX) {
+      std::vector<uint32_t> pfx(tokens.begin(), tokens.begin() + keep);
+      run_nc_batch(gpu_, ck_, st, pos_, pfx, nullptr);
+    } else {
+      for (uint32_t i = 0; i < keep; ++i) (void)nemochonk_step(tokens[i], -2);
+    }
   }
   st.hasSnap = false;
 }
