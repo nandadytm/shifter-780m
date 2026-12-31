@@ -1843,10 +1843,10 @@ void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
   NcState &st = nc_state(this);
   const bool useWmma = !st.layers.empty() && !st.layers[0].gdpQExl.isSq4 && ids.size() >= 16;
   if (useWmma) {
-    uint32_t maxChunk = 2048u;
+    uint32_t maxChunk = 4096u;
     if (const char *env = std::getenv("ENGINE_NC_PF_CHUNK")) {
       int v = std::atoi(env);
-      if (v >= 16 && v <= 4096) maxChunk = uint32_t(v);
+      if (v >= 16 && v <= 8192) maxChunk = uint32_t(v);
     }
     maxChunk = std::min<uint32_t>(maxChunk, uint32_t(ids.size()));
     ensure_pf_buf(gpu_, ck_.config(), st, maxChunk, opt_.capacity);
