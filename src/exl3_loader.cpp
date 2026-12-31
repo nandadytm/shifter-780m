@@ -218,6 +218,150 @@ std::vector<float> decode_exl3_matrix(const StStore &st, const std::string &pref
   return Wnk;
 }
 
+// Chunked exact EXL3 mul1 trellis -> rotated SQ4-G8A1S1 (H512 fixed per-K signs).
+// N must be a multiple of 128; H128 along N stays strictly inside each 128-row tile.
+// Uses ~48 MB transient RAM even for [262144, 3072] lm_head.
+static void decode_exl3_to_sq4_chunked(const StStore &st, const std::string &prefix,
+                                       uint32_t N, uint32_t K,
+                                       const std::vector<float> &signs,
+                                       std::vector<uint8_t> &outCodes,
+                                       std::vector<uint8_t> &outScalesBf16) {
+  const auto &tr = st.at(prefix + ".trellis");
+  if (tr.shape.size() != 3) throw Error("EXL3 trellis rank != 3: " + prefix);
+  const uint32_t KT = uint32_t(tr.shape[0]), NT = uint32_t(tr.shape[1]), W16 = uint32_t(tr.shape[2]);
+  if (W16 % 16 != 0) throw Error("EXL3 fractional bitrate unsupported for SQ4 convert: " + prefix);
+  const uint32_t bits = W16 / 16u, words = bits * 8u;
+  const uint32_t BB = 4u * 4u + 1u, blocks = K / 32u;
+  outCodes.assign(size_t(N) * blocks * BB, 0);
+  outScalesBf16.resize(size_t(N) * 2);
+
+  auto suh = st.read_f32(prefix + ".suh");
+  auto svh = st.read_f32(prefix + ".svh");
+  const auto &lut = mul1_lut();
+  const uint32_t *u32 = reinterpret_cast<const uint32_t *>(tr.data);
+
+  uint32_t i0Tab[256], i1Tab[256], s0Tab[256], kTab[256], nTab[256];
+  for (uint32_t t = 0; t < 256u; ++t) {
+    uint32_t b0 = (t + 257u) * bits - 16u, b1 = b0 + 16u;
+    i0Tab[t] = (b0 >> 5) % words;
+    i1Tab[t] = ((b1 - 1u) >> 5) % words;
+    s0Tab[t] = (0u - b1) & 31u;
+    uint32_t lane = t >> 3, j = t & 7, m = lane & 3, col0 = lane >> 2;
+    nTab[t] = col0 + ((j >> 2) * 8u);
+    kTab[t] = (m * 2u) + (j & 1u) + (((j >> 1) & 1u) * 8u);
+  }
+
+  const uint32_t chunkN = 1024u;
+  const uint32_t nChunks = (N + chunkN - 1u) / chunkN;
+  const uint32_t nTh = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+  std::atomic<uint32_t> nextChunk{0};
+  const float pmax = float((2 * 7 + 1) * 2);
+
+  auto quant_row = [&](const float *src, uint8_t *dstCode, uint16_t &dstSc) {
+    float row[12288];
+    if (K > 12288u) throw Error("SQ4 chunk K > 12288 unsupported");
+    for (uint32_t k = 0; k < K; ++k) row[k] = src[k] * signs[k];
+    for (uint32_t k0 = 0; k0 < K; k0 += 512u) fwht_inplace(&row[k0], 512u);
+    float amax = 0.0f;
+    for (uint32_t k = 0; k < K; ++k) amax = std::max(amax, std::fabs(row[k]));
+    uint16_t bestSb = f32_to_bf16(amax > 0.0f ? amax / pmax : 1.0f);
+    if (amax > 0.0f) {
+      float bestErr = 1e30f;
+      for (float f : {1.0f, 0.9f, 0.8f, 0.7f}) {
+        uint16_t sb = f32_to_bf16(amax * f / pmax);
+        float sf = bf16_to_f32(sb), inv = 1.0f / sf, err = 0.0f;
+        for (uint32_t g = 0; g < K / 8u; ++g) {
+          float gbest = 1e30f;
+          const float *rp = row + g * 8u;
+          for (uint32_t s = 0; s < 4u; ++s) {
+            float step = float(1u << (s >> 1)), off = float(s & 1u) * step, e = 0.0f;
+            for (uint32_t j = 0; j < 8u; ++j) {
+              float y = rp[j] * inv;
+              int v = std::clamp(int(std::lrintf((y - off) / (2.0f * step))), -8, 7);
+              float d = y - (float(2 * v) * step + off);
+              e += d * d;
+            }
+            if (e < gbest) gbest = e;
+          }
+          err += gbest;
+        }
+        err *= sf * sf;
+        if (err < bestErr) { bestErr = err; bestSb = sb; }
+      }
+    }
+    dstSc = bestSb;
+    float inv = 1.0f / bf16_to_f32(bestSb);
+    for (uint32_t b = 0; b < blocks; ++b) {
+      uint8_t *bp = dstCode + size_t(b) * BB;
+      std::memset(bp, 0, BB);
+      uint8_t states = 0;
+      for (uint32_t g = 0; g < 4u; ++g) {
+        const float *rp = row + b * 32u + g * 8u;
+        float best = 1e30f; uint32_t bst = 0; int bq[8]{};
+        for (uint32_t s = 0; s < 4u; ++s) {
+          float step = float(1u << (s >> 1)), off = float(s & 1u) * step, e = 0.0f;
+          int qt[8];
+          for (uint32_t j = 0; j < 8u; ++j) {
+            float y = rp[j] * inv;
+            int v = std::clamp(int(std::lrintf((y - off) / (2.0f * step))), -8, 7);
+            qt[j] = v;
+            float d = y - (float(2 * v) * step + off);
+            e += d * d;
+          }
+          if (e < best) { best = e; bst = s; std::memcpy(bq, qt, sizeof(bq)); }
+        }
+        states |= uint8_t(bst << (2u * g));
+        for (uint32_t j = 0; j < 8u; ++j) {
+          uint32_t e = g * 8u + j, bit = e * 4u;
+          uint32_t v = uint32_t(bq[j]) & 0xFu;
+          uint32_t wv = v << (bit & 7u);
+          bp[bit >> 3] |= uint8_t(wv & 0xFFu);
+          if ((bit & 7u) + 4u > 8u) bp[(bit >> 3) + 1] |= uint8_t(wv >> 8);
+        }
+      }
+      bp[16] = states;
+    }
+  };
+
+  uint16_t *scPtr = reinterpret_cast<uint16_t *>(outScalesBf16.data());
+  std::vector<std::thread> pool;
+  for (uint32_t th = 0; th < nTh; ++th) {
+    pool.emplace_back([&]() {
+      std::vector<float> Wkn, Wrow(K);
+      while (true) {
+        uint32_t ci = nextChunk.fetch_add(1u);
+        if (ci >= nChunks) break;
+        uint32_t n0 = ci * chunkN, n1 = std::min(N, n0 + chunkN), cn = n1 - n0;
+        uint32_t nt0 = n0 / 16u, nt1 = n1 / 16u;
+        Wkn.assign(size_t(K) * cn, 0.0f);
+        for (uint32_t kt = 0; kt < KT; ++kt) {
+          for (uint32_t nt = nt0; nt < nt1; ++nt) {
+            const uint32_t *ptr = u32 + (size_t(kt) * NT + nt) * words;
+            uint32_t nBase = (nt - nt0) * 16u;
+            for (uint32_t t = 0; t < 256u; ++t) {
+              uint64_t merged = (uint64_t(ptr[i0Tab[t]]) << 32) | uint64_t(ptr[i1Tab[t]]);
+              uint32_t sym = uint32_t((merged >> s0Tab[t]) & 0xFFFFu);
+              Wkn[size_t(kt * 16u + kTab[t]) * cn + (nBase + nTab[t])] = lut[sym];
+            }
+          }
+        }
+        for (uint32_t k = 0; k < K; ++k) {
+          float *row = &Wkn[size_t(k) * cn];
+          for (uint32_t j = 0; j < cn; j += 128u) fwht_inplace(row + j, 128u);
+          for (uint32_t j = 0; j < cn; ++j) row[j] *= svh[n0 + j];
+        }
+        for (uint32_t j = 0; j < cn; ++j) {
+          for (uint32_t k = 0; k < K; ++k) Wrow[k] = Wkn[size_t(k) * cn + j];
+          for (uint32_t k0 = 0; k0 < K; k0 += 128u) fwht_inplace(&Wrow[k0], 128u);
+          for (uint32_t k = 0; k < K; ++k) Wrow[k] *= suh[k];
+          quant_row(Wrow.data(), outCodes.data() + size_t(n0 + j) * blocks * BB, scPtr[n0 + j]);
+        }
+      }
+    });
+  }
+  for (auto &t : pool) t.join();
+}
+
 // Quantize row-major FP32 [N, K] -> per-output-channel INT8 + BF16 scales (exact shifter int8-channel-v1)
 void quantize_i8_channel(const float *W, uint32_t N, uint32_t K,
                          std::vector<uint8_t> &codes, std::vector<uint8_t> &scalesBf16) {
@@ -1009,6 +1153,105 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
     textBytes += t.size;
   };
 
+  const char *ncSq4Env = std::getenv("ENGINE_NC_SQ4");
+  const bool ncSq4 = ncSq4Env && ncSq4Env[0] && ncSq4Env[0] != '0';
+  const std::filesystem::path sq4CacheDir = dir / ".shifter_sq4_v1";
+  std::map<uint32_t, std::vector<float>> ncSq4Signs;
+  std::map<uint32_t, std::string> ncSq4SignName;
+  if (ncSq4) std::filesystem::create_directories(sq4CacheDir);
+
+  auto reg_exl3_sq4_opt = [&](const std::string &hfPrefix, const std::string &wname, uint64_t N, uint64_t K, bool allowSq4) -> uint32_t {
+    if (allowSq4 && ncSq4 && (K % 512u == 0u) && (N % 128u == 0u)) {
+      const auto &tr = st.at(hfPrefix + ".trellis");
+      if (tr.shape.size() == 3 && (uint32_t(tr.shape[2]) % 16u == 0u)) {
+        uint32_t K32 = uint32_t(K), N32 = uint32_t(N);
+        if (!ncSq4Signs.count(K32)) {
+          auto sg = dq_signs(K32, 0x9E3779B97F4A7C15ULL ^ uint64_t(K32));
+          std::vector<uint8_t> sb(size_t(K32) * 2u);
+          auto *p16 = reinterpret_cast<uint16_t *>(sb.data());
+          for (uint32_t i = 0; i < K32; ++i) p16[i] = f32_to_bf16(sg[i]);
+          std::string sn = "nc.sq4_signs." + std::to_string(K32);
+          owned_.push_back(std::move(sb));
+          direct_[sn] = {owned_.back().data(), owned_.back().size()};
+          ncSq4Signs[K32] = std::move(sg);
+          ncSq4SignName[K32] = sn;
+        }
+        const uint64_t cSz = uint64_t(N32) * (K32 / 32u) * 17ull;
+        const uint64_t sSz = uint64_t(N32) * 2ull;
+        std::filesystem::path cf = sq4CacheDir / (wname + ".sq4");
+        bool loadedCache = false;
+        if (std::filesystem::exists(cf) && std::filesystem::file_size(cf) == cSz + sSz) {
+          int fd = ::open(cf.c_str(), O_RDONLY);
+          if (fd >= 0) {
+            void *m = mmap(nullptr, size_t(cSz + sSz), PROT_READ, MAP_SHARED, fd, 0);
+            if (m != MAP_FAILED) {
+              const uint8_t *base = static_cast<const uint8_t *>(m);
+              shards_.push_back({fd, base, size_t(cSz + sSz)});
+              direct_[wname + ".sq4_c"] = {base, size_t(cSz)};
+              direct_[wname + ".sq4_s"] = {base + cSz, size_t(sSz)};
+              loadedCache = true;
+            } else {
+              ::close(fd);
+            }
+          }
+        }
+        if (!loadedCache) {
+          {
+            std::vector<uint8_t> codes, scales;
+            decode_exl3_to_sq4_chunked(st, hfPrefix, N32, K32, ncSq4Signs[K32], codes, scales);
+            std::ofstream out(cf, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(codes.data()), std::streamsize(codes.size()));
+            out.write(reinterpret_cast<const char *>(scales.data()), std::streamsize(scales.size()));
+            out.flush();
+            if (!out) throw Error("SQ4 cache write failed: " + cf.string());
+          }
+          int fd = ::open(cf.c_str(), O_RDONLY);
+          if (fd < 0) throw Error("SQ4 cache reopen failed: " + cf.string());
+          void *m = mmap(nullptr, size_t(cSz + sSz), PROT_READ, MAP_SHARED, fd, 0);
+          if (m == MAP_FAILED) { ::close(fd); throw Error("SQ4 cache mmap failed: " + cf.string()); }
+          const uint8_t *base = static_cast<const uint8_t *>(m);
+          ::posix_fadvise(fd, 0, off_t(cSz + sSz), POSIX_FADV_DONTNEED);
+          shards_.push_back({fd, base, size_t(cSz + sSz)});
+          direct_[wname + ".sq4_c"] = {base, size_t(cSz)};
+          direct_[wname + ".sq4_s"] = {base + cSz, size_t(sSz)};
+        }
+        Weight w;
+        w.name = wname;
+        w.codec = Codec::SQ4;
+        w.n = N; w.k = K;
+        w.core = wname + ".sq4_c";
+        w.outputScale = wname + ".sq4_s";
+        w.signs = ncSq4SignName[K32];
+        w.dqBits = 4u;
+        weights_[wname] = std::move(w);
+        bitCounts[40u]++; // mark SQ4
+        textBytes += cSz + sSz;
+        return 4u;
+      }
+    }
+    const auto &tr = st.at(hfPrefix + ".trellis");
+    const auto &su = st.at(hfPrefix + ".suh");
+    const auto &sv = st.at(hfPrefix + ".svh");
+    if (su.size != K * 2u || sv.size != N * 2u)
+      throw Error("EXL3 NemoChonk suh/svh size mismatch for " + hfPrefix);
+    const uint32_t bits = glimmer_exl3_bits(tr, hfPrefix, N, K);
+    direct_[wname + ".trellis"] = {tr.data, tr.size};
+    direct_[wname + ".suh"] = {su.data, su.size};
+    direct_[wname + ".svh"] = {sv.data, sv.size};
+    Weight w;
+    w.name = wname;
+    w.codec = Codec::EXL3;
+    w.n = N; w.k = K;
+    w.exl3Bits = bits;
+    w.core = wname + ".trellis";
+    w.suh = wname + ".suh";
+    w.svh = wname + ".svh";
+    weights_[wname] = std::move(w);
+    bitCounts[bits]++;
+    textBytes += tr.size + su.size + sv.size;
+    return bits;
+  };
+
   auto reg_exl3 = [&](const std::string &hfPrefix, const std::string &wname, uint64_t N, uint64_t K) -> uint32_t {
     const auto &tr = st.at(hfPrefix + ".trellis");
     const auto &su = st.at(hfPrefix + ".suh");
@@ -1062,7 +1305,7 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
   // 2. Top-level readout & lm_head (6-bit EXL3).
   reg_raw("model.language_model.wide_residual_readout.read_logit", "text.wr_readout", "text/wr_readout", Codec::BF16, k.wideStreams);
   reg_raw("model.language_model.norm.weight", "text.final_norm", "text/final_norm", Codec::BF16, k.hidden);
-  reg_exl3("lm_head", "text.output_head", k.vocab, k.hidden);
+  reg_exl3_sq4_opt("lm_head", "text.output_head", k.vocab, k.hidden, true);
 
   // 3. Per-layer topology inferred directly from present keys (ground truth).
   k.isGdp.assign(k.layers, false);
@@ -1095,10 +1338,10 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
     if (st.has(hfP + "mixer.indexer_wk.weight")) {
       k.isDsa[L] = true;
       k.fullAttention[L] = true;
-      reg_exl3(hfP + "mixer.q_proj", shP + "dsa_q", DSA_Q, H);
-      reg_exl3(hfP + "mixer.k_proj", shP + "dsa_k", DSA_KV, H);
-      reg_exl3(hfP + "mixer.v_proj", shP + "dsa_v", DSA_KV, H);
-      reg_exl3(hfP + "mixer.o_proj", shP + "dsa_o", H, DSA_Q);
+      reg_exl3_sq4_opt(hfP + "mixer.q_proj", shP + "dsa_q", DSA_Q, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.k_proj", shP + "dsa_k", DSA_KV, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.v_proj", shP + "dsa_v", DSA_KV, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.o_proj", shP + "dsa_o", H, DSA_Q, true);
       reg_raw(hfP + "mixer.indexer_q_input_norm.weight", shP + "dsa_idx_qnorm_w", "", raw_codec(st.at(hfP + "mixer.indexer_q_input_norm.weight").dtype), H);
       reg_raw(hfP + "mixer.indexer_q_input_norm.bias", shP + "dsa_idx_qnorm_b", "", raw_codec(st.at(hfP + "mixer.indexer_q_input_norm.bias").dtype), H);
       reg_raw(hfP + "mixer.indexer_wq_b.weight", shP + "dsa_idx_wq", "", raw_codec(st.at(hfP + "mixer.indexer_wq_b.weight").dtype), DSA_IDX_Q * H);
@@ -1108,11 +1351,11 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
       reg_raw(hfP + "mixer.indexer_weights_proj.weight", shP + "dsa_idx_wp", "", raw_codec(st.at(hfP + "mixer.indexer_weights_proj.weight").dtype), uint64_t(k.dsaHeads) * H);
     } else {
       k.isGdp[L] = true;
-      reg_exl3(hfP + "mixer.q_proj", shP + "gdp_q", DQ, H);
-      reg_exl3(hfP + "mixer.k_proj", shP + "gdp_k", DK, H);
-      reg_exl3(hfP + "mixer.v_proj", shP + "gdp_v", DV, H);
-      reg_exl3(hfP + "mixer.o_gate_proj", shP + "gdp_ogate", DO, H);
-      reg_exl3(hfP + "mixer.o_proj", shP + "gdp_o", H, DO);
+      reg_exl3_sq4_opt(hfP + "mixer.q_proj", shP + "gdp_q", DQ, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.k_proj", shP + "gdp_k", DK, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.v_proj", shP + "gdp_v", DV, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.o_gate_proj", shP + "gdp_ogate", DO, H, true);
+      reg_exl3_sq4_opt(hfP + "mixer.o_proj", shP + "gdp_o", H, DO, true);
       reg_raw(hfP + "mixer.decay_proj.weight", shP + "gdp_decay", "", raw_codec(st.at(hfP + "mixer.decay_proj.weight").dtype), uint64_t(k.gdpHeads) * H);
       reg_raw(hfP + "mixer.beta_proj.weight", shP + "gdp_beta", "", raw_codec(st.at(hfP + "mixer.beta_proj.weight").dtype), uint64_t(k.gdpHeads) * k.gdpHouseholder * H);
       reg_raw(hfP + "mixer.conv1d.weight", shP + "mixer_conv1d", "", raw_codec(st.at(hfP + "mixer.conv1d.weight").dtype), DTOT * k.gdpConvKernel);
@@ -1134,11 +1377,11 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
       reg_raw(hfP + "ffn.shortcut_moe_pre_norm.weight", shP + "sc_pre_norm", pmP + "sc_pre_norm", Codec::BF16, H);
       reg_raw(hfP + "ffn.gate.weight", shP + "moe_gate", "", raw_codec(st.at(hfP + "ffn.gate.weight").dtype), uint64_t(k.experts) * H);
       reg_raw(hfP + "ffn.router_biases", shP + "moe_bias", "", raw_codec(st.at(hfP + "ffn.router_biases").dtype), k.experts);
-      reg_exl3(hfP + "ffn.routed_expert_down_proj", shP + "moe_down", k.expertLatent, H);
+      reg_exl3_sq4_opt(hfP + "ffn.routed_expert_down_proj", shP + "moe_down", k.expertLatent, H, true);
       reg_raw(hfP + "ffn.routed_expert_norm.weight", shP + "moe_lat_norm", "", Codec::BF16, k.expertLatent);
       reg_exl3(hfP + "ffn.routed_expert_up_proj", shP + "moe_up", H, k.expertLatent);
-      reg_exl3(hfP + "ffn.shared_w1", shP + "shared_w1", k.expertFf, H);
-      reg_exl3(hfP + "ffn.shared_w2", shP + "shared_w2", H, k.expertFf);
+      reg_exl3_sq4_opt(hfP + "ffn.shared_w1", shP + "shared_w1", k.expertFf, H, true);
+      reg_exl3_sq4_opt(hfP + "ffn.shared_w2", shP + "shared_w2", H, k.expertFf, true);
 
       auto &elist = ncExperts_[L];
       elist.resize(k.experts);
@@ -1152,8 +1395,8 @@ void Checkpoint::load_exl3_nemochonk(const std::filesystem::path &dir, const voi
       }
     } else if (st.has(hfP + "ffn.w1.trellis")) {
       k.isDenseFfn[L] = true;
-      reg_exl3(hfP + "ffn.w1", shP + "dense_w1", k.sharedFf, H);
-      reg_exl3(hfP + "ffn.w2", shP + "dense_w2", H, k.sharedFf);
+      reg_exl3_sq4_opt(hfP + "ffn.w1", shP + "dense_w1", k.sharedFf, H, true);
+      reg_exl3_sq4_opt(hfP + "ffn.w2", shP + "dense_w2", H, k.sharedFf, true);
     }
   }
 
