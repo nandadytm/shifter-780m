@@ -19,11 +19,6 @@ shared float s_sel[512];
 shared float s_bv[8];
 shared uint  s_bi[8];
 
-float sMax(float v, uint i, inout float bv, inout uint bi) {
-  if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
-  return v;
-}
-
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
@@ -40,22 +35,21 @@ void main() {
     s_score[e] = sc;
     s_sel[e] = (p.biasInScore != 0u) ? (sc + b) : (lg + b);
   }
+  for (uint e = p.E + tid; e < 512u; e += 256u) s_sel[e] = -1e31f;
   barrier();
 
+  // Fast topK=10 selection with subgroup max + exact deterministic tie-break (smallest expert id wins)
   float wSum = 0.0;
   for (uint k = 0u; k < p.topK; ++k) {
-    float bv = -1e30f;
+    float bv = -1e31f;
     uint bi = 0xFFFFFFFFu;
     for (uint e = tid; e < p.E; e += 256u) {
       float v = s_sel[e];
-      if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+      if (v > bv || (v == bv && (bi == 0xFFFFFFFFu || e < bi))) { bv = v; bi = e; }
     }
-    // Pack (bv, bi) for exact deterministic tie-break via subgroup max on ordered uint64 or double
     float sgMax = subgroupMax(bv);
-    uint mask = subgroupBallot(bv == sgMax).x;
-    // Choose smallest index among lanes tying for max
-    uint winLane = 31u - uint(findMSB(mask));
-    uint winIdx = subgroupBroadcast(bi, winLane);
+    uint cand = (bv == sgMax) ? bi : 0xFFFFFFFFu;
+    uint winIdx = subgroupMin(cand);
     if (lane == 0u) { s_bv[sg] = sgMax; s_bi[sg] = winIdx; }
     barrier();
     if (tid == 0u) {
@@ -64,6 +58,7 @@ void main() {
         float ov = s_bv[w]; uint oi = s_bi[w];
         if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
       }
+      if (gi >= p.E) gi = 0u;
       U32(iBase).v[k] = gi;
       float w = s_score[gi];
       F32(wBase).v[k] = w;
@@ -73,7 +68,7 @@ void main() {
     barrier();
   }
   if (tid == 0u) {
-    float inv = p.routedScale / max(wSum, 1e-20);
+    float inv = p.routedScale / max(wSum, 1e-20f);
     for (uint k = 0u; k < p.topK; ++k) F32(wBase).v[k] *= inv;
   }
 }

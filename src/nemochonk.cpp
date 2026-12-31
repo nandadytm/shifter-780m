@@ -249,6 +249,7 @@ struct NcState {
   std::map<uint32_t, vk::Pipeline> pSqQuant;
   vk::Pipeline pSqGemv, pSqGemvB;
   std::map<uint32_t, vk::Pipeline> pGemvB;
+  std::map<uint32_t, vk::Pipeline> pGemvB2, pGemvB3, pGemvB4;
   // WMMA Prefill pipelines
   vk::Pipeline pQuantPf0, pQuantPfRelu2, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
   vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter;
@@ -526,7 +527,8 @@ void rec_batch_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t outAdd
   const uint32_t aStr = rec_stride_b(w.K, true);
   Exl3GemvBPush gp{w.trellis.address, st.bARec.address, w.svh.address, outAddr,
                    w.K, w.N, aStr, outStride, outColOff, T};
-  g.dispatch(st.pGemvB.at(w.bits), gp, w.N / 128u, 1u, 1u);
+  auto &pm = (T <= 2u) ? st.pGemvB2 : ((T == 3u) ? st.pGemvB3 : ((T == 4u) ? st.pGemvB4 : st.pGemvB));
+  g.dispatch(pm.at(w.bits), gp, w.N / 128u, 1u, 1u);
 }
 
 void rec_batch_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
@@ -1249,6 +1251,11 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pSqGemvB = mk("gemv_sq_b", sizeof(SqGemvBPush), {4u, 32u, NcState::BMAX});
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
     st.pGemvB[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u});
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+    st.pGemvB2[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u});
+    st.pGemvB3[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 3u, 0u});
+    st.pGemvB4[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u});
+  }
   st.pQuantPf0 = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 0u});
   st.pQuantPfRelu2 = mk("nc_exl3_quant_relu2", sizeof(QuantRelu2Push), {0u});
   st.pF16Gemm = mk("nc_f16_gemm", sizeof(F16GemmPush));
