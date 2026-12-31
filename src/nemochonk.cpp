@@ -151,6 +151,11 @@ struct DsaScoreBPush {
   float weightScale;
   uint32_t pad_;
 };
+struct WrReadDualPush {
+  uint64_t streams, readLogitA, normWA, outA, readLogitB, normWB, outB;
+  uint32_t D, S, hasNorm, pad_;
+  float eps, pad2;
+};
 struct F16GemmPush {
   uint64_t x, w, y;
   uint32_t T, K, N, yStride;
@@ -254,7 +259,7 @@ struct NcState {
   std::map<uint32_t, vk::Pipeline> pGemvB;
   std::map<uint32_t, vk::Pipeline> pGemvB2, pGemvB3, pGemvB4;
   // WMMA Prefill pipelines
-  vk::Pipeline pQuantPf0, pQuantPfRelu2, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
+  vk::Pipeline pQuantPf0, pQuantPfRelu2, pWrReadDual, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
   vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter, pMoeScatterF16, pMoeAccumF16;
   std::map<uint32_t, vk::Pipeline> pGemm256, pMoeWmma, pMoeWmmaF16, pMoeWmma64, pMoeWmma64F16;
   // Lazy prefill scratch (allocated only when ids.size() >= 16)
@@ -920,12 +925,14 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
     auto &lb = st.layers[L];
     auto t0 = now();
     g.begin();
-    WrReadPush rp{pf.str.address, lb.attnWrRead.address, lb.attnNorm.address, pf.x.address, H, S, 1u, c.eps};
-    g.dispatch(st.pWrRead, rp, T, 1u, 1u);
-    if (c.isMoe[L]) {
-      // Read pre-attention 3-stream state ONCE in parallel for both attnNorm (x) and scPreNorm (xSc)!
-      WrReadPush srp{pf.str.address, lb.scWrRead.address, lb.scPreNorm.address, pf.xSc.address, H, S, 1u, c.eps};
-      g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+    if (c.isMoe[L] && (H & 3u) == 0u && H <= 4096u && S <= 3u) {
+      WrReadDualPush rdp{pf.str.address, lb.attnWrRead.address, lb.attnNorm.address, pf.x.address,
+                         lb.scWrRead.address, lb.scPreNorm.address, pf.xSc.address,
+                         H, S, 1u, 0u, c.eps, 0.0f};
+      g.dispatch(st.pWrReadDual, rdp, T, 1u, 1u);
+    } else {
+      WrReadPush rp{pf.str.address, lb.attnWrRead.address, lb.attnNorm.address, pf.x.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, rp, T, 1u, 1u);
     }
     g.barrier();
     if (prof) { g.submit_wait(); tWr += ms(t0, now()); t0 = now(); g.begin(); }
@@ -1274,6 +1281,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   }
   st.pQuantPf0 = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 0u});
   st.pQuantPfRelu2 = mk("nc_exl3_quant_relu2", sizeof(QuantRelu2Push), {0u});
+  st.pWrReadDual = mk("nc_wr_read_dual", sizeof(WrReadDualPush));
   st.pF16Gemm = mk("nc_f16_gemm", sizeof(F16GemmPush));
   st.pDsaKvWrQ4B = mk("nc_dsa_kv_write_q4_b", sizeof(DsaKvWrQ4Push));
   st.pDsaScoreB = mk("nc_dsa_score_b", sizeof(DsaScoreBPush), {idxFp16});

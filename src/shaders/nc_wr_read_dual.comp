@@ -1,0 +1,78 @@
+#version 460
+// NemoChonk Dual 3-stream Wide Residual Reader fused with RMSNorm (reads 3 streams ONCE!).
+// Computes BOTH:
+//   outA[t, d] = RMSNorm(mixA) with logit readLogitA, norm normWA
+//   outB[t, d] = RMSNorm(mixB) with logit readLogitB, norm normWB
+// Grid: (T, 1, 1), local_size_x = 256 (8 waves, F4 coalesced, 32 KiB LDS).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t streams, readLogitA, normWA, outA, readLogitB, normWB, outB;
+  uint D, S, hasNorm;
+  float eps;
+} p;
+
+shared float s_sumA[8];
+shared float s_sumB[8];
+shared float s_alA[8];
+shared float s_alB[8];
+shared vec4  s_mixA[1024]; // 16 KiB
+shared vec4  s_mixB[1024]; // 16 KiB
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  if (tid < p.S) {
+    s_alA[tid] = sigmoid(bf16_at(p.readLogitA, tid));
+    s_alB[tid] = sigmoid(bf16_at(p.readLogitB, tid));
+  }
+  barrier();
+
+  uint64_t base = p.streams + uint64_t(t) * uint64_t(p.S) * uint64_t(p.D) * 4ul;
+  uint64_t oA = p.outA + uint64_t(t) * uint64_t(p.D) * 4ul;
+  uint64_t oB = p.outB + uint64_t(t) * uint64_t(p.D) * 4ul;
+  uint nVec = p.D >> 2u;
+
+  float a0 = s_alA[0], a1 = (p.S > 1u) ? s_alA[1] : 0.0, a2 = (p.S > 2u) ? s_alA[2] : 0.0;
+  float b0 = s_alB[0], b1 = (p.S > 1u) ? s_alB[1] : 0.0, b2 = (p.S > 2u) ? s_alB[2] : 0.0;
+  uint64_t p0 = base;
+  uint64_t p1 = base + uint64_t(p.D) * 4ul;
+  uint64_t p2 = base + uint64_t(p.D) * 8ul;
+  float ssA = 0.0, ssB = 0.0;
+  for (uint i = tid; i < nVec; i += 256u) {
+    vec4 m0 = F4(p0).v[i];
+    vec4 m1 = (p.S > 1u) ? F4(p1).v[i] : vec4(0.0);
+    vec4 m2 = (p.S > 2u) ? F4(p2).v[i] : vec4(0.0);
+    vec4 mA = m0 * a0 + m1 * a1 + m2 * a2;
+    vec4 mB = m0 * b0 + m1 * b1 + m2 * b2;
+    s_mixA[i] = mA;
+    s_mixB[i] = mB;
+    ssA += dot(mA, mA);
+    ssB += dot(mB, mB);
+  }
+  ssA = subgroupAdd(ssA);
+  ssB = subgroupAdd(ssB);
+  if (subgroupElect()) { s_sumA[sg] = ssA; s_sumB[sg] = ssB; }
+  barrier();
+  float invA = (p.hasNorm != 0u) ? inversesqrt(subgroupAdd(lane < 8u ? s_sumA[lane] : 0.0) / float(p.D) + p.eps) : 1.0;
+  float invB = (p.hasNorm != 0u) ? inversesqrt(subgroupAdd(lane < 8u ? s_sumB[lane] : 0.0) / float(p.D) + p.eps) : 1.0;
+
+  for (uint i = tid; i < nVec; i += 256u) {
+    uint d = i * 4u;
+    vec4 wA, wB;
+    if (p.hasNorm != 0u) {
+      wA = vec4(bf16_at(p.normWA, d+0u), bf16_at(p.normWA, d+1u), bf16_at(p.normWA, d+2u), bf16_at(p.normWA, d+3u));
+      wB = vec4(bf16_at(p.normWB, d+0u), bf16_at(p.normWB, d+1u), bf16_at(p.normWB, d+2u), bf16_at(p.normWB, d+3u));
+    } else {
+      wA = vec4(1.0); wB = vec4(1.0);
+    }
+    F4(oA).v[i] = s_mixA[i] * invA * wA;
+    F4(oB).v[i] = s_mixB[i] * invB * wB;
+  }
+}
