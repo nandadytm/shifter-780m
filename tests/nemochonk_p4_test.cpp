@@ -401,6 +401,56 @@ int main() {
     assert(dAfter < 1e-2);
   }
 
+  // 5. snapshot/restore (serve.py prefix caching): state-only and KV+state snapshots.
+  {
+    // Restore the original synthetic config (Slice 4 rewrote dsa_topk=64).
+    std::ofstream(tmp / "config.json") << cfg.dump(2);
+    eng::Model m3(tmp, "build-nc/spv", opt);
+    m3.reset();
+    (void)m3.step(7);
+    (void)m3.step(13);
+    auto l29 = m3.step(29);
+    assert(m3.current_logits().size() == V);
+    assert(max_abs_diff(m3.current_logits(), l29) < 1e-6);
+    m3.snapshot(3u, /*saveKv=*/false);
+    m3.snapshot(4u, /*saveKv=*/true);
+    assert(m3.position() == 3u);
+    auto r30 = m3.step(30);
+    auto r31 = m3.step(31);
+    assert(m3.position() == 5u);
+
+    // State-only restore: rewinds pos/state/logits; KV rows at >=3 are rewritten by later steps.
+    assert(m3.restore(3u));
+    assert(m3.position() == 3u);
+    double dL = max_abs_diff(m3.current_logits(), l29);
+    auto s30 = m3.step(30);
+    assert(m3.current_logits().size() == V && max_abs_diff(m3.current_logits(), s30) < 1e-6);
+    auto s31 = m3.step(31);
+    double d30 = max_abs_diff(s30, r30), d31 = max_abs_diff(s31, r31);
+    std::printf("Slice5 snapshot state-only restore: logits=%.3e tok1=%.3e tok2=%.3e\n", dL, d30, d31);
+    assert(dL < 1e-6 && d30 < 1e-4 && d31 < 1e-4);
+
+    // KV+state restore after overwriting KV[0..2) with different tokens.
+    m3.reset();
+    (void)m3.step(50);
+    (void)m3.step(51);
+    assert(m3.position() == 2u);
+    assert(m3.restore(4u));
+    assert(m3.position() == 3u);
+    double dLk = max_abs_diff(m3.current_logits(), l29);
+    auto k30 = m3.step(30);
+    auto k31 = m3.step(31);
+    double dk30 = max_abs_diff(k30, r30), dk31 = max_abs_diff(k31, r31);
+    std::printf("Slice5 snapshot kv+state restore: logits=%.3e tok1=%.3e tok2=%.3e\n", dLk, dk30, dk31);
+    assert(dLk < 1e-6 && dk30 < 1e-4 && dk31 < 1e-4);
+
+    // free_snapshot invalidates the slot; restore returns false.
+    m3.free_snapshot(4u);
+    assert(!m3.restore(4u));
+    m3.free_snapshot(3u);
+    std::puts("Slice5 snapshot/restore: PASS");
+  }
+
   fs::remove_all(tmp);
   std::puts("nemochonk_p4_test (Slices 1-3): ALL PASS");
   return 0;

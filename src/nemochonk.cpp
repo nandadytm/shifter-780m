@@ -243,6 +243,24 @@ struct NcMtpBuf {
   std::vector<uint32_t> mtpVocabIds;
 };
 
+struct NcSnapshot {
+  bool valid = false;
+  bool hasKv = false;
+  uint32_t pos = 0;
+  std::vector<float> logits;
+  vk::Buffer gdpState;                  // packed conv+rec states of all GDP layers
+  vk::Buffer mtpLastHid;                // MTP last hidden state (H floats)
+  std::vector<vk::Buffer> kvLayer;      // per DSA layer: K rows, V rows, indexer-K rows
+  vk::Buffer mtpKv;                     // MTP layer K, V, indexer-K rows
+  void clear(vk::Gpu &g) {
+    g.free(gdpState); g.free(mtpLastHid); g.free(mtpKv);
+    for (auto &b : kvLayer) g.free(b);
+    kvLayer.clear();
+    logits.clear();
+    valid = false; hasKv = false; pos = 0;
+  }
+};
+
 struct NcState {
   bool kvQ4 = true;
   bool bodyRes = true;
@@ -253,6 +271,7 @@ struct NcState {
   NcExl3Buf lmHead;
   std::vector<NcLayerBuf> layers;
   NcMtpBuf mtp;
+  std::vector<NcSnapshot> snaps; // serve.py prefix-cache snapshots
   // Scratch
   vk::Buffer emb, streams, streamsPre, streamsMid;
   vk::Buffer x, xSc, u, uShared, uRouted;
@@ -363,6 +382,8 @@ struct NcState {
       g.free(*b);
     }
     pf.free_all(g);
+    for (auto &sn : snaps) sn.clear(g);
+    snaps.clear();
     ready = false;
   }
 };
@@ -1920,6 +1941,149 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
                double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0));
 }
 
+namespace {
+struct NcSnapDims {
+  uint64_t convBytes = 0, recBytes = 0;
+  uint64_t kvRowBytes = 0, idxRowBytes = 0;
+  uint32_t gdpLayers = 0, dsaLayers = 0;
+};
+NcSnapDims nc_snap_dims(const sq::Checkpoint &ck, const NcState &st) {
+  const auto &c = ck.config();
+  NcSnapDims d;
+  const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
+  const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
+  const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
+  const uint64_t dTot = uint64_t(dQ + dK + dV);
+  d.convBytes = dTot * (c.gdpConvKernel - 1u) * 4ull;
+  d.recBytes = uint64_t(c.gdpHeads) * c.gdpVDim * c.gdpQkDim * 4ull;
+  const uint64_t dsaKv = uint64_t(c.kvHeads) * c.headDim;
+  d.kvRowBytes = st.kvQ4 ? uint64_t((c.headDim >> 1u) + (c.headDim >> 5u) * 2u) : dsaKv * 4ull;
+  d.idxRowBytes = st.kvQ4 ? uint64_t(c.dsaDim) * 2ull : uint64_t(c.dsaDim) * 4ull;
+  for (const auto &lb : st.layers) {
+    if (lb.gdpRecState.buffer) ++d.gdpLayers;
+    if (lb.dsaKCache.buffer) ++d.dsaLayers;
+  }
+  return d;
+}
+} // namespace
+
+void Model::nemochonk_snapshot(uint32_t slot, bool saveKv) {
+  NcState &st = nc_state(this);
+  const auto &c = ck_.config();
+  if (slot >= st.snaps.size()) st.snaps.resize(slot + 1);
+  auto &sn = st.snaps[slot];
+  sn.valid = false;
+  const NcSnapDims d = nc_snap_dims(ck_, st);
+  const uint64_t perGdp = d.convBytes + d.recBytes;
+  const uint64_t gdpBytes = uint64_t(d.gdpLayers) * perGdp;
+  if (!sn.gdpState.buffer || sn.gdpState.size < gdpBytes) {
+    gpu_.free(sn.gdpState);
+    sn.gdpState = gpu_.alloc(gdpBytes, "nc_snap_gdp");
+  }
+  const uint64_t hidBytes = uint64_t(c.hidden) * 4ull;
+  if (st.mtp.loaded && (!sn.mtpLastHid.buffer || sn.mtpLastHid.size < hidBytes)) {
+    gpu_.free(sn.mtpLastHid);
+    sn.mtpLastHid = gpu_.alloc(hidBytes, "nc_snap_lhid");
+  }
+  const bool doKv = saveKv && pos_ > 0;
+  const uint64_t kvBytes = uint64_t(pos_) * d.kvRowBytes;
+  const uint64_t idxBytes = uint64_t(pos_) * d.idxRowBytes;
+  const uint64_t perKv = 2ull * kvBytes + idxBytes;
+  if (doKv) {
+    if (sn.kvLayer.size() != d.dsaLayers) {
+      for (auto &b : sn.kvLayer) gpu_.free(b);
+      sn.kvLayer.resize(d.dsaLayers);
+    }
+    for (auto &b : sn.kvLayer)
+      if (!b.buffer || b.size < perKv) { gpu_.free(b); b = gpu_.alloc(perKv, "nc_snap_kv"); }
+    if (st.mtp.loaded && (!sn.mtpKv.buffer || sn.mtpKv.size < perKv)) {
+      gpu_.free(sn.mtpKv);
+      sn.mtpKv = gpu_.alloc(perKv, "nc_snap_mtpkv");
+    }
+  }
+
+  gpu_.begin();
+  uint64_t off = 0;
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    auto &lb = st.layers[L];
+    if (!lb.gdpRecState.buffer) continue;
+    gpu_.copy(lb.gdpConvState, 0, sn.gdpState, off, d.convBytes); off += d.convBytes;
+    gpu_.copy(lb.gdpRecState, 0, sn.gdpState, off, d.recBytes); off += d.recBytes;
+  }
+  if (st.mtp.loaded) gpu_.copy(st.mtp.lastHid, 0, sn.mtpLastHid, 0, hidBytes);
+  if (doKv) {
+    uint32_t di = 0;
+    for (uint32_t L = 0; L < c.layers; ++L) {
+      auto &lb = st.layers[L];
+      if (!lb.dsaKCache.buffer) continue;
+      gpu_.copy(lb.dsaKCache, 0, sn.kvLayer[di], 0, kvBytes);
+      gpu_.copy(lb.dsaVCache, 0, sn.kvLayer[di], kvBytes, kvBytes);
+      gpu_.copy(lb.dsaIdxKCache, 0, sn.kvLayer[di], 2ull * kvBytes, idxBytes);
+      ++di;
+    }
+    if (st.mtp.loaded) {
+      gpu_.copy(st.mtp.kCache, 0, sn.mtpKv, 0, kvBytes);
+      gpu_.copy(st.mtp.vCache, 0, sn.mtpKv, kvBytes, kvBytes);
+      gpu_.copy(st.mtp.idxKCache, 0, sn.mtpKv, 2ull * kvBytes, idxBytes);
+    }
+  }
+  gpu_.submit_wait();
+  sn.pos = pos_;
+  sn.hasKv = doKv;
+  sn.logits = lastLogits_;
+  sn.valid = true;
+}
+
+bool Model::nemochonk_restore(uint32_t slot) {
+  NcState &st = nc_state(this);
+  if (slot >= st.snaps.size() || !st.snaps[slot].valid) return false;
+  auto &sn = st.snaps[slot];
+  const auto &c = ck_.config();
+  const NcSnapDims d = nc_snap_dims(ck_, st);
+  const uint64_t hidBytes = uint64_t(c.hidden) * 4ull;
+  const bool doKv = sn.hasKv && sn.pos > 0;
+  const uint64_t kvBytes = uint64_t(sn.pos) * d.kvRowBytes;
+  const uint64_t idxBytes = uint64_t(sn.pos) * d.idxRowBytes;
+
+  gpu_.begin();
+  uint64_t off = 0;
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    auto &lb = st.layers[L];
+    if (!lb.gdpRecState.buffer) continue;
+    gpu_.copy(sn.gdpState, off, lb.gdpConvState, 0, d.convBytes); off += d.convBytes;
+    gpu_.copy(sn.gdpState, off, lb.gdpRecState, 0, d.recBytes); off += d.recBytes;
+  }
+  if (st.mtp.loaded && sn.mtpLastHid.buffer)
+    gpu_.copy(sn.mtpLastHid, 0, st.mtp.lastHid, 0, hidBytes);
+  if (doKv) {
+    uint32_t di = 0;
+    for (uint32_t L = 0; L < c.layers; ++L) {
+      auto &lb = st.layers[L];
+      if (!lb.dsaKCache.buffer) continue;
+      auto &b = sn.kvLayer[di];
+      gpu_.copy(b, 0, lb.dsaKCache, 0, kvBytes);
+      gpu_.copy(b, kvBytes, lb.dsaVCache, 0, kvBytes);
+      gpu_.copy(b, 2ull * kvBytes, lb.dsaIdxKCache, 0, idxBytes);
+      ++di;
+    }
+    if (st.mtp.loaded && sn.mtpKv.buffer) {
+      gpu_.copy(sn.mtpKv, 0, st.mtp.kCache, 0, kvBytes);
+      gpu_.copy(sn.mtpKv, kvBytes, st.mtp.vCache, 0, kvBytes);
+      gpu_.copy(sn.mtpKv, 2ull * kvBytes, st.mtp.idxKCache, 0, idxBytes);
+    }
+  }
+  gpu_.submit_wait();
+  pos_ = sn.pos;
+  lastLogits_ = sn.logits;
+  return true;
+}
+
+void Model::nemochonk_free_snapshot(uint32_t slot) {
+  NcState &st = nc_state(this);
+  if (slot >= st.snaps.size()) return;
+  st.snaps[slot].clear(gpu_);
+}
+
 void Model::nemochonk_reset() {
   NcState &st = nc_state(this);
   for (auto &lb : st.layers) {
@@ -2165,6 +2329,7 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
   if (stopAfter != -2) {
     logits.resize(c.vocab);
     gpu_.download(st.logits, 0, logits.data(), uint64_t(c.vocab) * 4ull);
+    lastLogits_ = logits;
   }
   pos_++;
   return logits;
@@ -2248,8 +2413,8 @@ void Model::nemochonk_verify_forward(const std::vector<uint32_t> &tokens,
 
 void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                                     const std::vector<float> &finalLogits) {
-  (void)finalLogits;
   NcState &st = nc_state(this);
+  if (!finalLogits.empty()) lastLogits_ = finalLogits;
   if (!st.hasSnap) return;
   if (keep < tokens.size()) {
     if (keep == 1 && st.hasMidSnap) {

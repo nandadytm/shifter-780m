@@ -89,6 +89,9 @@ class Model:
             if not os.path.isfile(tok_path):
                 raise RuntimeError(f"tokenizer.json not found in {args.model}")
             self.tok = Tokenizer.from_file(tok_path)
+            if self.is_nemochonk:
+                self.nemo_bos = self.tok.id_to_token(1) or "<s>"
+                self.nemo_eos = self.tok.id_to_token(2) or "</s>"
             jinja_path = os.path.join(args.model, "chat_template.jinja")
             if os.path.isfile(jinja_path):
                 with open(jinja_path, "r", encoding="utf-8") as f:
@@ -103,6 +106,7 @@ class Model:
             self.is_inkling = (arch == "inkling2_loop")
             self.is_qwen4 = (arch == "qwen4exp")
             self.is_glimmer = False
+            self.is_nemochonk = False
             self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
             self.tok = _load_tokenizer(g, args.model)
             if "resources.text.chat_template.jinja" in g.table:
@@ -253,6 +257,17 @@ class Model:
             effort = body.get("reasoning_effort")
         if effort is None and isinstance(body.get("reasoning"), dict):
             effort = body["reasoning"].get("effort")
+
+        if getattr(self, "is_nemochonk", False):
+            kwargs.pop("enable_thinking", None)
+            kwargs.pop("preserve_thinking", None)
+            if "bos_token" not in kwargs:
+                kwargs["bos_token"] = self.nemo_bos
+            if "eos_token" not in kwargs:
+                kwargs["eos_token"] = self.nemo_eos
+            if effort is not None and "reasoning_effort" not in kwargs:
+                kwargs["reasoning_effort"] = str(effort)
+            return kwargs
 
         if self.is_inkling:
             preserve = kwargs.get("preserve_thinking")

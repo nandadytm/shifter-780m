@@ -1250,6 +1250,10 @@ void Model::reserve_snapshot_kv(std::vector<vk::Buffer> &banks, uint32_t positio
 }
 
 void Model::snapshot(uint32_t slot, bool saveKv) {
+  if (isNemochonk_) {
+    nemochonk_snapshot(slot, saveKv);
+    return;
+  }
   if (isGlimmer_) {
     if (slot >= snapshots_.size()) snapshots_.resize(slot + 1);
     auto &sn = snapshots_[slot];
@@ -1385,6 +1389,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
 }
 
 bool Model::restore(uint32_t slot) {
+  if (isNemochonk_) return nemochonk_restore(slot);
   if (isGlimmer_) {
     if (slot >= snapshots_.size()) return false;
     const auto &sn = snapshots_[slot];
@@ -1473,6 +1478,10 @@ bool Model::restore(uint32_t slot) {
 }
 
 void Model::free_snapshot(uint32_t slot) {
+  if (isNemochonk_) {
+    nemochonk_free_snapshot(slot);
+    return;
+  }
   if (slot >= snapshots_.size())
     return;
   auto &sn = snapshots_[slot];

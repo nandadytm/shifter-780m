@@ -364,6 +364,9 @@ private:
   void nemochonk_prefill(const std::vector<uint32_t> &ids);
   void nemochonk_verify_forward(const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> &outLogits);
   void nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep, const std::vector<float> &finalLogits);
+  void nemochonk_snapshot(uint32_t slot, bool saveKv);
+  bool nemochonk_restore(uint32_t slot);
+  void nemochonk_free_snapshot(uint32_t slot);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);
