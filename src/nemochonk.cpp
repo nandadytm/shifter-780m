@@ -169,6 +169,11 @@ struct Gemm256Push {
   uint64_t trellis, a_rec, svh, y;
   uint32_t K, N, T, aStrideB, yStride, yColOff;
 };
+struct MoeBucketPush {
+  uint64_t moeIdx, expOrder, expBits, pairExp, pairTok, pairDst, tilesW1, tilesW2, ctrl;
+  uint32_t T, topK, E, tileM;
+  uint32_t maxPairs, nbMax, tileCap, pad_;
+};
 struct alignas(16) NcMoeTile {
   uint32_t expert, pairStart, count, pad_;
 };
@@ -212,7 +217,7 @@ struct NcLayerBuf {
   NcExl3Buf moeDown, moeUp, sharedW1, sharedW2;
   vk::Buffer expertArena;
   std::vector<NcExpertBuf> experts;
-  vk::Buffer moeDescW1, moeDescW2;
+  vk::Buffer moeDescW1, moeDescW2, moeExpOrder, moeExpBits;
   std::vector<uint32_t> expertBitsW1, expertBitsW2, expOrderSorted;
   std::vector<uint64_t> expertTrellisW1;
 };
@@ -266,6 +271,7 @@ struct NcState {
   // WMMA Prefill pipelines
   vk::Pipeline pQuantPf0, pQuantPfRelu2, pWrReadDual, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
   vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter, pMoeScatterF16, pMoeAccumF16;
+  vk::Pipeline pMoeBucket;
   std::map<uint32_t, vk::Pipeline> pGemm256, pMoeWmma, pMoeWmmaF16, pMoeWmma64, pMoeWmma64F16, pMoeWmma128, pMoeWmma128F16;
   // Lazy prefill scratch (allocated only when ids.size() >= 16)
   struct PrefillBuf {
@@ -279,7 +285,9 @@ struct NcState {
     vk::Buffer denseH, aRec;
     vk::Buffer moeLogits, moeIdx, moeW, moeLatIn, moeLatOut;
     vk::Buffer moeExpH, moeARec, moeExpOut, moeSlotOut;
-    vk::Buffer pairExp, pairTok, pairDst, tilesW1, tilesW2;
+    vk::Buffer pairExp, pairTok, pairDst, tilesW1, tilesW2, ctrl;
+    static constexpr uint32_t NB_MAX = 16u; // matches nc_moe_bucket.comp NB_CAP
+    uint32_t nbMax = 0, tileCap = 0;
     void free_all(vk::Gpu &g) {
       if (!ready) return;
       g.free(str); g.free(strMid);
@@ -290,7 +298,7 @@ struct NcState {
       g.free(denseH); g.free(aRec);
       g.free(moeLogits); g.free(moeIdx); g.free(moeW); g.free(moeLatIn); g.free(moeLatOut);
       g.free(moeExpH); g.free(moeARec); g.free(moeExpOut); g.free(moeSlotOut);
-      g.free(pairExp); g.free(pairTok); g.free(pairDst); g.free(tilesW1); g.free(tilesW2);
+      g.free(pairExp); g.free(pairTok); g.free(pairDst); g.free(tilesW1); g.free(tilesW2); g.free(ctrl);
       ready = false;
     }
   } pf;
@@ -321,7 +329,7 @@ struct NcState {
       g.free(L.scWrRead); g.free(L.scPreNorm); g.free(L.moeGate); g.free(L.moeBias); g.free(L.moeLatNorm);
       free_exl(g, L.moeDown); free_exl(g, L.moeUp); free_exl(g, L.sharedW1); free_exl(g, L.sharedW2);
       g.free(L.expertArena); L.experts.clear();
-      g.free(L.moeDescW1); g.free(L.moeDescW2);
+      g.free(L.moeDescW1); g.free(L.moeDescW2); g.free(L.moeExpOrder); g.free(L.moeExpBits);
     }
     layers.clear();
     if (mtp.loaded) {
@@ -849,11 +857,16 @@ void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, 
   pf.moeARec = g.alloc(uint64_t(P) * rec_stride_b(std::max(c.expertFf, maxLat), false) + 64ull, "pf_marec");
   pf.moeExpOut = g.alloc(uint64_t(P) * maxLat * 4ull, "pf_meo");
   pf.moeSlotOut = g.alloc(T * maxTopK * maxLat * 2ull, "pf_mso");
-  pf.pairExp = g.alloc_host(uint64_t(P) * 4ull, "pf_pexp");
-  pf.pairTok = g.alloc_host(uint64_t(P) * 4ull, "pf_ptok");
-  pf.pairDst = g.alloc_host(uint64_t(P) * 4ull, "pf_pdst");
-  pf.tilesW1 = g.alloc_host(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw1");
-  pf.tilesW2 = g.alloc_host(uint64_t(c.experts + P) * sizeof(NcMoeTile), "pf_tw2");
+  const uint32_t nbMax = NcState::PrefillBuf::NB_MAX;
+  const uint32_t tileCap = c.experts + P / 32u + 16u;
+  pf.nbMax = nbMax;
+  pf.tileCap = tileCap;
+  pf.pairExp = g.alloc_host(uint64_t(nbMax) * P * 4ull, "pf_pexp");
+  pf.pairTok = g.alloc_host(uint64_t(nbMax) * P * 4ull, "pf_ptok");
+  pf.pairDst = g.alloc_host(uint64_t(nbMax) * P * 4ull, "pf_pdst");
+  pf.tilesW1 = g.alloc_host(uint64_t(nbMax) * tileCap * sizeof(NcMoeTile), "pf_tw1");
+  pf.tilesW2 = g.alloc_host(uint64_t(nbMax) * tileCap * sizeof(NcMoeTile), "pf_tw2");
+  pf.ctrl = g.alloc_host(96 * 4ull, "pf_mctrl");
   pf.maxT = maxT;
   pf.maxCap = cap;
   pf.ready = true;
@@ -1076,112 +1089,200 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       RouterTopkPush rtp{pf.moeLogits.address, lb.moeBias.address, pf.moeIdx.address, pf.moeW.address,
                          c.experts, c.topK, biasInScore ? 1u : 0u, c.routeScale};
       g.dispatch(st.pRouterTk, rtp, T, 1u, 1u);
-      g.submit_wait();
-      if (prof) { tRouter += ms(t0, now()); t0 = now(); }
-
-      g.download(pf.moeIdx, 0, moeIdxHost.data(), moeIdxHost.size() * 4ull);
-      if (lb.expertTrellisW1.size() == c.experts && lb.expOrderSorted.empty()) {
-        lb.expOrderSorted.resize(c.experts);
-        for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
-        std::stable_sort(lb.expOrderSorted.begin(), lb.expOrderSorted.end(),
-                         [&](uint32_t a, uint32_t b) {
-                           return lb.expertTrellisW1[a] < lb.expertTrellisW1[b];
-                         });
-      } else if (lb.expOrderSorted.size() != c.experts) {
-        lb.expOrderSorted.resize(c.experts);
-        for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
-      }
-      for (auto &bk : buckets) bk.clear();
-      for (uint32_t t = 0; t < T; ++t)
-        for (uint32_t k = 0; k < c.topK; ++k)
-          buckets[moeIdxHost[size_t(t) * c.topK + k]].push_back(t * c.topK + k);
-
-      const uint32_t aStrW1 = rec_stride_b(c.expertLatent, false);
-      const uint32_t aStrW2 = rec_stride_b(c.expertFf, false);
-      uint32_t ei = 0;
-      while (ei < c.experts) {
-        pExp.clear(); pTok.clear(); pDst.clear(); tW1.clear(); tW2.clear();
-        spans.clear();
-        while (ei < c.experts && pExp.size() + buckets[lb.expOrderSorted[ei]].size() <= NcState::PrefillBuf::MAX_PAIRS) {
-          uint32_t e = lb.expOrderSorted[ei];
-          if (!buckets[e].empty()) {
-            uint32_t start = uint32_t(pExp.size());
-            for (uint32_t tk : buckets[e]) {
-              pExp.push_back(e);
-              pTok.push_back(tk / c.topK);
-              pDst.push_back(tk);
-            }
-            spans.push_back({e, start, uint32_t(buckets[e].size()), lb.expertBitsW1[e], lb.expertBitsW2[e]});
-          }
-          ++ei;
-        }
-        if (spans.empty()) continue;
-        const uint32_t nPairs = uint32_t(pExp.size());
-        g.upload(pf.pairExp, 0, pExp.data(), size_t(nPairs) * 4ull);
-        g.upload(pf.pairTok, 0, pTok.data(), size_t(nPairs) * 4ull);
-        g.upload(pf.pairDst, 0, pDst.data(), size_t(nPairs) * 4ull);
-
-        uint32_t off1[3] = {0, 0, 0}, cnt1[3] = {0, 0, 0};
-        uint32_t off2[3] = {0, 0, 0}, cnt2[3] = {0, 0, 0};
-        auto bSlot = [](uint32_t b) { return (b == 2u) ? 0u : ((b == 25u) ? 1u : 2u); };
-        const uint32_t bitsList[3] = {2u, 25u, 3u};
-
-        for (int i = 0; i < 3; ++i) { tw1B[i].clear(); tw2B[i].clear(); }
+      const bool gpuBucket = env_flag("ENGINE_NC_GPU_BUCKET", true) &&
+                             st.pMoeBucket.push != 0u &&
+                             lb.moeExpOrder.buffer != VK_NULL_HANDLE &&
+                             lb.moeExpBits.buffer != VK_NULL_HANDLE &&
+                             pf.ctrl.buffer != VK_NULL_HANDLE && c.experts <= 512u;
+      if (gpuBucket) {
         const bool useW128 = (T >= 4096u);
         const bool useW64 = !useW128 && (T >= 1024u);
         const uint32_t tileM = useW128 ? 128u : (useW64 ? 64u : 32u);
-        for (const auto &sp : spans) {
-          uint32_t s1 = bSlot(sp.b1), s2 = bSlot(sp.b2);
-          for (uint32_t m = 0; m < sp.count; m += tileM) {
-            uint32_t cnt = std::min(tileM, sp.count - m);
-            tw1B[s1].push_back({sp.exp, sp.start + m, cnt, 0u});
-            tw2B[s2].push_back({sp.exp, sp.start + m, cnt, 0u});
+        const uint32_t bitsList[3] = {2u, 25u, 3u};
+        const uint32_t aStrW1 = rec_stride_b(c.expertLatent, false);
+        const uint32_t aStrW2 = rec_stride_b(c.expertFf, false);
+        g.barrier();
+        MoeBucketPush bp{pf.moeIdx.address, lb.moeExpOrder.address, lb.moeExpBits.address,
+                         pf.pairExp.address, pf.pairTok.address, pf.pairDst.address,
+                         pf.tilesW1.address, pf.tilesW2.address, pf.ctrl.address,
+                         T, c.topK, c.experts, tileM,
+                         NcState::PrefillBuf::MAX_PAIRS, pf.nbMax, pf.tileCap, 0u};
+        g.dispatch(st.pMoeBucket, bp, 1u, 1u, 1u);
+        g.submit_wait();
+        if (prof) { tRouter += ms(t0, now()); t0 = now(); }
+        const uint32_t *ctrlHost = static_cast<const uint32_t *>(pf.ctrl.map);
+        const uint32_t nBatches = std::min<uint32_t>(ctrlHost[0], pf.nbMax);
+        const uint32_t ctrlHdr = 1u + pf.nbMax;
+        if (prof) { tMoeHost += ms(t0, now()); t0 = now(); }
+        g.begin();
+        for (uint32_t b = 0; b < nBatches; ++b) {
+          const uint32_t nPairs = ctrlHost[1u + b];
+          if (nPairs == 0u) continue;
+          const uint32_t segCnt[3] = {ctrlHost[ctrlHdr + b * 3u + 0u],
+                                      ctrlHost[ctrlHdr + b * 3u + 1u],
+                                      ctrlHost[ctrlHdr + b * 3u + 2u]};
+          const uint32_t segStart[3] = {0u, segCnt[0], segCnt[0] + segCnt[1]};
+          const uint64_t pairOff = uint64_t(b) * NcState::PrefillBuf::MAX_PAIRS;
+          const uint64_t tileOff = uint64_t(b) * pf.tileCap;
+          MoeIndQuantGPush q1p{pf.moeLatIn.address, lb.moeDescW1.address,
+                               pf.pairExp.address + pairOff * 4ull,
+                               pf.pairTok.address + pairOff * 4ull,
+                               pf.moeARec.address, c.expertLatent, c.expertLatent, aStrW1,
+                               c.relu2Clamp};
+          g.dispatch(st.pMoeIndQ0G, q1p, nPairs, 1u, 1u);
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeQ1 += ms(t0, now()); t0 = now(); g.begin(); }
+          for (uint32_t k = 0; k < 3; ++k) {
+            if (!segCnt[k]) continue;
+            MoeWmmaPush m1p{lb.moeDescW1.address,
+                            pf.tilesW1.address + (tileOff + segStart[k]) * uint64_t(sizeof(NcMoeTile)),
+                            pf.moeARec.address, pf.moeExpH.address,
+                            c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
+            g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16))
+                           .at(bitsList[k]),
+                       m1p, c.expertFf / 128u, segCnt[k], 1u);
+          }
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeW1 += ms(t0, now()); t0 = now(); g.begin(); }
+          MoeIndQuantGPush q2p{pf.moeExpH.address, lb.moeDescW2.address,
+                               pf.pairExp.address + pairOff * 4ull, 0ull,
+                               pf.moeARec.address, c.expertFf, c.expertFf, aStrW2, c.relu2Clamp};
+          g.dispatch(st.pMoeIndQ1G, q2p, nPairs, 1u, 1u);
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeQ2 += ms(t0, now()); t0 = now(); g.begin(); }
+          for (uint32_t k = 0; k < 3; ++k) {
+            if (!segCnt[k]) continue;
+            MoeWmmaPush m2p{lb.moeDescW2.address,
+                            pf.tilesW2.address + (tileOff + segStart[k]) * uint64_t(sizeof(NcMoeTile)),
+                            pf.moeARec.address, pf.moeExpOut.address,
+                            c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
+            g.dispatch((useW128 ? st.pMoeWmma128 : (useW64 ? st.pMoeWmma64 : st.pMoeWmma))
+                           .at(bitsList[k]),
+                       m2p, c.expertLatent / 128u, segCnt[k], 1u);
+          }
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
+          MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address + pairOff * 4ull,
+                             pf.moeSlotOut.address, c.expertLatent, 0u};
+          g.dispatch(st.pMoeScatterF16, scp, nPairs, 1u, 1u);
+          if (prof) {
+            g.submit_wait();
+            tMoeSc += ms(t0, now()); t0 = now();
+            g.begin();
+          } else if (b + 1u < nBatches) {
+            g.barrier();
           }
         }
-        for (uint32_t i = 0; i < 3; ++i) {
-          off1[i] = uint32_t(tW1.size()); cnt1[i] = uint32_t(tw1B[i].size());
-          tW1.insert(tW1.end(), tw1B[i].begin(), tw1B[i].end());
-          off2[i] = uint32_t(tW2.size()); cnt2[i] = uint32_t(tw2B[i].size());
-          tW2.insert(tW2.end(), tw2B[i].begin(), tw2B[i].end());
-        }
-        g.upload(pf.tilesW1, 0, tW1.data(), tW1.size() * sizeof(NcMoeTile));
-        g.upload(pf.tilesW2, 0, tW2.data(), tW2.size() * sizeof(NcMoeTile));
-
-        auto tm0 = now();
-        if (prof) { tMoeHost += ms(t0, tm0); t0 = tm0; }
-        g.begin();
-        MoeIndQuantGPush q1p{pf.moeLatIn.address, lb.moeDescW1.address, pf.pairExp.address, pf.pairTok.address,
-                             pf.moeARec.address, c.expertLatent, c.expertLatent, aStrW1, c.relu2Clamp};
-        g.dispatch(st.pMoeIndQ0G, q1p, nPairs, 1u, 1u);
-        g.barrier();
-        if (prof) { g.submit_wait(); tMoeQ1 += ms(t0, now()); t0 = now(); g.begin(); }
-        for (uint32_t i = 0; i < 3; ++i) {
-          if (!cnt1[i]) continue;
-          MoeWmmaPush m1p{lb.moeDescW1.address, pf.tilesW1.address, pf.moeARec.address, pf.moeExpH.address,
-                          c.expertLatent, c.expertFf, aStrW1, c.expertFf, off1[i], 0u};
-          g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16)).at(bitsList[i]), m1p, c.expertFf / 128u, cnt1[i], 1u);
-        }
-        g.barrier();
-        if (prof) { g.submit_wait(); tMoeW1 += ms(t0, now()); t0 = now(); g.begin(); }
-        MoeIndQuantGPush q2p{pf.moeExpH.address, lb.moeDescW2.address, pf.pairExp.address, 0ull,
-                             pf.moeARec.address, c.expertFf, c.expertFf, aStrW2, c.relu2Clamp};
-        g.dispatch(st.pMoeIndQ1G, q2p, nPairs, 1u, 1u);
-        g.barrier();
-        if (prof) { g.submit_wait(); tMoeQ2 += ms(t0, now()); t0 = now(); g.begin(); }
-        for (uint32_t i = 0; i < 3; ++i) {
-          if (!cnt2[i]) continue;
-          MoeWmmaPush m2p{lb.moeDescW2.address, pf.tilesW2.address, pf.moeARec.address, pf.moeExpOut.address,
-                          c.expertFf, c.expertLatent, aStrW2, c.expertLatent, off2[i], 0u};
-          g.dispatch((useW128 ? st.pMoeWmma128 : (useW64 ? st.pMoeWmma64 : st.pMoeWmma)).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
-        }
-        g.barrier();
-        if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
-        MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address, pf.moeSlotOut.address, c.expertLatent, 0u};
-        g.dispatch(st.pMoeScatterF16, scp, nPairs, 1u, 1u);
+        if (!prof) g.submit_wait();
+        if (prof) { tMoeGrp += ms(t0, now()); t0 = now(); }
+      } else {
         g.submit_wait();
-        if (prof) { tMoeSc += ms(t0, now()); t0 = now(); }
+        if (prof) { tRouter += ms(t0, now()); t0 = now(); }
+
+        g.download(pf.moeIdx, 0, moeIdxHost.data(), moeIdxHost.size() * 4ull);
+        if (lb.expertTrellisW1.size() == c.experts && lb.expOrderSorted.empty()) {
+          lb.expOrderSorted.resize(c.experts);
+          for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
+          std::stable_sort(lb.expOrderSorted.begin(), lb.expOrderSorted.end(),
+                           [&](uint32_t a, uint32_t b) {
+                             return lb.expertTrellisW1[a] < lb.expertTrellisW1[b];
+                           });
+        } else if (lb.expOrderSorted.size() != c.experts) {
+          lb.expOrderSorted.resize(c.experts);
+          for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
+        }
+        for (auto &bk : buckets) bk.clear();
+        for (uint32_t t = 0; t < T; ++t)
+          for (uint32_t k = 0; k < c.topK; ++k)
+            buckets[moeIdxHost[size_t(t) * c.topK + k]].push_back(t * c.topK + k);
+
+        const uint32_t aStrW1 = rec_stride_b(c.expertLatent, false);
+        const uint32_t aStrW2 = rec_stride_b(c.expertFf, false);
+        uint32_t ei = 0;
+        while (ei < c.experts) {
+          pExp.clear(); pTok.clear(); pDst.clear(); tW1.clear(); tW2.clear();
+          spans.clear();
+          while (ei < c.experts && pExp.size() + buckets[lb.expOrderSorted[ei]].size() <= NcState::PrefillBuf::MAX_PAIRS) {
+            uint32_t e = lb.expOrderSorted[ei];
+            if (!buckets[e].empty()) {
+              uint32_t start = uint32_t(pExp.size());
+              for (uint32_t tk : buckets[e]) {
+                pExp.push_back(e);
+                pTok.push_back(tk / c.topK);
+                pDst.push_back(tk);
+              }
+              spans.push_back({e, start, uint32_t(buckets[e].size()), lb.expertBitsW1[e], lb.expertBitsW2[e]});
+            }
+            ++ei;
+          }
+          if (spans.empty()) continue;
+          const uint32_t nPairs = uint32_t(pExp.size());
+          g.upload(pf.pairExp, 0, pExp.data(), size_t(nPairs) * 4ull);
+          g.upload(pf.pairTok, 0, pTok.data(), size_t(nPairs) * 4ull);
+          g.upload(pf.pairDst, 0, pDst.data(), size_t(nPairs) * 4ull);
+
+          uint32_t off1[3] = {0, 0, 0}, cnt1[3] = {0, 0, 0};
+          uint32_t off2[3] = {0, 0, 0}, cnt2[3] = {0, 0, 0};
+          auto bSlot = [](uint32_t b) { return (b == 2u) ? 0u : ((b == 25u) ? 1u : 2u); };
+          const uint32_t bitsList[3] = {2u, 25u, 3u};
+
+          for (int i = 0; i < 3; ++i) { tw1B[i].clear(); tw2B[i].clear(); }
+          const bool useW128 = (T >= 4096u);
+          const bool useW64 = !useW128 && (T >= 1024u);
+          const uint32_t tileM = useW128 ? 128u : (useW64 ? 64u : 32u);
+          for (const auto &sp : spans) {
+            uint32_t s1 = bSlot(sp.b1), s2 = bSlot(sp.b2);
+            for (uint32_t m = 0; m < sp.count; m += tileM) {
+              uint32_t cnt = std::min(tileM, sp.count - m);
+              tw1B[s1].push_back({sp.exp, sp.start + m, cnt, 0u});
+              tw2B[s2].push_back({sp.exp, sp.start + m, cnt, 0u});
+            }
+          }
+          for (uint32_t i = 0; i < 3; ++i) {
+            off1[i] = uint32_t(tW1.size()); cnt1[i] = uint32_t(tw1B[i].size());
+            tW1.insert(tW1.end(), tw1B[i].begin(), tw1B[i].end());
+            off2[i] = uint32_t(tW2.size()); cnt2[i] = uint32_t(tw2B[i].size());
+            tW2.insert(tW2.end(), tw2B[i].begin(), tw2B[i].end());
+          }
+          g.upload(pf.tilesW1, 0, tW1.data(), tW1.size() * sizeof(NcMoeTile));
+          g.upload(pf.tilesW2, 0, tW2.data(), tW2.size() * sizeof(NcMoeTile));
+
+          auto tm0 = now();
+          if (prof) { tMoeHost += ms(t0, tm0); t0 = tm0; }
+          g.begin();
+          MoeIndQuantGPush q1p{pf.moeLatIn.address, lb.moeDescW1.address, pf.pairExp.address, pf.pairTok.address,
+                               pf.moeARec.address, c.expertLatent, c.expertLatent, aStrW1, c.relu2Clamp};
+          g.dispatch(st.pMoeIndQ0G, q1p, nPairs, 1u, 1u);
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeQ1 += ms(t0, now()); t0 = now(); g.begin(); }
+          for (uint32_t i = 0; i < 3; ++i) {
+            if (!cnt1[i]) continue;
+            MoeWmmaPush m1p{lb.moeDescW1.address, pf.tilesW1.address, pf.moeARec.address, pf.moeExpH.address,
+                            c.expertLatent, c.expertFf, aStrW1, c.expertFf, off1[i], 0u};
+            g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16)).at(bitsList[i]), m1p, c.expertFf / 128u, cnt1[i], 1u);
+          }
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeW1 += ms(t0, now()); t0 = now(); g.begin(); }
+          MoeIndQuantGPush q2p{pf.moeExpH.address, lb.moeDescW2.address, pf.pairExp.address, 0ull,
+                               pf.moeARec.address, c.expertFf, c.expertFf, aStrW2, c.relu2Clamp};
+          g.dispatch(st.pMoeIndQ1G, q2p, nPairs, 1u, 1u);
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeQ2 += ms(t0, now()); t0 = now(); g.begin(); }
+          for (uint32_t i = 0; i < 3; ++i) {
+            if (!cnt2[i]) continue;
+            MoeWmmaPush m2p{lb.moeDescW2.address, pf.tilesW2.address, pf.moeARec.address, pf.moeExpOut.address,
+                            c.expertFf, c.expertLatent, aStrW2, c.expertLatent, off2[i], 0u};
+            g.dispatch((useW128 ? st.pMoeWmma128 : (useW64 ? st.pMoeWmma64 : st.pMoeWmma)).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
+          }
+          g.barrier();
+          if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
+          MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address, pf.moeSlotOut.address, c.expertLatent, 0u};
+          g.dispatch(st.pMoeScatterF16, scp, nPairs, 1u, 1u);
+          g.submit_wait();
+          if (prof) { tMoeSc += ms(t0, now()); t0 = now(); }
+        }
+        if (prof) { tMoeGrp += ms(t0, now()); t0 = now(); }
       }
-      if (prof) { tMoeGrp += ms(t0, now()); t0 = now(); }
 
       g.begin();
       MoeAccumPush acp{pf.moeSlotOut.address, pf.moeW.address, lb.moeLatNorm.address,
@@ -1308,6 +1409,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pMoeIndQ1G = mk("nc_moe_ind_quant_g", sizeof(MoeIndQuantGPush), {1u, 1u});
   st.pMoeScatter = mk("nc_moe_scatter_slot", sizeof(MoeScatterPush));
   st.pMoeScatterF16 = mk("nc_moe_scatter_f16", sizeof(MoeScatterPush));
+  st.pMoeBucket = mk("nc_moe_bucket", sizeof(MoeBucketPush));
   st.pMoeAccumF16 = mk("nc_moe_accum_f16", sizeof(MoeAccumPush));
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
     st.pGemm256[b] = mk("glimmer_exl3_gemm256", sizeof(Gemm256Push), {b, 0u});
@@ -1438,6 +1540,30 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
       lb.moeDescW2 = gpu_.alloc(d2.size() * sizeof(NcExpertDesc), "nc_desc_w2");
       gpu_.upload(lb.moeDescW1, 0, d1.data(), d1.size() * sizeof(NcExpertDesc));
       gpu_.upload(lb.moeDescW2, 0, d2.data(), d2.size() * sizeof(NcExpertDesc));
+      // GPU MoE bucketing sidecars (only when every expert uses supported {2,25,3}b
+      // with identical W1/W2 widths; otherwise the host bucketing fallback runs).
+      bool bucketOk = (erefs.size() == c.experts);
+      for (size_t e = 0; e < erefs.size() && bucketOk; ++e) {
+        const uint32_t b1 = lb.expertBitsW1[e], b2 = lb.expertBitsW2[e];
+        if (b1 != b2 || !(b1 == 2u || b1 == 25u || b1 == 3u)) bucketOk = false;
+      }
+      if (bucketOk) {
+        lb.expOrderSorted.resize(c.experts);
+        for (uint32_t e = 0; e < c.experts; ++e) lb.expOrderSorted[e] = e;
+        std::stable_sort(lb.expOrderSorted.begin(), lb.expOrderSorted.end(),
+                         [&](uint32_t a, uint32_t b) {
+                           return lb.expertTrellisW1[a] < lb.expertTrellisW1[b];
+                         });
+        std::vector<uint32_t> expBits(c.experts);
+        for (uint32_t e = 0; e < c.experts; ++e) {
+          const uint32_t bits = lb.expertBitsW1[e];
+          expBits[e] = (bits == 2u) ? 0u : ((bits == 25u) ? 1u : 2u);
+        }
+        lb.moeExpOrder = gpu_.alloc(uint64_t(c.experts) * 4ull, "nc_expord");
+        lb.moeExpBits = gpu_.alloc(uint64_t(c.experts) * 4ull, "nc_expbits");
+        gpu_.upload(lb.moeExpOrder, 0, lb.expOrderSorted.data(), size_t(c.experts) * 4ull);
+        gpu_.upload(lb.moeExpBits, 0, expBits.data(), size_t(c.experts) * 4ull);
+      }
     }
   }
 
