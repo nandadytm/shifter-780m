@@ -266,7 +266,7 @@ struct NcState {
   // WMMA Prefill pipelines
   vk::Pipeline pQuantPf0, pQuantPfRelu2, pWrReadDual, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
   vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter, pMoeScatterF16, pMoeAccumF16;
-  std::map<uint32_t, vk::Pipeline> pGemm256, pMoeWmma, pMoeWmmaF16, pMoeWmma64, pMoeWmma64F16;
+  std::map<uint32_t, vk::Pipeline> pGemm256, pMoeWmma, pMoeWmmaF16, pMoeWmma64, pMoeWmma64F16, pMoeWmma128, pMoeWmma128F16;
   // Lazy prefill scratch (allocated only when ids.size() >= 16)
   struct PrefillBuf {
     bool ready = false;
@@ -542,7 +542,7 @@ void rec_batch_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t outAdd
   const uint32_t aStr = rec_stride_b(w.K, false);
   Exl3GemvBPush gp{w.trellis.address, st.bARec.address, w.svh.address, outAddr,
                    w.K, w.N, aStr, outStride, outColOff, T};
-  auto &pm = (T <= 4u) ? st.pGemvB4 : st.pGemvB;
+  auto &pm = (T == 2u) ? st.pGemvB2 : ((T == 3u || T == 4u) ? st.pGemvB4 : st.pGemvB);
   g.dispatch(pm.at(w.bits), gp, w.N / 128u, 1u, 1u);
 }
 
@@ -1124,8 +1124,9 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
         const uint32_t bitsList[3] = {2u, 25u, 3u};
 
         for (int i = 0; i < 3; ++i) { tw1B[i].clear(); tw2B[i].clear(); }
-        const bool useW64 = (T >= 1024u);
-        const uint32_t tileM = useW64 ? 64u : 32u;
+        const bool useW128 = (T >= 3072u);
+        const bool useW64 = !useW128 && (T >= 1024u);
+        const uint32_t tileM = useW128 ? 128u : (useW64 ? 64u : 32u);
         for (const auto &sp : spans) {
           uint32_t s1 = bSlot(sp.b1), s2 = bSlot(sp.b2);
           for (uint32_t m = 0; m < sp.count; m += tileM) {
@@ -1155,7 +1156,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
           if (!cnt1[i]) continue;
           MoeWmmaPush m1p{lb.moeDescW1.address, pf.tilesW1.address, pf.moeARec.address, pf.moeExpH.address,
                           c.expertLatent, c.expertFf, aStrW1, c.expertFf, off1[i], 0u};
-          g.dispatch((useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16).at(bitsList[i]), m1p, c.expertFf / 128u, cnt1[i], 1u);
+          g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16)).at(bitsList[i]), m1p, c.expertFf / 128u, cnt1[i], 1u);
         }
         g.barrier();
         if (prof) { g.submit_wait(); tMoeW1 += ms(t0, now()); t0 = now(); g.begin(); }
@@ -1168,7 +1169,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
           if (!cnt2[i]) continue;
           MoeWmmaPush m2p{lb.moeDescW2.address, pf.tilesW2.address, pf.moeARec.address, pf.moeExpOut.address,
                           c.expertFf, c.expertLatent, aStrW2, c.expertLatent, off2[i], 0u};
-          g.dispatch((useW64 ? st.pMoeWmma64 : st.pMoeWmma).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
+          g.dispatch((useW128 ? st.pMoeWmma128 : (useW64 ? st.pMoeWmma64 : st.pMoeWmma)).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
         }
         g.barrier();
         if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
@@ -1265,8 +1266,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pDsaAttn = mk(st.kvQ4 ? "nc_dsa_attn_q4" : "nc_dsa_attn", sizeof(DsaAttnPush));
   st.pMoeRouter = mk("nc_moe_router", sizeof(MoeRouterPush), {0u, 1u});
   st.pMoeRouterMtp = mk("nc_moe_router", sizeof(MoeRouterPush), {1u, 1u});
-  st.pRouterLg = mk("nc_moe_router_logits", sizeof(RouterLogitsPush), {0u});
-  st.pRouterLgMtp = mk("nc_moe_router_logits", sizeof(RouterLogitsPush), {1u});
+  st.pRouterLg = mk("nc_moe_router_logits_w", sizeof(RouterLogitsPush), {0u});
+  st.pRouterLgMtp = mk("nc_moe_router_logits_w", sizeof(RouterLogitsPush), {1u});
   st.pRouterTk = mk("nc_moe_router_topk", sizeof(RouterTopkPush), {1u});
   st.pMoeAccum = mk("nc_moe_accum", sizeof(MoeAccumPush));
   st.pMoeIndQ0 = mk("nc_moe_ind_quant", sizeof(MoeIndQuantPush), {0u, resBody});
@@ -1287,6 +1288,9 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pGemvB[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u});
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     st.pGemvB4[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u});
+  }
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+    st.pGemvB2[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u});
   }
   st.pQuantPf0 = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 0u});
   st.pQuantPfRelu2 = mk("nc_exl3_quant_relu2", sizeof(QuantRelu2Push), {0u});
@@ -1309,6 +1313,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pMoeWmmaF16[b] = mk("nc_moe_wmma32", sizeof(MoeWmmaPush), {b, 1u});
     st.pMoeWmma64[b] = mk("nc_moe_wmma64", sizeof(MoeWmmaPush), {b, 0u});
     st.pMoeWmma64F16[b] = mk("nc_moe_wmma64", sizeof(MoeWmmaPush), {b, 1u});
+    st.pMoeWmma128[b] = mk("nc_moe_wmma128", sizeof(MoeWmmaPush), {b, 0u});
+    st.pMoeWmma128F16[b] = mk("nc_moe_wmma128", sizeof(MoeWmmaPush), {b, 1u});
   }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     uint32_t nWaves = 1u;

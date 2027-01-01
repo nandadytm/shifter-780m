@@ -1,0 +1,49 @@
+#version 460
+// NemoChonk MoE router logits GEMV - 256-thread coalesced F4 x 8-wide unroll variant.
+// Halves WG count vs 128-thread version at same DRAM efficiency (H=3072 -> 12 vec4/thread).
+// Grid: (E, T, 1), local_size_x = 256.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint GATE_BF16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t xIn, gateW, outLogits;
+  uint H, E;
+} p;
+
+shared float s_sum[8];
+
+void main() {
+  uint e = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (e >= p.E) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+
+  uint64_t gBase = p.gateW + uint64_t(e) * uint64_t(p.H) * 2ul;
+  uint64_t xBase = p.xIn + uint64_t(t) * uint64_t(p.H) * 4ul;
+  uint nVec = p.H >> 2u;
+  float acc = 0.0;
+  for (uint i = tid; i < nVec; i += 256u) {
+    vec4 xv = F4(xBase).v[i];
+    uvec2 gp = V2U(gBase).v[i];
+    vec4 gv;
+    if (GATE_BF16 != 0u) {
+      gv = vec4(bf16(uint16_t(gp.x & 0xFFFFu)), bf16(uint16_t(gp.x >> 16u)),
+                bf16(uint16_t(gp.y & 0xFFFFu)), bf16(uint16_t(gp.y >> 16u)));
+    } else {
+      gv = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
+    }
+    acc += dot(xv, gv);
+  }
+  acc = subgroupAdd(acc);
+  if (subgroupElect()) s_sum[sg] = acc;
+  barrier();
+  if (tid == 0u) {
+    float tot = 0.0;
+    for (uint w = 0; w < 8u; ++w) tot += s_sum[w];
+    F32(p.outLogits + uint64_t(t) * uint64_t(p.E) * 4ul).v[e] = tot;
+  }
+}
