@@ -898,6 +898,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
   const uint32_t dsaKv = c.kvHeads * c.headDim;
   const bool biasInScore = (c.routerBiasSpace == "score");
   const bool prof = env_flag("ENGINE_NC_PROFILE", false);
+  const bool sortSelIdx = env_flag("ENGINE_NC_DSA_SORT", false);
   double tWr = 0, tGdp = 0, tGdpRec = 0, tDsa = 0, tDense = 0, tRouter = 0, tMoeGrp = 0, tMoeUp = 0;
   double tDsaLin = 0, tDsaSc = 0, tDsaTk = 0, tDsaAt = 0;
   double tMoeQ1 = 0, tMoeW1 = 0, tMoeQ2 = 0, tMoeW2 = 0, tMoeSc = 0, tMoeHost = 0;
@@ -1023,9 +1024,11 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
           DsaTopkPush tkp{pf.dsaScores.address, pf.dsaSel.address, tp0, c.dsaTopK, kvLen, 0u};
           g.dispatch(st.pDsaTopk, tkp, nt, 1u, 1u);
           g.barrier();
-          DsaSortIdxPush sip{pf.dsaSel.address, c.dsaTopK, 0u};
-          g.dispatch(st.pDsaSortIdx, sip, nt, 1u, 1u);
-          g.barrier();
+          if (sortSelIdx) {
+            DsaSortIdxPush sip{pf.dsaSel.address, c.dsaTopK, 0u};
+            g.dispatch(st.pDsaSortIdx, sip, nt, 1u, 1u);
+            g.barrier();
+          }
           if (prof) { g.submit_wait(); tDsaTk += ms(t0, now()); t0 = now(); g.begin(); }
         }
         DsaAttnPush ap{pf.dsaQ.address + uint64_t(ts) * dsaQ * 4ull,
@@ -1124,7 +1127,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
         const uint32_t bitsList[3] = {2u, 25u, 3u};
 
         for (int i = 0; i < 3; ++i) { tw1B[i].clear(); tw2B[i].clear(); }
-        const bool useW128 = (T >= 3072u);
+        const bool useW128 = (T >= 4096u);
         const bool useW64 = !useW128 && (T >= 1024u);
         const uint32_t tileM = useW128 ? 128u : (useW64 ? 64u : 32u);
         for (const auto &sp : spans) {
