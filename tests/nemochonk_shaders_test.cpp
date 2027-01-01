@@ -491,6 +491,80 @@ static void test_gdp_mid_snapshot(vk::Gpu &gpu, const std::filesystem::path &spv
   }
 }
 
+// Seam L3-1: optimized chunkwise WY GDP (nc_gdp_rec_wy: BT=10, MV=32; vec4 solve/update,
+// lane-shuffle L broadcast, full S0^T staging, overlapped K_d^T) vs the independent
+// Wave32 sequential recurrence (nc_gdp_rec) across partial (T=7 single partial chunk,
+// T=20 exact two chunks) and multi-chunk (T=37, T=64) T.
+static void test_gdp_wy_opt(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
+  struct GdpRecPush {
+    uint64_t qkv, aIn, bIn, aLog, dtBias, state, out_;
+    uint32_t T, H, Dk, Dv, Ph, dTot;
+    float decayMin;
+    uint32_t hasDecayMin;
+    uint64_t snapOut;
+    uint32_t snapT, pad2;
+  };
+  auto pRef = gpu.pipeline(spvDir / "nc_gdp_rec.spv", sizeof(GdpRecPush));
+  auto pWy = gpu.pipeline(spvDir / "nc_gdp_rec_wy.spv", sizeof(GdpRecPush));
+
+  std::mt19937 rng(918);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t H = 3, Dk = 128, Dv = 64, Ph = 3;
+  const uint32_t dTot = H * (Dk + Ph * Dk + Ph * Dv);
+
+  for (uint32_t T : {7u, 20u, 37u, 64u}) {
+    std::vector<float> qkv(size_t(T) * dTot), aIn(size_t(T) * H), bIn(size_t(T) * H * Ph),
+        st0(size_t(H) * Dv * Dk);
+    std::vector<uint16_t> aLog(H), dtBias(H);
+    for (auto &v : qkv) v = dist(rng) * 0.5f;
+    for (auto &v : aIn) v = dist(rng) - 1.0f;
+    for (auto &v : bIn) v = dist(rng);
+    for (auto &v : st0) v = dist(rng) * 0.2f;
+    for (auto &v : aLog) v = f32_to_bf16(-0.5f + 0.5f * dist(rng));
+    for (auto &v : dtBias) v = f32_to_bf16(-0.5f + 0.5f * dist(rng));
+
+    auto bQkv = gpu.alloc(qkv.size() * 4, "wyb_qkv");
+    auto bA = gpu.alloc(aIn.size() * 4, "wyb_a");
+    auto bB = gpu.alloc(bIn.size() * 4, "wyb_b");
+    auto bAl = gpu.alloc(aLog.size() * 2, "wyb_al");
+    auto bDb = gpu.alloc(dtBias.size() * 2, "wyb_db");
+    auto bS0 = gpu.alloc(st0.size() * 4, "wyb_s0");
+    auto bS1 = gpu.alloc(st0.size() * 4, "wyb_s1");
+    auto bO0 = gpu.alloc(size_t(T) * H * Dv * 4, "wyb_o0");
+    auto bO1 = gpu.alloc(size_t(T) * H * Dv * 4, "wyb_o1");
+    gpu.upload(bQkv, 0, qkv.data(), qkv.size() * 4);
+    gpu.upload(bA, 0, aIn.data(), aIn.size() * 4);
+    gpu.upload(bB, 0, bIn.data(), bIn.size() * 4);
+    gpu.upload(bAl, 0, aLog.data(), aLog.size() * 2);
+    gpu.upload(bDb, 0, dtBias.data(), dtBias.size() * 2);
+    gpu.upload(bS0, 0, st0.data(), st0.size() * 4);
+    gpu.upload(bS1, 0, st0.data(), st0.size() * 4);
+
+    GdpRecPush r0{bQkv.address, bA.address, bB.address, bAl.address, bDb.address, bS0.address, bO0.address,
+                  T, H, Dk, Dv, Ph, dTot, 0.0f, 0u, 0ull, 0u, 0u};
+    GdpRecPush r1 = r0; r1.state = bS1.address; r1.out_ = bO1.address;
+    gpu.begin();
+    gpu.dispatch(pRef, r0, H, Dv, 1u);
+    gpu.barrier();
+    gpu.dispatch(pWy, r1, H, 1u, 1u);
+    gpu.submit_wait();
+
+    std::vector<float> o0(size_t(T) * H * Dv), o1(o0.size());
+    std::vector<float> s0(st0.size()), s1(st0.size());
+    gpu.download(bO0, 0, o0.data(), o0.size() * 4);
+    gpu.download(bO1, 0, o1.data(), o1.size() * 4);
+    gpu.download(bS0, 0, s0.data(), s0.size() * 4);
+    gpu.download(bS1, 0, s1.data(), s1.size() * 4);
+    double dO = max_abs_diff(o1, o0), dS = max_abs_diff(s1, s0);
+    std::printf("WY opt vs Wave32 T=%u: out=%.3e state=%.3e\n", T, dO, dS);
+    assert(dO < 5e-4);
+    assert(dS < 2e-3);
+
+    gpu.free(bQkv); gpu.free(bA); gpu.free(bB); gpu.free(bAl); gpu.free(bDb);
+    gpu.free(bS0); gpu.free(bS1); gpu.free(bO0); gpu.free(bO1);
+  }
+}
+
 static void test_dsa(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   std::mt19937 rng(777);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -989,6 +1063,7 @@ int main() {
   test_wide_residual_and_relu2(gpu, spvDir);
   test_gdp(gpu, spvDir);
   test_gdp_mid_snapshot(gpu, spvDir);
+  test_gdp_wy_opt(gpu, spvDir);
   test_dsa(gpu, spvDir);
   test_dsa_q4_sparse_large(gpu, spvDir);
   test_moe_quant_batch(gpu, spvDir);

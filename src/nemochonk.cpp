@@ -1350,7 +1350,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
             g.barrier();
           }
         }
-        if (!prof) g.submit_wait();
+        g.submit_wait();
         if (prof) { tMoeGrp += ms(t0, now()); t0 = now(); }
       } else {
         g.submit_wait();
