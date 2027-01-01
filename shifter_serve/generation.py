@@ -182,6 +182,7 @@ class Model:
                 self.engine,
                 num_slots=int(args.num_slots),
                 prefill_chunk=int(getattr(args, "prefill_chunk", 512)),
+                max_prefill_chunk=int(getattr(args, "max_prefill_chunk", 2048)),
                 eos_ids=self.eos,
             )
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))

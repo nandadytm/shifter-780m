@@ -1,0 +1,71 @@
+#version 460
+// Split-K reducer for indirect MoE EXL3 GEMV (nc_moe_ind_gemv SPLIT_K > 1):
+// sums SPLITS raw int32 partials per expert slot (exact integer add), applies q1/q2,
+// bias, H128 and per-expert svh from the expert descriptor.
+// Partial layout: [SPLITS][nSlots][2][N] int32.
+// Grid: (N / 128, nSlots, 1), local_size_x = 32.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint SPLITS = 4;
+layout(constant_id = 1) const uint RESIDUAL = 1;
+layout(constant_id = 2) const uint OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t partials; // [SPLITS][nSlots][2][N] int32
+  uint64_t a_rec;    // activation record per slot
+  uint64_t desc;     // expert descriptors (32 B each: trellis, suh, svh, bits)
+  uint64_t out_;
+  uint64_t sel;      // selected expert per slot
+  uint N, aStrideB, outStride, outColOff;
+} p;
+
+shared float s_red[128];
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+  uint slot = gl_WorkGroupID.y;
+  uint nSlots = gl_NumWorkGroups.y;
+  uint expert = U32(p.sel).v[slot];
+  uint64_t svhBase = U64(p.desc + uint64_t(expert) * 32ul + 16ul).v[0];
+
+  uint64_t planeStep = uint64_t(p.N) * 4ul;
+  uint64_t slotStep = 2ul * planeStep;
+  uint64_t splitStep = uint64_t(nSlots) * slotStep;
+  uint64_t base = p.partials + uint64_t(slot) * slotStep + uint64_t(nb0) * 16ul * 4ul;
+
+  uint64_t aHdr = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
+  float q1s = F32(aHdr).v[0];
+  float q2s = F32(aHdr).v[1];
+  float sumTot = F32(aHdr).v[2];
+
+  for (uint rep = 0u; rep < 4u; ++rep) {
+    uint col = rep * 32u + lane;
+    uint64_t off = base + uint64_t(col) * 4ul;
+    int a1 = 0;
+    int a2 = 0;
+    for (uint s = 0u; s < SPLITS; ++s) {
+      uint64_t q = off + uint64_t(s) * splitStep;
+      a1 += int(U32(q).v[0]);
+      if (RESIDUAL != 0u) a2 += int(U32(q + planeStep).v[0]);
+    }
+    s_red[col] = MUL1_K_INV * (q1s * float(a1) + (RESIDUAL != 0u ? q2s * float(a2) : 0.0));
+  }
+  barrier();
+
+  uint b4 = lane * 4u;
+  vec4 acc = vec4(s_red[b4 + 0u], s_red[b4 + 1u], s_red[b4 + 2u], s_red[b4 + 3u]);
+  vec4 v = vec4((1536.0 * MUL1_K_INV + MUL1_K_BIAS) * sumTot) + acc;
+  had128_wave(v, lane);
+
+  V2U svb = V2U(svhBase + uint64_t(nb0 * 16u) * 2ul);
+  uvec2 svp = svb.v[lane];
+  v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+
+  uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) *
+                               (OUT_FP16 != 0u ? 2ul : 4ul);
+  if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+  else F4(outPtr).v[lane] = v;
+}

@@ -1,0 +1,21 @@
+#version 460
+// NemoChonk prefill embedding replicate: expand [T][H] row table into
+// wide residual streams [T][S][H] (identical copy across the S streams).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t in_, out_;
+  uint T, H, S, pad_;
+} p;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = p.T * p.S * p.H;
+  if (idx >= total) return;
+  uint h = idx % p.H;
+  uint ts = idx / p.H;
+  uint t = ts / p.S;
+  F32(p.out_).v[idx] = F32(p.in_).v[t * p.H + h];
+}

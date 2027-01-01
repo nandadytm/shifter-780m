@@ -2,7 +2,7 @@ import threading
 import time
 import unittest
 
-from shifter_serve.multislot import MultiSlotScheduler
+from shifter_serve.multislot import MultiSlotScheduler, plan_feed_len
 
 
 class FakePagedEngine:
@@ -95,6 +95,34 @@ class FakePagedEngine:
 
 def dec_tokens(toks):
     return "".join(f"[{t}]" for t in toks)
+
+
+class TestPlanFeedLen(unittest.TestCase):
+    def test_lone_slot_gets_up_to_max_chunk(self):
+        self.assertEqual(plan_feed_len(4000, False, 512, 2048), 2048)
+        self.assertEqual(plan_feed_len(1000, False, 512, 2048), 1000)
+        self.assertEqual(plan_feed_len(1, False, 512, 2048), 1)
+
+    def test_interleaved_slot_is_capped_to_chunk(self):
+        self.assertEqual(plan_feed_len(4000, True, 512, 2048), 512)
+        self.assertEqual(plan_feed_len(200, True, 512, 2048), 200)
+
+    def test_max_chunk_clamped_below_chunk(self):
+        self.assertEqual(plan_feed_len(4000, False, 512, 256), 512)
+
+    def test_lone_slot_prefill_runs_single_feed(self):
+        eng = FakePagedEngine(capacity=4096, num_slots=2)
+        sched = MultiSlotScheduler(eng, num_slots=2, prefill_chunk=512,
+                                   max_prefill_chunk=2048, eos_ids=(999,))
+        try:
+            out = list(sched.run_tokens(list(range(1, 1501)), dec_tokens, 2,
+                                        {"temperature": 0.0}))[-1][1]
+        finally:
+            sched.stop()
+        self.assertEqual(out, "length")
+        feeds = [c for c in eng.calls if c[0] == "slot_feed"]
+        self.assertEqual(len(feeds), 1, f"expected single feed for lone 1500-tok prompt, got {feeds}")
+        self.assertEqual(len(feeds[0][1]["ids"]), 1499)
 
 
 class TestMultiSlotScheduler(unittest.TestCase):

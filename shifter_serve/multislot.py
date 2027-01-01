@@ -41,13 +41,30 @@ class _SlotJob:
         self.task_id = 0
 
 
+def plan_feed_len(remaining: int, other_active: bool, chunk: int, max_chunk: int) -> int:
+    """Choose tokens to feed in the next slot_feed call.
+
+    When no other slot holds work, send up to `max_chunk` remaining tokens in one
+    call (single-shot large prefill uses the fast TM=128/64/32 MoE path and reads
+    each expert once). When another slot is active (decoding or prefilling),
+    interleave in `chunk`-sized slices so the decoding slot stays responsive.
+    """
+    remaining = max(1, int(remaining))
+    chunk = max(1, int(chunk))
+    max_chunk = max(chunk, int(max_chunk))
+    limit = chunk if other_active else max_chunk
+    return min(remaining, limit)
+
+
 class MultiSlotScheduler:
     """Thread-safe 2-slot scheduler driving Engine's slot_* stdio ops."""
 
-    def __init__(self, engine, num_slots: int = 2, prefill_chunk: int = 512, eos_ids=()):
+    def __init__(self, engine, num_slots: int = 2, prefill_chunk: int = 512,
+                 max_prefill_chunk: int = 2048, eos_ids=()):
         self.engine = engine
         self.num_slots = max(2, int(num_slots))
         self.prefill_chunk = max(64, int(prefill_chunk))
+        self.max_prefill_chunk = max(self.prefill_chunk, int(max_prefill_chunk))
         self.eos_ids = set(eos_ids)
         self._cv = threading.Condition()
         self._pending: collections.deque[_SlotJob] = collections.deque()
@@ -225,7 +242,13 @@ class MultiSlotScheduler:
                 self._last_prefill_slot = chosen
                 j = self._slots[chosen]
                 if j is not None and not j.cancelled:
-                    end = min(j.prompt_len - 1, j.prefill_idx + self.prefill_chunk)
+                    others_active = any(self._slots[o] is not None and o != chosen
+                                        and not self._slots[o].cancelled
+                                        for o in range(self.num_slots))
+                    remaining = j.prompt_len - 1 - j.prefill_idx
+                    feed_len = plan_feed_len(remaining, others_active,
+                                             self.prefill_chunk, self.max_prefill_chunk)
+                    end = min(j.prompt_len - 1, j.prefill_idx + feed_len)
                     chunk = j.ids[j.prefill_idx:end]
                     try:
                         with self.engine.lock:

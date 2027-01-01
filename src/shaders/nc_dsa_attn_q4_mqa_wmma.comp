@@ -6,6 +6,7 @@
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 128) in;
@@ -122,32 +123,49 @@ void main() {
         ShKV[dst + 0u] = 0u; ShKV[dst + 1u] = 0u; ShKV[dst + 2u] = 0u; ShKV[dst + 3u] = 0u;
       }
     }
-    if (tid < 16u) {
-      uint h = tid;
-      float mOld = sM[h];
-      float mNew = mOld;
-      float sv[16];
-      [[unroll]] for (uint k = 0u; k < 16u; ++k) {
-        if (k < cnt) {
-          uint idx = h * 16u + k;
-          float sc = (tmpS[0][idx] + tmpS[1][idx] + tmpS[2][idx] + tmpS[3][idx]) * scLog2;
-          sv[k] = sc;
-          mNew = max(mNew, sc);
-        } else {
-          sv[k] = -1e30;
+    // Parallel online softmax: 16 heads spread across all 128 threads
+    // (4 heads per wave, 8 lanes/head -> 2 keys per lane).
+    // Row max / sum reduced with 8-lane butterfly subgroup shuffles.
+    {
+      uint h = sg * 4u + (lane >> 3u);
+      uint g = lane & 7u;
+      uint k0 = g * 2u;
+      uint k1 = k0 + 1u;
+      bool vh = (h < p.nh);
+      float sc0 = -1e30, sc1 = -1e30;
+      if (vh) {
+        if (k0 < cnt) {
+          uint idx = h * 16u + k0;
+          sc0 = (tmpS[0][idx] + tmpS[1][idx] + tmpS[2][idx] + tmpS[3][idx]) * scLog2;
+        }
+        if (k1 < cnt) {
+          uint idx = h * 16u + k1;
+          sc1 = (tmpS[0][idx] + tmpS[1][idx] + tmpS[2][idx] + tmpS[3][idx]) * scLog2;
         }
       }
+      float mOld = vh ? sM[h] : -1e30;
+      float mNew = max(mOld, max(sc0, sc1));
+      mNew = max(mNew, subgroupShuffleXor(mNew, 1u));
+      mNew = max(mNew, subgroupShuffleXor(mNew, 2u));
+      mNew = max(mNew, subgroupShuffleXor(mNew, 4u));
+      float p0 = (vh && k0 < cnt) ? exp2(sc0 - mNew) : 0.0;
+      float p1 = (vh && k1 < cnt) ? exp2(sc1 - mNew) : 0.0;
+      float pairSum = p0 + p1;
       float alpha = (mOld <= -1e29) ? 0.0 : exp2(mOld - mNew);
-      float lSum = sL[h] * alpha;
+      // Accumulate pair sums in the original u=0..7 order for bit-exact results.
+      float lSum = vh ? (sL[h] * alpha) : 0.0;
       [[unroll]] for (uint u = 0u; u < 8u; ++u) {
-        float p0 = (u * 2u + 0u < cnt) ? exp2(sv[u * 2u + 0u] - mNew) : 0.0;
-        float p1 = (u * 2u + 1u < cnt) ? exp2(sv[u * 2u + 1u] - mNew) : 0.0;
-        lSum += p0 + p1;
-        ShP[h * PS + u] = packHalf2x16(vec2(p0, p1));
+        float ps = subgroupShuffle(pairSum, (lane & 24u) | u);
+        lSum += ps;
       }
-      sM[h] = mNew;
-      sL[h] = lSum;
-      sAlpha[h] = alpha;
+      if (vh) {
+        ShP[h * PS + g] = packHalf2x16(vec2(p0, p1));
+        if (g == 0u) {
+          sM[h] = mNew;
+          sL[h] = lSum;
+          sAlpha[h] = alpha;
+        }
+      }
     }
     barrier();
 

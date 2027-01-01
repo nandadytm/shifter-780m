@@ -123,6 +123,8 @@ def main():
                     help="Concurrent paged KV slots (1 = legacy sequential; 2 = true 2-slot continuous batching)")
     ap.add_argument("--prefill-chunk", type=int, default=512,
                     help="Tokens per interleaved prefill slice in --num-slots 2 mode (default: 512)")
+    ap.add_argument("--max-prefill-chunk", type=int, default=2048,
+                    help="Max tokens per lone prefill call when no other slot is active (default: 2048)")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")

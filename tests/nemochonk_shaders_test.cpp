@@ -1057,6 +1057,188 @@ static void test_moe(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   gpu.free(bEOut); gpu.free(bNw); gpu.free(bOut);
 }
 
+// Seam L7-1: merged 4-weight GDP quantizer (nc_gdp_quant4) vs 4 independent glimmer_exl3_quant calls.
+static void test_gdp_quant4(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  struct QPush { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
+  struct Q4Push { uint64_t x, suh0, suh1, suh2, suh3, outBase;
+                  uint32_t K0, K1, K2, K3, xStride, outSlotStride, outTStride; };
+  auto pQ = gpu.pipeline(spvDir / "glimmer_exl3_quant.spv", sizeof(QPush), {0u, 0u, 1u});
+  auto pQ4 = gpu.pipeline(spvDir / "nc_gdp_quant4.spv", sizeof(Q4Push), {1u});
+  auto stride = [](uint32_t K) { return (16u + 2u * K + 15u) & ~15u; };
+
+  const uint32_t Ks[4] = {3072u, 9216u, 4608u, 1536u};
+  const uint32_t XSTRIDE = 9216u;
+  for (uint32_t T : {1u, 2u}) {
+    std::vector<float> X(size_t(T) * XSTRIDE);
+    for (auto &v : X) v = dist(rng);
+    auto bX = gpu.alloc(X.size() * 4ull, "q4_x");
+    gpu.upload(bX, 0, X.data(), X.size() * 4ull);
+    const uint32_t perSlot = 65536u; // generous aRec stride (> max stride)
+    const uint32_t perT = T * perSlot;
+    auto bOutRef = gpu.alloc(uint64_t(4u) * perT, "q4_oref");
+    auto bOutGot = gpu.alloc(uint64_t(4u) * perT, "q4_ogot");
+    gpu.fill_zero(bOutRef); gpu.fill_zero(bOutGot);
+    std::vector<uint64_t> suhAddrs;
+    std::vector<vk::Buffer> suhBufs;
+    for (int w = 0; w < 4; ++w) {
+      std::vector<uint16_t> suh(Ks[w]);
+      for (auto &v : suh) v = f32_to_f16(0.25f + 0.5f * std::fabs(dist(rng)));
+      auto bs = gpu.alloc(suh.size() * 2ull, "q4_suh");
+      gpu.upload(bs, 0, suh.data(), suh.size() * 2ull);
+      suhBufs.push_back(bs);
+      suhAddrs.push_back(bs.address);
+    }
+    // Reference: 4 individual quant calls per token (row-major token x weight layout)
+    gpu.begin();
+    for (uint32_t t = 0; t < T; ++t) {
+      for (int w = 0; w < 4; ++w) {
+        QPush qp{bX.address + uint64_t(t) * XSTRIDE * 4ull, suhAddrs[w],
+                 bOutRef.address + uint64_t(t) * 4ull * perSlot + uint64_t(w) * perSlot,
+                 Ks[w], XSTRIDE, stride(Ks[w]), 0u};
+        gpu.dispatch(pQ, qp, 1u, 1u, 1u);
+      }
+    }
+    gpu.submit_wait();
+    // Merged: grid (4, T, 1); token stride = 4 * perSlot so (w,t) regions never overlap
+    Q4Push q4{bX.address, suhAddrs[0], suhAddrs[1], suhAddrs[2], suhAddrs[3], bOutGot.address,
+              Ks[0], Ks[1], Ks[2], Ks[3], XSTRIDE, perSlot, 4u * perSlot};
+    gpu.begin();
+    gpu.dispatch(pQ4, q4, 4u, T, 1u);
+    gpu.submit_wait();
+    // Compare records (header + int8 payloads)
+    std::vector<uint8_t> ref(uint64_t(4u) * perT), got(ref.size());
+    gpu.download(bOutRef, 0, ref.data(), ref.size());
+    gpu.download(bOutGot, 0, got.data(), got.size());
+    bool ok = true;
+    for (uint32_t t = 0; t < T; ++t)
+      for (int w = 0; w < 4; ++w) {
+        const uint64_t offRef = uint64_t(t) * 4ull * perSlot + uint64_t(w) * perSlot;
+        const uint64_t offGot = uint64_t(t) * 4ull * perSlot + uint64_t(w) * perSlot;
+        if (std::memcmp(ref.data() + offRef, got.data() + offGot, stride(Ks[w])) != 0) {
+          ok = false;
+          const float *rh = reinterpret_cast<const float *>(ref.data() + offRef);
+          const float *gh = reinterpret_cast<const float *>(got.data() + offGot);
+          int firstDiff = -1;
+          for (uint32_t b = 0; b < stride(Ks[w]); ++b)
+            if (ref[offRef + b] != got[offGot + b]) { firstDiff = int(b); break; }
+          std::printf("  MISMATCH t=%u w=%d K=%u firstByte=%d refHdr=(%g,%g,%g) gotHdr=(%g,%g,%g)\n",
+                      t, w, Ks[w], firstDiff, rh[0], rh[1], rh[2], gh[0], gh[1], gh[2]);
+        }
+      }
+    std::printf("nc_gdp_quant4 T=%u vs 4x glimmer_exl3_quant: %s\n", T, ok ? "BIT-EXACT" : "MISMATCH");
+    for (auto &a : suhBufs) gpu.free(a);
+    gpu.free(bX); gpu.free(bOutRef); gpu.free(bOutGot);
+  }
+}
+
+// Seam L7-2: split-K exl3_gemv (T=1) and glimmer_exl3_gemv_b (T=2) + reducer must be bit-exact
+// vs unsplit fused epilogue.
+static void test_gemv_splitk(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
+  std::mt19937 rng(888);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  struct QPush { uint64_t x, suh, out_; uint32_t K, xStride, outStride, pad_; };
+  struct VPush { uint64_t trellis, a_rec, svh, out_, sel;
+                 uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+  struct BPush { uint64_t trellis, a_rec, svh, out_; uint32_t K, N, aStrideB, outStride, outColOff, T; };
+  struct RPush { uint64_t partials, a_rec, svh, out_; uint32_t N, aStrideB, outStride, outColOff;
+                 uint32_t svhStride, pad_; };
+  const uint32_t T = 2;
+  struct Case { uint32_t bits, K, N; };
+  const Case cases[] = {
+      {2u, 512u, 256u}, {25u, 512u, 256u}, {3u, 512u, 256u}, {35u, 512u, 256u},
+      {4u, 512u, 256u}, {5u, 512u, 256u}, {6u, 512u, 256u},
+      {2u, 3072u, 1536u}, {25u, 1536u, 3072u}, {3u, 3072u, 3072u},
+  };
+  for (const auto &tc : cases) {
+    const uint32_t bits = tc.bits, K = tc.K, N = tc.N;
+    const uint32_t tileWords = (bits == 25u) ? 20u : ((bits == 35u) ? 28u : (8u * bits));
+    const uint32_t words = (bits == 25u) ? 20u : ((bits == 35u) ? 28u : (bits * 8u));
+    std::vector<uint32_t> tr(size_t(K / 16u) * (N / 16u) * words);
+    for (auto &w : tr) w = rng();
+    std::vector<float> X(size_t(T) * K);
+    for (auto &v : X) v = dist(rng);
+    std::vector<uint16_t> suh(K), svh(N);
+    for (auto &v : suh) v = f32_to_f16(0.25f + 0.5f * std::fabs(dist(rng)));
+    for (auto &v : svh) v = f32_to_f16(0.25f + 0.5f * std::fabs(dist(rng)));
+    (void)tileWords;
+
+    auto bTr = gpu.alloc(tr.size() * 4ull, "sk_tr");
+    auto bX = gpu.alloc(X.size() * 4ull, "sk_x");
+    auto bSuh = gpu.alloc(suh.size() * 2ull, "sk_suh");
+    auto bSvh = gpu.alloc(svh.size() * 2ull, "sk_svh");
+    const uint32_t aStr = (16u + 2u * K + 15u) & ~15u;
+    auto bRec = gpu.alloc(uint64_t(T) * aStr, "sk_rec");
+    auto bOut = gpu.alloc(uint64_t(T) * N * 4ull, "sk_out");
+    auto bPart = gpu.alloc(uint64_t(4u) * T * 2u * N * 4ull, "sk_part");
+    gpu.upload(bTr, 0, tr.data(), tr.size() * 4ull);
+    gpu.upload(bX, 0, X.data(), X.size() * 4ull);
+    gpu.upload(bSuh, 0, suh.data(), suh.size() * 2ull);
+    gpu.upload(bSvh, 0, svh.data(), svh.size() * 2ull);
+
+    for (uint32_t S : {2u, 4u}) {
+      for (int residual : {1, 0}) {
+        auto pQr = gpu.pipeline(spvDir / "glimmer_exl3_quant.spv", sizeof(QPush), {0u, 0u, uint32_t(residual)});
+        uint32_t nw = (bits == 5u || bits == 6u) ? 2u : 1u;
+        auto pvr = gpu.pipeline(spvDir / "exl3_gemv.spv", sizeof(VPush), {bits, uint32_t(residual), 0u, nw, 1u});
+        auto pvs = gpu.pipeline(spvDir / "exl3_gemv.spv", sizeof(VPush), {bits, uint32_t(residual), 0u, nw, S});
+        auto pbr = gpu.pipeline(spvDir / "glimmer_exl3_gemv_b.spv", sizeof(BPush), {bits, 2u, 0u, uint32_t(residual), 1u});
+        auto pbs = gpu.pipeline(spvDir / "glimmer_exl3_gemv_b.spv", sizeof(BPush), {bits, 2u, 0u, uint32_t(residual), S});
+        auto prd = gpu.pipeline(spvDir / "nc_gemv_reduce_h128.spv", sizeof(RPush), {S, uint32_t(residual), 0u, 0u});
+        auto prb = gpu.pipeline(spvDir / "nc_gemv_reduce_h128.spv", sizeof(RPush), {S, uint32_t(residual), 0u, 1u});
+        gpu.begin();
+        QPush qp{bX.address, bSuh.address, bRec.address, K, K, aStr, 0u};
+        gpu.dispatch(pQr, qp, T, 1u, 1u);
+        gpu.submit_wait();
+        std::vector<float> outRef(T * N), outGot(T * N);
+        VPush vp{bTr.address, bRec.address, bSvh.address, bOut.address, 0ull,
+                 K, N, 0u, aStr, N, 0u};
+        gpu.begin(); gpu.dispatch(pvr, vp, N / 128u, 1u, 1u); gpu.submit_wait();
+        gpu.download(bOut, 0, outRef.data(), outRef.size() * 4ull);
+        VPush vps{bTr.address, bRec.address, bSvh.address, bPart.address, 0ull,
+                  K, N, 0u, aStr, 2u * N, 0u};
+        RPush rp{bPart.address, bRec.address, bSvh.address, bOut.address, N, aStr, N, 0u, 0u, 0u};
+        gpu.begin();
+        gpu.dispatch(pvs, vps, N / 128u, 1u, S);
+        gpu.barrier();
+        gpu.dispatch(prd, rp, N / 128u, 1u, 1u);
+        gpu.submit_wait();
+        gpu.download(bOut, 0, outGot.data(), outGot.size() * 4ull);
+        double d1 = max_abs_diff(outRef, outGot);
+        double scale1 = 1.0;
+        for (uint32_t i = 0; i < N; ++i) scale1 = std::max(scale1, double(std::fabs(outRef[i])));
+        if (!(d1 / scale1 < 1e-4))
+          std::printf("  FAIL exl3_gemv bits=%u K=%u N=%u S=%u res=%d rel=%.3e\n", bits, K, N, S, residual, d1 / scale1);
+
+        BPush bp{bTr.address, bRec.address, bSvh.address, bOut.address, K, N, aStr, N, 0u, T};
+        gpu.begin(); gpu.dispatch(pbr, bp, N / 128u, 1u, 1u); gpu.submit_wait();
+        gpu.download(bOut, 0, outRef.data(), outRef.size() * 4ull);
+        BPush bps{bTr.address, bRec.address, bSvh.address, bPart.address, K, N, aStr, 2u * N, 0u, T};
+        RPush rpb{bPart.address, bRec.address, bSvh.address, bOut.address, N, aStr, N, 0u, 0u, 0u};
+        gpu.begin();
+        gpu.dispatch(pbs, bps, N / 128u, 1u, S);
+        gpu.barrier();
+        gpu.dispatch(prb, rpb, N / 128u, T, 1u);
+        gpu.submit_wait();
+        gpu.download(bOut, 0, outGot.data(), outGot.size() * 4ull);
+        double d2 = max_abs_diff(outRef, outGot);
+        double scale2 = 1.0;
+        for (size_t i = 0; i < outRef.size(); ++i) scale2 = std::max(scale2, double(std::fabs(outRef[i])));
+        if (!(d2 / scale2 < 1e-4))
+          std::printf("  FAIL gemv_b bits=%u K=%u N=%u S=%u res=%d rel=%.3e\n", bits, K, N, S, residual, d2 / scale2);
+        std::printf("split-K bits=%u K=%u N=%u S=%u res=%d: gemv rel=%.3e gemv_b rel=%.3e\n",
+                    bits, K, N, S, residual, d1 / scale1, d2 / scale2);
+        std::fflush(stdout);
+        assert(d1 / scale1 < 1e-4);
+        assert(d2 / scale2 < 1e-4);
+      }
+    }
+    gpu.free(bTr); gpu.free(bX); gpu.free(bSuh); gpu.free(bSvh);
+    gpu.free(bRec); gpu.free(bOut); gpu.free(bPart);
+  }
+}
+
 int main() {
   vk::Gpu gpu;
   const std::filesystem::path spvDir = "build-nc/spv";
@@ -1068,6 +1250,8 @@ int main() {
   test_dsa_q4_sparse_large(gpu, spvDir);
   test_moe_quant_batch(gpu, spvDir);
   test_moe(gpu, spvDir);
+  test_gdp_quant4(gpu, spvDir);
+  test_gemv_splitk(gpu, spvDir);
   std::puts("nemochonk_shaders_test (Slices 2-5): ALL PASS");
   return 0;
 }

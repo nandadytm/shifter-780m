@@ -13,6 +13,7 @@ layout(constant_id = 0) const uint BITS = 4;       // 3, 4, or 5
 layout(constant_id = 1) const uint RESIDUAL = 1;   // 0 = 1-pass INT8, 1 = 2-pass residual (~16b act)
 layout(constant_id = 2) const uint OUT_FP16 = 0;
 layout(constant_id = 3) const uint N_WAVES = 1;    // 1, 2, or 4 (K_WAVES = 4 / N_WAVES)
+layout(constant_id = 4) const uint SPLIT_K = 1;   // 1 = fused epilogue, >1 = raw int32 partials (grid.z = SPLIT_K)
 
 layout(push_constant, scalar) uniform P {
   uint64_t trellis, a_rec, svh, out_, sel;
@@ -26,6 +27,7 @@ const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 // Used only for BITS == 5 (4 tiles/group = 160 words/wave -> 2560 B LDS)
 shared uint s_tile[4][192]; // 4 tiles x 48 words (BITS=6) = 192 words/wave -> 3072 B LDS
 shared float s_red[4][128];
+shared int s_redI[4][2][128]; // split-K raw int32 partials staging (4 KB)
 
 void acc_tile_dp4a(uint w0, uint w1, uint w2, uint w3,
                    uint w4, uint w5, uint w6, uint w7,
@@ -61,6 +63,7 @@ void main() {
   uint nb0 = gl_WorkGroupID.x * 8u;
   uint nbWave = nb0 + nWave * TILES_W;
   uint slot = gl_WorkGroupID.y;
+  uint split = gl_WorkGroupID.z;
   uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : 0u;
 
   uint KT = p.K >> 4u;
@@ -135,7 +138,15 @@ void main() {
   uint shuf4 = (lane + 31u) & 31u;
   uint clampL24 = min(lane, 23u);
 
-  for (uint kt = kWave; kt < KT; kt += K_WAVES) {
+  // Split-K partitions the KT tiles: split s handles [ktStart, ktEnd) stepping by K_WAVES.
+  uint ktStart = 0u, ktEnd = KT;
+  if (SPLIT_K > 1u) {
+    uint per = (KT + SPLIT_K - 1u) / SPLIT_K;
+    ktStart = split * per;
+    ktEnd = min(KT, ktStart + per);
+  }
+
+  for (uint kt = ktStart + kWave; kt < ktEnd; kt += K_WAVES) {
     U16 A1 = U16(aBase + EXL3_A1_OFF + uint64_t(kt * 16u));
     uint b01 = uint(A1.v[m]);
     uint b23 = uint(A1.v[m + 4u]);
@@ -273,42 +284,86 @@ void main() {
     }
   }
 
-  float q1 = F32(aBase).v[0];
-  float q2 = F32(aBase).v[1];
-  float biasTerm = (1536.0 * MUL1_K_INV + MUL1_K_BIAS) * F32(aBase).v[2];
-
   uint colBase = nWave * TILES_W * 16u;
-  [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-    acc1[ni] += subgroupShuffleXor(acc1[ni], 1u);
-    acc1[ni] += subgroupShuffleXor(acc1[ni], 2u);
-    if (RESIDUAL != 0u) {
-      acc2[ni] += subgroupShuffleXor(acc2[ni], 1u);
-      acc2[ni] += subgroupShuffleXor(acc2[ni], 2u);
+  if (SPLIT_K == 1u) {
+    float q1 = F32(aBase).v[0];
+    float q2 = F32(aBase).v[1];
+    float biasTerm = (1536.0 * MUL1_K_INV + MUL1_K_BIAS) * F32(aBase).v[2];
+    [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+      acc1[ni] += subgroupShuffleXor(acc1[ni], 1u);
+      acc1[ni] += subgroupShuffleXor(acc1[ni], 2u);
+      if (RESIDUAL != 0u) {
+        acc2[ni] += subgroupShuffleXor(acc2[ni], 1u);
+        acc2[ni] += subgroupShuffleXor(acc2[ni], 2u);
+      }
+      if (m == 0u) {
+        vec2 val = MUL1_K_INV * (q1 * vec2(acc1[ni]) + (RESIDUAL != 0u ? q2 * vec2(acc2[ni]) : vec2(0.0)));
+        s_red[kWave][colBase + ni * 16u + col0]      = val.x;
+        s_red[kWave][colBase + ni * 16u + col0 + 8u] = val.y;
+      }
     }
-    if (m == 0u) {
-      vec2 val = MUL1_K_INV * (q1 * vec2(acc1[ni]) + (RESIDUAL != 0u ? q2 * vec2(acc2[ni]) : vec2(0.0)));
-      s_red[kWave][colBase + ni * 16u + col0]      = val.x;
-      s_red[kWave][colBase + ni * 16u + col0 + 8u] = val.y;
-    }
-  }
-  barrier();
+    barrier();
 
-  if (sg == 0u) {
-    uint base4 = lane * 4u;
-    vec4 v = vec4(biasTerm);
-    [[unroll]] for (uint w = 0u; w < K_WAVES; ++w) {
-      v += vec4(s_red[w][base4], s_red[w][base4 + 1u], s_red[w][base4 + 2u], s_red[w][base4 + 3u]);
-    }
-    had128_wave(v, lane);
-    V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
-    uvec2 svp = SV.v[lane];
-    v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+    if (sg == 0u) {
+      uint base4 = lane * 4u;
+      vec4 v = vec4(biasTerm);
+      [[unroll]] for (uint w = 0u; w < K_WAVES; ++w) {
+        v += vec4(s_red[w][base4], s_red[w][base4 + 1u], s_red[w][base4 + 2u], s_red[w][base4 + 3u]);
+      }
+      had128_wave(v, lane);
+      V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+      uvec2 svp = SV.v[lane];
+      v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
 
-    uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
-    if (OUT_FP16 != 0u) {
-      V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
-    } else {
-      F4(outPtr).v[lane] = v;
+      uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
+      if (OUT_FP16 != 0u) {
+        V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+      } else {
+        F4(outPtr).v[lane] = v;
+      }
+    }
+  } else {
+    // Split-K raw int32 partial write: partials[split][slot][plane][N] int32.
+    [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+      acc1[ni] += subgroupShuffleXor(acc1[ni], 1u);
+      acc1[ni] += subgroupShuffleXor(acc1[ni], 2u);
+      if (RESIDUAL != 0u) {
+        acc2[ni] += subgroupShuffleXor(acc2[ni], 1u);
+        acc2[ni] += subgroupShuffleXor(acc2[ni], 2u);
+      }
+      if (m == 0u) {
+        uint c = colBase + ni * 16u + col0;
+        s_redI[kWave][0][c]      = acc1[ni].x;
+        s_redI[kWave][0][c + 8u] = acc1[ni].y;
+        if (RESIDUAL != 0u) {
+          s_redI[kWave][1][c]      = acc2[ni].x;
+          s_redI[kWave][1][c + 8u] = acc2[ni].y;
+        }
+      }
+    }
+    barrier();
+
+    if (sg == 0u) {
+      uint nSlots = gl_NumWorkGroups.y;
+      uint64_t planeStep = uint64_t(p.N) * 4ul;
+      uint64_t slotStep = 2ul * planeStep;
+      uint64_t splitStep = uint64_t(nSlots) * slotStep;
+      uint64_t base = p.out_ + uint64_t(split) * splitStep + uint64_t(slot) * slotStep + uint64_t(nb0) * 16ul * 4ul;
+      uint base4 = lane * 4u;
+      int v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+      [[unroll]] for (uint w = 0u; w < K_WAVES; ++w) {
+        v0 += s_redI[w][0][base4 + 0u]; v1 += s_redI[w][0][base4 + 1u];
+        v2 += s_redI[w][0][base4 + 2u]; v3 += s_redI[w][0][base4 + 3u];
+      }
+      I32(base).v[lane * 4u] = v0; I32(base).v[lane * 4u + 1u] = v1; I32(base).v[lane * 4u + 2u] = v2; I32(base).v[lane * 4u + 3u] = v3;
+      if (RESIDUAL != 0u) {
+        int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        [[unroll]] for (uint w = 0u; w < K_WAVES; ++w) {
+          r0 += s_redI[w][1][base4 + 0u]; r1 += s_redI[w][1][base4 + 1u];
+          r2 += s_redI[w][1][base4 + 2u]; r3 += s_redI[w][1][base4 + 3u];
+        }
+        I32(base + planeStep).v[lane * 4u] = r0; I32(base + planeStep).v[lane * 4u + 1u] = r1; I32(base + planeStep).v[lane * 4u + 2u] = r2; I32(base + planeStep).v[lane * 4u + 3u] = r3;
+      }
     }
   }
 }
