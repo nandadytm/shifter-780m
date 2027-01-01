@@ -2,7 +2,7 @@
 
 Pure-Vulkan LLM engine and OpenAI-compatible server for **Linux on AMD Radeon 780M (`gfx1103`, Mesa RADV)** — zero ROCm, HIP, or CUDA dependencies.
 
-Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m) (`bb0a4c4`), focused on **EXL3 support**, **Muse-Glimmer 1.5 30B**, **true 2-slot continuous batching with a dynamic `512K` paged KV pool**, and a **NemoChonk-Nano-95B-A7B EXL3 port**.
+Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m) (`bb0a4c4`), focused on **EXL3 support**, **Muse-Glimmer 1.5 30B**, **true 2-slot continuous batching with a dynamic `512K` paged KV pool**, and a **NemoChonk-Nano-95B-A7B EXL3 port** (2-slot `2 × 256K` serving, Round 7 perf, `[THINK]` chat parsing).
 
 ---
 
@@ -17,6 +17,7 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
 | **Qwen4-35B-A3B (`SHI4`, 1-slot)** | `128K` `Q8`, `MTP K=3` | **852–868 tok/s** *(4K chunk)* / **780–793** *(7K–9K)* | — | **36.3–39.5 tok/s** *(1K)* / **29.6–31.9** *(7K–9K)* | `24.3–24.6 GiB` | `~62.9%` avg MTP accept |
 | **Muse-Glimmer 1.5 30B (`EXL3 2.5bpw`)** | `DFlash-2` EXL3 + `LazyLLM` | **450–550 tok/s** *(`LazyLLM`)* / **157** *(4K base)* | **5.60 tok/s** *(no draft)* | **20.4–26+ tok/s** *(greedy, `DFlash-2`)* | — | `8.36 tok/rnd` on `DFlash-2` (`TM=16` WMMA conv + `CandidateSelector`) |
 | **NemoChonk-Nano-95B-A7B (`EXL3 2.18bpw`)** | `64K` `Q4_0` DSA KV, `s125` MTP | **420.4–426.2 tok/s** *(4K)* / **421.3–421.9** *(16K)* | **18.0 tok/s** *(`~55 ms/tok`, `58+ GB/s` = 88% of 66.1 GB/s read ceiling)* | **15.6–15.7 tok/s** *(4K ctx)* · MTP `K=1` **18.6 tok/s** *(`5.4 ms` 65K SQ4 draft, `81.2 ms` verify, `1.0 ms` replay-free commit; 63% accept)* | `24.95 GiB` *(`25.86` w/ MTP, `25.96` 65K SQ4 dl)* | `CHUNK=4096` WMMA prefill (`TM=128` grouped MoE `T>=4096`, zero-sync GPU MoE bucketing, reg-only `5b/6b` unpack), `MAX_T=2` verify, wide router, WY GDP, zero `BO_VA` |
+| **NemoChonk-Nano-95B-A7B 2-slot (`EXL3 2.18bpw`, Round 7)** | `2 × 256K` `Q4_0` DSA KV (`2.39 GiB` KV), `--spec-k 0` | **438.4 tok/s** *(`9.34 s` 4K)* · live lone **420–459 tok/s** *(3–4K prompt)* | **18.0 tok/s** *(`53.3 ms/tok` profile)* | **22.4–23.2 agg tok/s** *(`86.2–89.3 ms/step` batched T=2)* | `27.14 GiB` *(`27.27` GTT used)* | `16`-wave `exl3_gemv_w16` + `nc_moe_ind_gemv_w16`, merged `nc_gdp_quant4`, batched DSA stages, adaptive lone-prefill chunking (`--max-prefill-chunk 2048`), stage-aliased prefill arena + `nc_emb_replicate`, parallel-softmax `nc_dsa_attn_q4_mqa_wmma`, split-K opt-in |
 
 *(Qwen4 `3.65bpw` 2-slot tuning: `K=1` hit `33.4` single / `44.0` agg tok/s; `K=3` hit `34.6` single / `43.6` agg tok/s; `K=2` gave the best balance. Qwen4 `DFlash-2` EXL3 was also ported and profiled — `T=8` MoE expert-union blowup made it slower than native `MTP`, so it stays opt-in via `ENGINE_QWEN4_DFLASH=1`.)*
 
@@ -48,6 +49,14 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
   - **`NcArena` slab packing** cut cold load `85.2 s → 36 s` and BO count `~90K → ~330` (`0` `BO_VA` errors).
   - **65K `SQ4` MTP draft shortlist** (`--mtp-vocab 65536`, `decoded` via `decode_exl3_head_shortlist`): cuts draft `lm_head` `604 MB → 102 MiB` (`5.1 ms` draft; `12.3 → 5.1 ms`), `80%` accept on arith prompts.
 
+### 4. NemoChonk 2-Slot Continuous Batching + Round 7 Performance + Chat Thinking Fix
+- **2-slot continuous batching (`--num-slots 2`, `2 × 256K`, `--spec-k 0`):** shared weights with per-slot DSA `Q4_0` KV + GDP state, batched cross-slot `T=2` decode (`glimmer_exl3_gemv_b`), and stage-batched DSA across slots in `run_nc_batch_slots` (halves barriers; bit-identical `--check-2slot` KL/argmax). Live service at `2 × 256K` uses `27.14 GiB` GTT (≈24.7 GiB weights, 2.39 GiB KV, ~0.55 GiB aliased prefill arena).
+- **Round 7 decode + prefill (`tests/nemochonk_perf_bench.cpp` harness):**
+  - **Decode:** merged bit-exact 4-weight quantizer `nc_gdp_quant4`; **16-wave GEMV** `exl3_gemv_w16` and `nc_moe_ind_gemv_w16` (wins on all 2/2.5/3/3.5/4-bit projections and narrow 5/6-bit N≤1536 shapes; e.g. MoE down `37→23 µs` at 2-bit, GDP OGate `57→45 µs` at 5-bit); opt-in split-K (`ENGINE_NC_GDP_SK`, `ENGINE_NC_MOE_SK`, default `1` = off) with `nc_gemv_reduce_h128` / `nc_moe_ind_reduce_h128`; `nc_wr_read_dual` in the MoE decode step.
+  - **Prefill:** adaptive lone-prefill chunking in `shifter_serve/multislot.py` (`plan_feed_len`, `--max-prefill-chunk 2048`) lets a lone long prompt feed up to 2048 tokens in one shot instead of `512`-token chunks (`~286 → 420–459 tok/s` live); stage-aliased prefill `arena` (GDP/DSA/FFN share one buffer); single-copy embedding upload + `nc_emb_replicate`; parallel online softmax across all 128 lanes in `nc_dsa_attn_q4_mqa_wmma` with exact-order reduction (bit-identical prefill, 4K `9.47 → 9.34 s` / `438.4 tok/s`).
+  - **Results:** single decode `53.3 ms` (`18.0 tok/s`, `moe_lin 5.96→5.25 ms`, `moe_ind 15.68→14.90 ms`), 2-slot `86.2–89.3 ms/step` (`22.4–23.2 agg tok/s`), 4K `438.4 tok/s`, live lone 3901-token prompt `459 tok/s` warm / `420 tok/s` cold.
+- **Thinking-off + `[THINK]` parsing fix:** `shifter_serve` maps `reasoning_effort` aliases (`off`/`disabled`/`false`/`0` → `none`; `enable_thinking: false` → `none`) because NemoChonk's template only treats `"none"` as thinking-off, decodes NemoChonk with special tokens preserved, and splits `[THINK]...[/THINK]` into `reasoning_content` vs `content` for both streaming and non-streaming chat. Monitor quick-prompt (`:8082`) sends `reasoning_effort: "none"` for `think: off`.
+
 ---
 
 ## Build & Run
@@ -75,10 +84,25 @@ ENGINE_DENSE_SQ=5 ENGINE_KV_Q4=1 RADV_PERFTEST=cswave32 \
   --prefill-chunk 512 --spec-k 2 --mtp-vocab 65536
 ```
 
+### NemoChonk-Nano-95B-A7B EXL3 — 2-Slot `2 × 256K` Continuous Batching
+```sh
+ENGINE_KV_Q4=1 ENGINE_EXL3_RES=0 RADV_PERFTEST=cswave32 \
+  .venv/bin/python serve.py \
+  --model /opt/models/nemochonk-exl3-2.18bpw \
+  --engine build-nc/engine \
+  --name nemochonk-nano-95b-a7b \
+  --mmproj none --no-tool-grammar \
+  --host 0.0.0.0 --port 8084 \
+  --capacity 524288 --num-slots 2 \
+  --prefill-chunk 512 --max-prefill-chunk 2048 --spec-k 0
+```
+
 ### Key Environment Toggles
 - `ENGINE_DENSE_SQ=5` — SQ5 quantization for dense trunk projections (faster unified-memory decode)
 - `ENGINE_KV_Q4=1` — Q4_0 KV cache (Qwen4 paged pool & NemoChonk DSA KV; default on for NemoChonk)
 - `ENGINE_EXL3_RES=0|1` — toggle EXL3 residual activation precision on NemoChonk body (`lm_head` always uses `1`)
+- `ENGINE_NC_GDP_SK=1|2|4` / `ENGINE_NC_MOE_SK=1|2|4` — NemoChonk opt-in split-K for GDP / MoE indirect GEMVs (default `1` = off; neutral end-to-end)
+- `ENGINE_NC_PF_CHUNK=2048` — engine-internal prefill chunk cap for `--prefill` (default 4096)
 - `ENGINE_QWEN4_DFLASH=1` — enable opt-in Qwen4 `DFlash-2` EXL3 drafter
 - `ENGINE_DFLASH_FRSPEC=1` / `ENGINE_DFLASH_TREE_N=16` — Glimmer `DFlash-2` shortlist & `PASTree` budget
 
