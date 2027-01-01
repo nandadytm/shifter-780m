@@ -64,7 +64,10 @@ public:
   const sq::Config &config() const { return ck_.config(); }
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
-  uint32_t capacity() const { return opt_.capacity; }
+  uint32_t capacity() const {
+    if (isNemochonk_ && opt_.numSlots > 1) return opt_.capacity / opt_.numSlots;
+    return opt_.capacity;
+  }
   uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8, 144 Q4)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
@@ -102,7 +105,8 @@ public:
                                   const float *finalLogitsPtr);
   uint32_t spec_k() const { if (glimmerDflash_) return opt_.specK ? std::min<uint32_t>(opt_.specK, 15u) : 15u; return mtpEnabled_ ? opt_.specK : 0u; }
   const std::vector<uint32_t> &mtp_shortlist() const {
-    return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
+    return dspark_ ? dspark_->shortlist()
+                   : (isNemochonk_ ? nemochonk_mtp_shortlist() : mtpVocabIds_);
   }
   std::vector<uint32_t> dspark_draft_block(uint32_t anchorTok, uint32_t K,
                                            std::vector<std::vector<float>> *outLogits = nullptr,
@@ -139,7 +143,7 @@ public:
   void ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok);
   void verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                      const std::vector<float> &finalLogits, bool mtpHasFirst = true);
-  std::vector<float> nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos);
+  std::vector<float> nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos, bool forceFull = false);
   // Debug: run one layer at position() on residual x (state as it stands).
   std::vector<float> layer_once(uint32_t layer, const std::vector<float> &x,
                                 std::vector<uint32_t> *experts = nullptr);
@@ -367,6 +371,22 @@ private:
   void nemochonk_snapshot(uint32_t slot, bool saveKv);
   bool nemochonk_restore(uint32_t slot);
   void nemochonk_free_snapshot(uint32_t slot);
+  const std::vector<uint32_t> &nemochonk_mtp_shortlist() const;
+  uint32_t nemochonk_slot_pos(uint32_t slot) const;
+  uint32_t nemochonk_slot_pages_used(uint32_t slot) const;
+  void nemochonk_update_pages();
+  void nemochonk_multi_slot_reset(uint32_t slot);
+  void nemochonk_multi_slot_trim(uint32_t slot, uint32_t newPos);
+  void nemochonk_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
+  void nemochonk_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
+                                 std::vector<std::vector<float>> &outLogits);
+  std::vector<uint32_t> nemochonk_multi_slot_draft(uint32_t slot, uint32_t anchorTok,
+                                                   uint32_t K, bool *outMtpHasFirst);
+  void nemochonk_multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
+                                           std::vector<std::vector<std::vector<float>>> &outLogits);
+  void nemochonk_multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
+                                          const std::vector<uint32_t> &tokens,
+                                          uint32_t keep, bool mtpHasFirst);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);

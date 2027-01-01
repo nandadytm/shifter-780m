@@ -651,6 +651,7 @@ void Model::reset() {
   }
   if (isNemochonk_) {
     nemochonk_reset();
+    if (opt_.numSlots > 1) nemochonk_update_pages();
     return;
   }
   pos_ = 0;
@@ -1159,6 +1160,18 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
 
 std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                     bool useShortlist) {
+  if (isNemochonk_) {
+    const auto &sl = mtp_shortlist();
+    const bool shortOn = useShortlist && !sl.empty();
+    std::vector<float> full = nemochonk_mtp_draft(token, mtpPos, !shortOn);
+    if (shortOn) {
+      std::vector<float> out(sl.size());
+      for (size_t i = 0; i < sl.size(); ++i)
+        out[i] = sl[i] < full.size() ? full[sl[i]] : -1e30f;
+      return out;
+    }
+    return full;
+  }
   mtp_draft_forward(token, mtpPos, useChainHidden, useShortlist, false);
   const auto &c = ck_.config();
   const bool doShort = useShortlist && !mtpVocabIds_.empty();
@@ -1171,6 +1184,24 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
 
 uint32_t Model::mtp_draft_greedy(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                  bool useShortlist, float *peakOut) {
+  if (isNemochonk_) {
+    const auto &sl = mtp_shortlist();
+    const bool shortOn = useShortlist && !sl.empty();
+    std::vector<float> lg = nemochonk_mtp_draft(token, mtpPos, !shortOn);
+    uint32_t best = 0;
+    float mx = lg.empty() ? -1e30f : lg[0];
+    for (uint32_t i = 1; i < lg.size(); ++i)
+      if (lg[i] > mx) { mx = lg[i]; best = i; }
+    if (peakOut) {
+      double sum = 0.0;
+      for (float v : lg) {
+        const float d = v - mx;
+        if (d > -20.0f) sum += std::exp(double(d));
+      }
+      *peakOut = sum > 0.0 ? float(1.0 / sum) : 0.0f;
+    }
+    return best;
+  }
   mtp_draft_forward(token, mtpPos, useChainHidden, useShortlist, true);
   struct Pair {
     uint32_t idx;
@@ -1859,8 +1890,11 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     return qwen4_step(token, stopAfter);
   if (isGlimmer_)
     return glimmer_step(token, stopAfter);
-  if (isNemochonk_)
-    return nemochonk_step(token, stopAfter);
+  if (isNemochonk_) {
+    auto lg = nemochonk_step(token, stopAfter);
+    if (opt_.numSlots > 1) nemochonk_update_pages();
+    return lg;
+  }
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");
@@ -1922,17 +1956,26 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
 }
 
 uint32_t Model::slot_pos(uint32_t slot) const {
+  if (isNemochonk_) {
+    if (opt_.numSlots <= 1) return slot == 0 ? pos_ : 0u;
+    return nemochonk_slot_pos(slot);
+  }
   if (opt_.numSlots <= 1) return slot == 0 ? pos_ : 0u;
   if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
   return multiSlots_[slot].pos;
 }
 
 uint32_t Model::slot_pages_used(uint32_t slot) const {
+  if (isNemochonk_) {
+    if (opt_.numSlots <= 1 || slot >= opt_.numSlots) return 0u;
+    return nemochonk_slot_pages_used(slot);
+  }
   if (slot >= multiSlots_.size()) return 0u;
   return uint32_t(multiSlots_[slot].pages.size());
 }
 
 void Model::multi_slot_reset(uint32_t slot) {
+  if (isNemochonk_) { nemochonk_multi_slot_reset(slot); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_reset requires Qwen4 --slots >= 2");
   if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
   auto &ms = multiSlots_[slot];
@@ -1946,6 +1989,7 @@ void Model::multi_slot_reset(uint32_t slot) {
 }
 
 void Model::multi_slot_trim(uint32_t slot, uint32_t newPos) {
+  if (isNemochonk_) { nemochonk_multi_slot_trim(slot, newPos); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_trim requires Qwen4 --slots >= 2");
   if (slot >= multiSlots_.size()) throw sq::Error("invalid slot index");
   auto &ms = multiSlots_[slot];
@@ -1955,24 +1999,28 @@ void Model::multi_slot_trim(uint32_t slot, uint32_t newPos) {
 }
 
 void Model::multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids) {
+  if (isNemochonk_) { nemochonk_multi_slot_prefill(slot, ids); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_prefill requires Qwen4 --slots >= 2");
   qwen4_multi_slot_prefill(slot, ids);
 }
 
 void Model::multi_slot_step(const std::vector<MultiSlotReq> &reqs,
                             std::vector<std::vector<float>> &outLogits) {
+  if (isNemochonk_) { nemochonk_multi_slot_step(reqs, outLogits); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_step requires Qwen4 --slots >= 2");
   qwen4_multi_slot_step(reqs, outLogits);
 }
 
 std::vector<uint32_t> Model::multi_slot_draft(uint32_t slot, uint32_t anchorTok,
                                               uint32_t K, bool *outMtpHasFirst) {
+  if (isNemochonk_) return nemochonk_multi_slot_draft(slot, anchorTok, K, outMtpHasFirst);
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_draft requires Qwen4 --slots >= 2");
   return qwen4_multi_slot_draft(slot, anchorTok, K, outMtpHasFirst);
 }
 
 void Model::multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
                                       std::vector<std::vector<std::vector<float>>> &outLogits) {
+  if (isNemochonk_) { nemochonk_multi_slot_verify_forward(reqs, outLogits); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_verify_forward requires Qwen4 --slots >= 2");
   qwen4_multi_slot_verify_forward(reqs, outLogits);
 }
@@ -1980,6 +2028,7 @@ void Model::multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
 void Model::multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
                                      const std::vector<uint32_t> &tokens,
                                      uint32_t keep, bool mtpHasFirst) {
+  if (isNemochonk_) { nemochonk_multi_slot_verify_commit(slot, tokOff, tokens, keep, mtpHasFirst); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_verify_commit requires Qwen4 --slots >= 2");
   qwen4_multi_slot_verify_commit(slot, tokOff, tokens, keep, mtpHasFirst);
 }

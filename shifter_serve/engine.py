@@ -227,6 +227,7 @@ class Engine:
         try:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
+            self.kv_pages_total = int(hello.get("kv_pages_total", 0))
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
             self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))
             self.can_trim = self.kv_pos_bytes > 0

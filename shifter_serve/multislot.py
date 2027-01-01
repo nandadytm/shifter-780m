@@ -55,7 +55,8 @@ class MultiSlotScheduler:
         self._last_prefill_slot = -1
         self._task_seq = 0
         self._stop = False
-        self._pages_total = int(engine.capacity // 512)
+        pages_total = int(getattr(engine, "kv_pages_total", 0) or 0)
+        self._pages_total = pages_total if pages_total > 0 else int(engine.capacity // 512)
         self._pages_free = self._pages_total
         self._thread = threading.Thread(target=self._loop, name="multislot-sched", daemon=True)
         self._thread.start()

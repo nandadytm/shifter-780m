@@ -261,12 +261,28 @@ struct NcSnapshot {
   }
 };
 
+// Mutable per-slot state for NemoChonk multi-slot mode (slots 1..numSlots-1).
+// Slot 0 keeps using the buffers directly embedded in NcState / NcLayerBuf / NcMtpBuf.
+struct NcSlotBufs {
+  struct DsaCaches { vk::Buffer k, v, idxK; };
+  struct GdpState { vk::Buffer conv, rec, snapConv, snapRec, snapConvMid, snapRecMid; };
+  std::vector<DsaCaches> dsa; // indexed by layer
+  std::vector<GdpState> gdp;  // indexed by layer
+  vk::Buffer mtpK, mtpV, mtpIdxK, mtpLastHid;
+  uint32_t pos = 0;
+  std::vector<float> lastLogits;
+  bool hasSnap = false, hasMidSnap = false;
+  uint32_t snapPos = 0;
+};
+
 struct NcState {
   bool kvQ4 = true;
   bool bodyRes = true;
   bool hasSnap = false;
   bool hasMidSnap = false;
   uint32_t snapPos = 0;
+  uint32_t slotCap = 0; // positions per slot (== opt_.capacity for single-slot)
+  std::vector<NcSlotBufs> extraSlots; // slots 1..numSlots-1
   vk::Buffer wrReadout, finalNorm;
   NcExl3Buf lmHead;
   std::vector<NcLayerBuf> layers;
@@ -293,6 +309,7 @@ struct NcState {
   vk::Pipeline pSqGemv, pSqGemvB;
   std::map<uint32_t, vk::Pipeline> pGemvB;
   std::map<uint32_t, vk::Pipeline> pGemvB2, pGemvB3, pGemvB4;
+  std::map<uint32_t, vk::Pipeline> pGemvBHead, pGemvB2Head, pGemvB4Head;
   // WMMA Prefill pipelines
   vk::Pipeline pQuantPf0, pQuantPfRelu2, pWrReadDual, pF16Gemm, pDsaKvWrQ4B, pDsaScoreB, pDsaScoreWmma, pGdpRecWy, pDsaAttnMqa;
   vk::Pipeline pMoeIndQ0G, pMoeIndQ1G, pMoeScatter, pMoeScatterF16, pMoeAccumF16;
@@ -384,6 +401,15 @@ struct NcState {
     pf.free_all(g);
     for (auto &sn : snaps) sn.clear(g);
     snaps.clear();
+    for (auto &sb : extraSlots) {
+      for (auto &d : sb.dsa) { g.free(d.k); g.free(d.v); g.free(d.idxK); }
+      for (auto &q : sb.gdp) {
+        g.free(q.conv); g.free(q.rec); g.free(q.snapConv); g.free(q.snapRec);
+        g.free(q.snapConvMid); g.free(q.snapRecMid);
+      }
+      g.free(sb.mtpK); g.free(sb.mtpV); g.free(sb.mtpIdxK); g.free(sb.mtpLastHid);
+    }
+    extraSlots.clear();
     ready = false;
   }
 };
@@ -395,6 +421,54 @@ NcState &nc_state(const Model *m) {
   if (it == g_ncStates.end()) throw sq::Error("nemochonk state not initialized");
   return *it->second;
 }
+
+// RAII swap of the single "live" mutable state (slot 0 buffers + Model pos/logits)
+// with an extra slot's buffers. Shared weights and scratch buffers are untouched.
+struct NcSlotSwap {
+  uint32_t &pos;
+  std::vector<float> &logits;
+  NcState &st;
+  NcSlotBufs *sb = nullptr;
+
+  NcSlotSwap(uint32_t &pos_, std::vector<float> &logits_, NcState &st_, uint32_t slot)
+      : pos(pos_), logits(logits_), st(st_) {
+    if (slot == 0) return;
+    if (slot > st.extraSlots.size()) throw sq::Error("invalid slot index");
+    sb = &st.extraSlots[slot - 1];
+    swap_all();
+  }
+  ~NcSlotSwap() {
+    if (sb) swap_all();
+  }
+  NcSlotSwap(const NcSlotSwap &) = delete;
+  NcSlotSwap &operator=(const NcSlotSwap &) = delete;
+
+  void swap_all() {
+    for (size_t L = 0; L < st.layers.size(); ++L) {
+      auto &lb = st.layers[L];
+      std::swap(lb.dsaKCache, sb->dsa[L].k);
+      std::swap(lb.dsaVCache, sb->dsa[L].v);
+      std::swap(lb.dsaIdxKCache, sb->dsa[L].idxK);
+      std::swap(lb.gdpConvState, sb->gdp[L].conv);
+      std::swap(lb.gdpRecState, sb->gdp[L].rec);
+      std::swap(lb.snapConv, sb->gdp[L].snapConv);
+      std::swap(lb.snapRec, sb->gdp[L].snapRec);
+      std::swap(lb.snapConvMid, sb->gdp[L].snapConvMid);
+      std::swap(lb.snapRecMid, sb->gdp[L].snapRecMid);
+    }
+    if (st.mtp.loaded) {
+      std::swap(st.mtp.kCache, sb->mtpK);
+      std::swap(st.mtp.vCache, sb->mtpV);
+      std::swap(st.mtp.idxKCache, sb->mtpIdxK);
+      std::swap(st.mtp.lastHid, sb->mtpLastHid);
+    }
+    std::swap(pos, sb->pos);
+    std::swap(logits, sb->lastLogits);
+    std::swap(st.hasSnap, sb->hasSnap);
+    std::swap(st.hasMidSnap, sb->hasMidSnap);
+    std::swap(st.snapPos, sb->snapPos);
+  }
+};
 
 // Pack thousands of tiny expert/layer tensors into 1 VkBuffer slab per layer:
 // drops ~90,000 VkDeviceMemory BOs -> ~110 BOs (eliminates amdgpu BO_VA -12) and speeds load 4-5x.
@@ -551,9 +625,13 @@ bool env_flag(const char *name, bool defVal) {
 }
 
 
+const std::map<uint32_t, vk::Pipeline> &nc_batch_gemv_map(NcState &st, uint32_t T, bool head) {
+  if (head) return (T == 2u) ? st.pGemvB2Head : ((T == 3u || T == 4u) ? st.pGemvB4Head : st.pGemvBHead);
+  return (T == 2u) ? st.pGemvB2 : ((T == 3u || T == 4u) ? st.pGemvB4 : st.pGemvB);
+}
+
 void rec_batch_quant(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
                      uint32_t T, bool isHead = false) {
-  (void)isHead;
   if (w.isSq4) {
     const uint32_t aStr = sq_stride_b(w.K);
     SqQuantPush qp{inAddr, w.suh.address, 0ull, 0ull, 0ull, 0ull, st.bARec.address,
@@ -561,13 +639,14 @@ void rec_batch_quant(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAdd
     g.dispatch(st.pSqQuant.at(w.K), qp, T, 1u, 1u);
     return;
   }
-  const uint32_t aStr = rec_stride_b(w.K, false);
+  const bool res = isHead ? true : st.bodyRes;
+  const uint32_t aStr = rec_stride_b(w.K, res);
   NcQuantPush qp{inAddr, w.suh.address, st.bARec.address, w.K, w.K, aStr, 0u};
-  g.dispatch(st.pQuantPf0, qp, T, 1u, 1u);
+  g.dispatch(isHead ? st.pQuantHead : st.pQuantBody, qp, T, 1u, 1u);
 }
 
 void rec_batch_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t outAddr,
-                    uint32_t outStride, uint32_t outColOff, uint32_t T) {
+                    uint32_t outStride, uint32_t outColOff, uint32_t T, bool isHead = false) {
   if (w.isSq4) {
     const uint32_t aStr = sq_stride_b(w.K);
     SqGemvBPush gp{w.trellis.address, st.bARec.address, w.svh.address,
@@ -576,19 +655,22 @@ void rec_batch_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t outAdd
     g.dispatch(st.pSqGemvB, gp, (w.N + 3u) / 4u, 1u, 1u);
     return;
   }
-  const uint32_t aStr = rec_stride_b(w.K, false);
+  const bool res = isHead ? true : st.bodyRes;
+  const uint32_t aStr = rec_stride_b(w.K, res);
   Exl3GemvBPush gp{w.trellis.address, st.bARec.address, w.svh.address, outAddr,
                    w.K, w.N, aStr, outStride, outColOff, T};
-  auto &pm = (T == 2u) ? st.pGemvB2 : ((T == 3u || T == 4u) ? st.pGemvB4 : st.pGemvB);
-  g.dispatch(pm.at(w.bits), gp, w.N / 128u, 1u, 1u);
+  auto &pm = nc_batch_gemv_map(st, T, isHead);
+  auto pit = pm.find(w.bits);
+  if (pit == pm.end())
+    throw sq::Error("nemochonk unsupported EXL3 bits: " + std::to_string(w.bits));
+  g.dispatch(pit->second, gp, w.N / 128u, 1u, 1u);
 }
 
 void rec_batch_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
                    uint64_t outAddr, uint32_t outStride, uint32_t outColOff, uint32_t T, bool isHead = false) {
-  (void)isHead;
   rec_batch_quant(g, st, w, inAddr, T, isHead);
   g.barrier();
-  rec_batch_gemv(g, st, w, outAddr, outStride, outColOff, T);
+  rec_batch_gemv(g, st, w, outAddr, outStride, outColOff, T, isHead);
   g.barrier();
 }
 
@@ -605,7 +687,7 @@ void rec_batch_relu2_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t i
 void rec_batch_quant_to(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
                         uint32_t T, uint64_t outAddr, uint32_t outStrideB) {
   NcQuantPush qp{inAddr, w.suh.address, outAddr, w.K, w.K, outStrideB, 0u};
-  g.dispatch(st.pQuantPf0, qp, T, 1u, 1u);
+  g.dispatch(st.pQuantBody, qp, T, 1u, 1u);
 }
 
 // Batched EXL3 gemv reading from an explicit activation-record region (row stride aStrideB bytes).
@@ -614,8 +696,11 @@ void rec_batch_gemv_at(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t aRe
                        uint32_t T) {
   Exl3GemvBPush gp{w.trellis.address, aRecAddr, w.svh.address, outAddr,
                    w.K, w.N, aStrideB, outStride, outColOff, T};
-  auto &pm = (T == 2u) ? st.pGemvB2 : ((T == 3u || T == 4u) ? st.pGemvB4 : st.pGemvB);
-  g.dispatch(pm.at(w.bits), gp, w.N / 128u, 1u, 1u);
+  auto &pm = nc_batch_gemv_map(st, T, false);
+  auto pit = pm.find(w.bits);
+  if (pit == pm.end())
+    throw sq::Error("nemochonk unsupported EXL3 bits: " + std::to_string(w.bits));
+  g.dispatch(pit->second, gp, w.N / 128u, 1u, 1u);
 }
 
 void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &pos,
@@ -1000,6 +1085,360 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
     }
   }
   pos += T;
+}
+
+// Per-token slot context for run_nc_batch_slots (batched decode across slots).
+struct NcSlotTok {
+  uint32_t slot = 0;
+  NcSlotBufs *extra = nullptr; // nullptr = slot 0 (live buffers in NcState/NcLayerBuf/NcMtpBuf)
+  uint32_t pos = 0;            // absolute position of this token in its slot
+  bool lastInSlot = false;     // last token processed for this slot in the batch (MTP lastHid)
+};
+
+// Batched shared-weight forward pass across tokens belonging to different slots
+// (mirrors run_nc_batch; only stateful per-slot ops are dispatched per token).
+void run_nc_batch_slots(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st,
+                        const std::vector<uint32_t> &tokens,
+                        const std::vector<NcSlotTok> &tokInfo,
+                        const std::vector<uint32_t> &logitRow,
+                        std::vector<std::vector<float>> *outLogits) {
+  const auto &c = ck.config();
+  const uint32_t T = uint32_t(tokens.size());
+  const uint32_t H = c.hidden, S = c.wideStreams;
+  const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
+  const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
+  const uint32_t dV = c.gdpHeads * c.gdpHouseholder * c.gdpVDim;
+  const uint32_t dO = c.gdpHeads * c.gdpVDim;
+  const uint32_t dTot = dQ + dK + dV;
+  const uint32_t dsaQ = c.heads * c.headDim;
+  const uint32_t dsaKv = c.kvHeads * c.headDim;
+  const bool biasInScore = (c.routerBiasSpace == "score");
+
+  std::vector<float> embBuf(size_t(T) * H);
+  for (uint32_t t = 0; t < T; ++t) {
+    if (!ck.embed_exl3(tokens[t], embBuf.data() + size_t(t) * H))
+      throw sq::Error("nemochonk batch embed_exl3 failed");
+  }
+  g.upload(st.bEmb, 0, embBuf.data(), size_t(T) * H * 4ull);
+
+  g.begin();
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t s = 0; s < S; ++s)
+      g.copy(st.bEmb, uint64_t(t) * H * 4ull, st.bStr, (uint64_t(t) * S + s) * H * 4ull, uint64_t(H) * 4ull);
+  g.barrier();
+
+  for (uint32_t L = 0; L < c.layers; ++L) {
+    auto &lb = st.layers[L];
+    const bool dualSc = c.isMoe[L] && (H & 3u) == 0u && H <= 4096u && S <= 3u;
+    if (c.isMoe[L] && !dualSc) g.copy(st.bStr, 0, st.bStrPre, 0, uint64_t(T) * S * H * 4ull);
+    if (dualSc) {
+      WrReadDualPush rdp{st.bStr.address, lb.attnWrRead.address, lb.attnNorm.address, st.bX.address,
+                         lb.scWrRead.address, lb.scPreNorm.address, st.bXSc.address,
+                         H, S, 1u, 0u, c.eps, 0.0f};
+      g.dispatch(st.pWrReadDual, rdp, T, 1u, 1u);
+    } else {
+      WrReadPush rp{st.bStr.address, lb.attnWrRead.address, lb.attnNorm.address, st.bX.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, rp, T, 1u, 1u);
+    }
+    g.barrier();
+
+    if (c.isGdp[L]) {
+      const bool shareG = lb.gdpQExl.isSq4 && lb.gdpKExl.isSq4 && lb.gdpVExl.isSq4 && lb.gdpOGateExl.isSq4;
+      if (shareG) {
+        rec_batch_quant(g, st, lb.gdpQExl, st.bX.address, T);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.gdpDecay, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull, H, c.gdpHeads);
+          rec_f16_mv(g, st, lb.gdpBeta, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull, H, c.gdpHeads * c.gdpHouseholder);
+        }
+        g.barrier();
+        rec_batch_gemv(g, st, lb.gdpQExl, st.bQkv.address, dTot, 0u, T);
+        rec_batch_gemv(g, st, lb.gdpKExl, st.bQkv.address, dTot, dQ, T);
+        rec_batch_gemv(g, st, lb.gdpVExl, st.bQkv.address, dTot, dQ + dK, T);
+        rec_batch_gemv(g, st, lb.gdpOGateExl, st.bZIn.address, dO, 0u, T);
+        g.barrier();
+      } else if (!lb.gdpQExl.isSq4 && !lb.gdpKExl.isSq4 && !lb.gdpVExl.isSq4 && !lb.gdpOGateExl.isSq4) {
+        const uint32_t sStride = st.aRecSlotStride;
+        const uint64_t baseSl = st.bARec.address;
+        const uint64_t slStep = uint64_t(NcState::BMAX) * uint64_t(sStride);
+        rec_batch_quant_to(g, st, lb.gdpQExl, st.bX.address, T, baseSl + 0ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.gdpKExl, st.bX.address, T, baseSl + 1ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.gdpVExl, st.bX.address, T, baseSl + 2ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.gdpOGateExl, st.bX.address, T, baseSl + 3ull * slStep, sStride);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.gdpDecay, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull, H, c.gdpHeads);
+          rec_f16_mv(g, st, lb.gdpBeta, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull, H, c.gdpHeads * c.gdpHouseholder);
+        }
+        g.barrier();
+        rec_batch_gemv_at(g, st, lb.gdpQExl, baseSl + 0ull * slStep, sStride, st.bQkv.address, dTot, 0u, T);
+        rec_batch_gemv_at(g, st, lb.gdpKExl, baseSl + 1ull * slStep, sStride, st.bQkv.address, dTot, dQ, T);
+        rec_batch_gemv_at(g, st, lb.gdpVExl, baseSl + 2ull * slStep, sStride, st.bQkv.address, dTot, dQ + dK, T);
+        rec_batch_gemv_at(g, st, lb.gdpOGateExl, baseSl + 3ull * slStep, sStride, st.bZIn.address, dO, 0u, T);
+        g.barrier();
+      } else {
+        rec_batch_lin(g, st, lb.gdpQExl, st.bX.address, st.bQkv.address, dTot, 0u, T);
+        rec_batch_lin(g, st, lb.gdpKExl, st.bX.address, st.bQkv.address, dTot, dQ, T);
+        rec_batch_lin(g, st, lb.gdpVExl, st.bX.address, st.bQkv.address, dTot, dQ + dK, T);
+        rec_batch_lin(g, st, lb.gdpOGateExl, st.bX.address, st.bZIn.address, dO, 0u, T);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.gdpDecay, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull, H, c.gdpHeads);
+          rec_f16_mv(g, st, lb.gdpBeta, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull, H, c.gdpHeads * c.gdpHouseholder);
+        }
+        g.barrier();
+      }
+      // Stateful GDP conv + recurrence: per-token dispatch with that slot's state buffers.
+      for (uint32_t t = 0; t < T; ++t) {
+        const auto &tk = tokInfo[t];
+        const uint64_t convSt = tk.extra ? tk.extra->gdp[L].conv.address : lb.gdpConvState.address;
+        GdpConvPush cp{st.bQkv.address + uint64_t(t) * dTot * 4ull, lb.gdpConvW.address, convSt,
+                       st.bQkvC.address + uint64_t(t) * dTot * 4ull,
+                       1u, dTot, c.gdpConvKernel, 0u, 0ull, 0u, 0u};
+        g.dispatch(st.pGdpConv, cp, (dTot + 255u) / 256u, 1u, 1u);
+        if (t + 1u < T && tokInfo[t + 1u].slot == tk.slot) g.barrier();
+      }
+      g.barrier();
+      for (uint32_t t = 0; t < T; ++t) {
+        const auto &tk = tokInfo[t];
+        const uint64_t recSt = tk.extra ? tk.extra->gdp[L].rec.address : lb.gdpRecState.address;
+        GdpRecPush recp{st.bQkvC.address + uint64_t(t) * dTot * 4ull,
+                        st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull,
+                        st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull,
+                        lb.gdpALog.address, lb.gdpDtBias.address, recSt,
+                        st.bGdpO.address + uint64_t(t) * dO * 4ull,
+                        1u, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u,
+                        0ull, 0u, 0u};
+        g.dispatch(st.pGdpRec, recp, c.gdpHeads, c.gdpVDim, 1u);
+        if (t + 1u < T && tokInfo[t + 1u].slot == tk.slot) g.barrier();
+      }
+      g.barrier();
+      GdpGnPush gp{st.bGdpO.address, st.bZIn.address, lb.gdpONorm.address, st.bGdpO.address,
+                   c.gdpHeads, c.gdpVDim, c.eps, 0u};
+      g.dispatch(st.pGdpGn, gp, T, c.gdpHeads, 1u);
+      g.barrier();
+      rec_batch_lin(g, st, lb.gdpOExl, st.bGdpO.address, st.bU.address, H, 0u, T);
+    } else {
+      const bool shareD = lb.dsaQExl.isSq4 && lb.dsaKExl.isSq4 && lb.dsaVExl.isSq4;
+      if (shareD) {
+        rec_batch_quant(g, st, lb.dsaQExl, st.bX.address, T);
+        g.barrier();
+        rec_batch_gemv(g, st, lb.dsaQExl, st.bDsaQ.address, dsaQ, 0u, T);
+        rec_batch_gemv(g, st, lb.dsaKExl, st.bDsaK.address, dsaKv, 0u, T);
+        rec_batch_gemv(g, st, lb.dsaVExl, st.bDsaV.address, dsaKv, 0u, T);
+        g.barrier();
+      } else {
+        rec_batch_lin(g, st, lb.dsaQExl, st.bX.address, st.bDsaQ.address, dsaQ, 0u, T);
+        rec_batch_lin(g, st, lb.dsaKExl, st.bX.address, st.bDsaK.address, dsaKv, 0u, T);
+        rec_batch_lin(g, st, lb.dsaVExl, st.bX.address, st.bDsaV.address, dsaKv, 0u, T);
+      }
+      for (uint32_t t = 0; t < T; ++t) {
+        const auto &tk = tokInfo[t];
+        const uint32_t tp = tk.pos;
+        const uint64_t xT = st.bX.address + uint64_t(t) * H * 4ull;
+        const uint64_t qT = st.bDsaQ.address + uint64_t(t) * dsaQ * 4ull;
+        const uint64_t kT = st.bDsaK.address + uint64_t(t) * dsaKv * 4ull;
+        const uint64_t vT = st.bDsaV.address + uint64_t(t) * dsaKv * 4ull;
+        const uint64_t oT = st.bDsaO.address + uint64_t(t) * dsaQ * 4ull;
+        vk::Buffer &kC = tk.extra ? tk.extra->dsa[L].k : lb.dsaKCache;
+        vk::Buffer &vC = tk.extra ? tk.extra->dsa[L].v : lb.dsaVCache;
+        vk::Buffer &idxC = tk.extra ? tk.extra->dsa[L].idxK : lb.dsaIdxKCache;
+        rec_f16_mv(g, st, lb.dsaIdxWk, xT, st.dsaIdxK.address, H, c.dsaDim);
+        g.barrier();
+        if (st.kvQ4) {
+          DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                        st.dsaIdxK.address, c.dsaDim, c.dsaEps};
+          g.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
+          g.barrier();
+          DsaKvWrQ4Push kwp{kT, vT, st.dsaIdxK.address, kC.address, vC.address, idxC.address,
+                            tp, c.headDim, c.dsaDim, 0u};
+          g.dispatch(st.pDsaKvWrQ4, kwp, 1u, 1u, 1u);
+          g.barrier();
+        } else {
+          g.copy(st.bDsaK, uint64_t(t) * dsaKv * 4ull, kC, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+          g.copy(st.bDsaV, uint64_t(t) * dsaKv * 4ull, vC, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+          DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                        idxC.address + uint64_t(tp) * c.dsaDim * 4ull, c.dsaDim, c.dsaEps};
+          g.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
+          g.barrier();
+        }
+        const uint32_t kvLen = tp + 1u;
+        const uint32_t useSparse = (kvLen > c.dsaTopK) ? 1u : 0u;
+        if (useSparse) {
+          DsaLnPush qnp{xT, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, st.dsaIdxX.address, H, c.dsaEps};
+          g.dispatch(st.pDsaLn, qnp, 1u, 1u, 1u);
+          g.barrier();
+          rec_f16_mv(g, st, lb.dsaIdxWq, st.dsaIdxX.address, st.dsaIdxQ.address, H, c.dsaHeads * c.dsaDim);
+          rec_f16_mv(g, st, lb.dsaIdxWp, xT, st.dsaIdxW.address, H, c.dsaHeads);
+          g.barrier();
+          DsaScorePush sp{st.dsaIdxQ.address, idxC.address, st.dsaIdxW.address, st.dsaScores.address,
+                          tp, kvLen, c.dsaHeads, c.dsaDim, kvLen, 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim))};
+          g.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
+          g.barrier();
+          DsaTopkPush tp2{st.dsaScores.address, st.dsaSel.address, tp, c.dsaTopK, kvLen, 0u};
+          g.dispatch(st.pDsaTopk, tp2, 1u, 1u, 1u);
+          g.barrier();
+        }
+        DsaAttnPush ap{qT, kC.address, vC.address, st.dsaSel.address,
+                       oT, c.heads, c.headDim, tp, c.dsaTopK, useSparse, 1.0f / std::sqrt(float(c.headDim)), 0u};
+        g.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+        g.barrier();
+      }
+      rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
+    }
+
+    WrWritePush wp{st.bStr.address, st.bU.address, lb.attnWrWrite.address, lb.attnWrRet.address,
+                   st.bStrMid.address, T, S, H, c.wideMaxForget};
+    g.dispatch(st.pWrWrite, wp, (T * S * H + 255u) / 256u, 1u, 1u);
+    g.barrier();
+    if (!c.isDenseFfn[L] && !c.isMoe[L]) {
+      g.copy(st.bStrMid, 0, st.bStr, 0, uint64_t(T) * S * H * 4ull);
+      g.barrier();
+      continue;
+    }
+
+    WrReadPush frp{st.bStrMid.address, lb.ffnWrRead.address, lb.ffnNorm.address, st.bX.address, H, S, 1u, c.eps};
+    g.dispatch(st.pWrRead, frp, T, 1u, 1u);
+    g.barrier();
+    if (c.isDenseFfn[L]) {
+      rec_batch_lin(g, st, lb.denseW1, st.bX.address, st.bDenseH.address, c.sharedFf, 0u, T);
+      rec_batch_relu2_lin(g, st, lb.denseW2, st.bDenseH.address, st.bU.address, H, T, c.relu2Clamp);
+    } else if (!lb.sharedW1.isSq4 && !lb.sharedW2.isSq4 && !lb.moeDown.isSq4 && !lb.moeUp.isSq4) {
+      const uint32_t sStride = st.aRecSlotStride;
+      const uint64_t baseSl = st.bARec.address;
+      const uint64_t slStep = uint64_t(NcState::BMAX) * uint64_t(sStride);
+      const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
+      const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
+      const uint32_t nSlots = T * c.topK;
+      if (!dualSc) {
+        WrReadPush srp{st.bStrPre.address, lb.scWrRead.address, lb.scPreNorm.address, st.bXSc.address, H, S, 1u, c.eps};
+        g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+        g.barrier();
+      }
+      rec_batch_quant_to(g, st, lb.sharedW1, st.bX.address, T, baseSl + 0ull * slStep, sStride);
+      rec_batch_quant_to(g, st, lb.moeDown, st.bXSc.address, T, baseSl + 1ull * slStep, sStride);
+      g.barrier();
+      rec_batch_gemv_at(g, st, lb.sharedW1, baseSl + 0ull * slStep, sStride, st.bDenseH.address, c.expertFf, 0u, T);
+      rec_batch_gemv_at(g, st, lb.moeDown, baseSl + 1ull * slStep, sStride, st.bMoeLatIn.address, c.expertLatent, 0u, T);
+      RouterLogitsPush rlpAll{st.bXSc.address, lb.moeGate.address, st.moeLogits.address, H, c.experts};
+      g.dispatch(st.pRouterLg, rlpAll, c.experts, T, 1u);
+      g.barrier();
+      Relu2Push r2{st.bDenseH.address, st.bDenseH.address, T * c.expertFf, c.relu2Clamp};
+      g.dispatch(st.pRelu2, r2, (T * c.expertFf + 255u) / 256u, 1u, 1u);
+      RouterTopkPush rtpB{st.moeLogits.address, lb.moeBias.address, st.bMoeIdx.address, st.bMoeW.address,
+                          c.experts, c.topK, biasInScore ? 1u : 0u, c.routeScale};
+      g.dispatch(st.pRouterTk, rtpB, T, 1u, 1u);
+      g.barrier();
+      rec_batch_quant_to(g, st, lb.sharedW2, st.bDenseH.address, T, baseSl + 2ull * slStep, sStride);
+      MoeIndQuantPush q1p{st.bMoeLatIn.address, lb.moeDescW1.address, st.bMoeIdx.address, st.bMoeARec.address,
+                          c.expertLatent, c.expertLatent, aStrW1, 0u, c.relu2Clamp, c.topK};
+      g.dispatch(st.pMoeIndQ0, q1p, nSlots, 1u, 1u);
+      g.barrier();
+      rec_batch_gemv_at(g, st, lb.sharedW2, baseSl + 2ull * slStep, sStride, st.bUSh.address, H, 0u, T);
+      MoeIndGemvPush g1p{lb.moeDescW1.address, st.bMoeARec.address, st.bMoeExpH.address, st.bMoeIdx.address,
+                         c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
+      for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, nSlots, 1u);
+      g.barrier();
+      MoeIndQuantPush q2p{st.bMoeExpH.address, lb.moeDescW2.address, st.bMoeIdx.address, st.bMoeARec.address,
+                          c.expertFf, c.expertFf, aStrW2, 0u, c.relu2Clamp, 0u};
+      g.dispatch(st.pMoeIndQ1, q2p, nSlots, 1u, 1u);
+      g.barrier();
+      MoeIndGemvPush g2p{lb.moeDescW2.address, st.bMoeARec.address, st.bMoeExpOut.address, st.bMoeIdx.address,
+                         c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
+      for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, nSlots, 1u);
+      g.barrier();
+      MoeAccumPush acp{st.bMoeExpOut.address, st.bMoeW.address, lb.moeLatNorm.address,
+                       st.bMoeLatOut.address, c.expertLatent, c.topK, 1u, c.eps};
+      g.dispatch(st.pMoeAccum, acp, T, 1u, 1u);
+      g.barrier();
+      rec_batch_quant_to(g, st, lb.moeUp, st.bMoeLatOut.address, T, baseSl + 3ull * slStep, sStride);
+      g.barrier();
+      rec_batch_gemv_at(g, st, lb.moeUp, baseSl + 3ull * slStep, sStride, st.bURt.address, H, 0u, T);
+      g.barrier();
+      VecAddPush va{st.bURt.address, st.bUSh.address, st.bU.address, T * H, 0u};
+      g.dispatch(st.pVecAdd, va, (T * H + 255u) / 256u, 1u, 1u);
+      g.barrier();
+    } else {
+      rec_batch_lin(g, st, lb.sharedW1, st.bX.address, st.bDenseH.address, c.expertFf, 0u, T);
+      rec_batch_relu2_lin(g, st, lb.sharedW2, st.bDenseH.address, st.bUSh.address, H, T, c.relu2Clamp);
+      WrReadPush srp{st.bStrPre.address, lb.scWrRead.address, lb.scPreNorm.address, st.bXSc.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+      g.barrier();
+      rec_batch_lin(g, st, lb.moeDown, st.bXSc.address, st.bMoeLatIn.address, c.expertLatent, 0u, T);
+      const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
+      const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
+      RouterLogitsPush rlpAll{st.bXSc.address, lb.moeGate.address, st.moeLogits.address, H, c.experts};
+      g.dispatch(st.pRouterLg, rlpAll, c.experts, T, 1u);
+      g.barrier();
+      for (uint32_t t = 0; t < T; ++t) {
+        const uint64_t mlInT = st.bMoeLatIn.address + uint64_t(t) * c.expertLatent * 4ull;
+        const uint64_t mlOutT = st.bMoeLatOut.address + uint64_t(t) * c.expertLatent * 4ull;
+        RouterTopkPush rtp{st.moeLogits.address + uint64_t(t) * c.experts * 4ull,
+                           lb.moeBias.address, st.moeIdx.address, st.moeW.address,
+                           c.experts, c.topK, biasInScore ? 1u : 0u, c.routeScale};
+        g.dispatch(st.pRouterTk, rtp, 1u, 1u, 1u);
+        g.barrier();
+        MoeIndQuantPush q1p{mlInT, lb.moeDescW1.address, st.moeIdx.address, st.moeARec.address,
+                            c.expertLatent, c.expertLatent, aStrW1, 1u, c.relu2Clamp, 0u};
+        g.dispatch(st.pMoeIndQ0, q1p, c.topK, 1u, 1u);
+        g.barrier();
+        MoeIndGemvPush g1p{lb.moeDescW1.address, st.moeARec.address, st.moeExpH.address, st.moeIdx.address,
+                           c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
+        for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, c.topK, 1u);
+        g.barrier();
+        MoeIndQuantPush q2p{st.moeExpH.address, lb.moeDescW2.address, st.moeIdx.address, st.moeARec.address,
+                            c.expertFf, c.expertFf, aStrW2, 0u, c.relu2Clamp, 0u};
+        g.dispatch(st.pMoeIndQ1, q2p, c.topK, 1u, 1u);
+        g.barrier();
+        MoeIndGemvPush g2p{lb.moeDescW2.address, st.moeARec.address, st.moeExpOut.address, st.moeIdx.address,
+                           c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
+        for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, c.topK, 1u);
+        g.barrier();
+        MoeAccumPush acp{st.bMoeExpOut.address, st.moeW.address, lb.moeLatNorm.address,
+                         mlOutT, c.expertLatent, c.topK, 1u, c.eps};
+        g.dispatch(st.pMoeAccum, acp, 1u, 1u, 1u);
+        g.barrier();
+      }
+      rec_batch_lin(g, st, lb.moeUp, st.bMoeLatOut.address, st.bURt.address, H, 0u, T);
+      VecAddPush va{st.bURt.address, st.bUSh.address, st.bU.address, T * H, 0u};
+      g.dispatch(st.pVecAdd, va, (T * H + 255u) / 256u, 1u, 1u);
+      g.barrier();
+    }
+
+    WrWritePush fwp{st.bStrMid.address, st.bU.address, lb.ffnWrWrite.address, lb.ffnWrRet.address,
+                    st.bStr.address, T, S, H, c.wideMaxForget};
+    g.dispatch(st.pWrWrite, fwp, (T * S * H + 255u) / 256u, 1u, 1u);
+    g.barrier();
+  }
+
+  WrReadPush outRp{st.bStr.address, st.wrReadout.address, st.finalNorm.address, st.bX.address, H, S, 1u, c.eps};
+  g.dispatch(st.pWrRead, outRp, T, 1u, 1u);
+  g.barrier();
+  if (st.mtp.loaded) {
+    for (uint32_t t = 0; t < T; ++t) {
+      if (!tokInfo[t].lastInSlot) continue;
+      vk::Buffer &lh = tokInfo[t].extra ? tokInfo[t].extra->mtpLastHid : st.mtp.lastHid;
+      g.copy(st.bX, uint64_t(t) * H * 4ull, lh, 0, uint64_t(H) * 4ull);
+    }
+  }
+  const bool anyLg = outLogits && !logitRow.empty();
+  if (anyLg) {
+    rec_batch_lin(g, st, st.lmHead, st.bX.address, st.bLogits.address, c.vocab, 0u, T, true);
+  }
+  g.submit_wait();
+
+  if (anyLg) {
+    outLogits->resize(logitRow.size());
+    for (size_t i = 0; i < logitRow.size(); ++i) {
+      uint32_t row = logitRow[i];
+      if (row == UINT32_MAX) { (*outLogits)[i].clear(); continue; }
+      (*outLogits)[i].resize(c.vocab);
+      g.download(st.bLogits, uint64_t(row) * c.vocab * 4ull, (*outLogits)[i].data(), uint64_t(c.vocab) * 4ull);
+    }
+  }
 }
 
 void ensure_pf_buf(vk::Gpu &g, const sq::Config &c, NcState &st, uint32_t maxT, uint32_t cap) {
@@ -1586,13 +2025,17 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pSqQuant[k] = mk("quant", sizeof(SqQuantPush), {k / 16u, 0u, 0u});
   st.pSqGemv = mk("gemv_sq", sizeof(SqGemvPush), {4u, 32u, 0u});
   st.pSqGemvB = mk("gemv_sq_b", sizeof(SqGemvBPush), {4u, 32u, NcState::BMAX});
-  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u})
-    st.pGemvB[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u});
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    st.pGemvB4[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u});
+    st.pGemvB[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u, resBody});
+    st.pGemvBHead[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u, 1u});
   }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    st.pGemvB2[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u});
+    st.pGemvB4[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u, resBody});
+    st.pGemvB4Head[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u, 1u});
+  }
+  for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
+    st.pGemvB2[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, resBody});
+    st.pGemvB2Head[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 1u});
   }
   st.pQuantPf0 = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 0u});
   st.pQuantPfRelu2 = mk("nc_exl3_quant_relu2", sizeof(QuantRelu2Push), {0u});
@@ -1637,7 +2080,16 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   const uint32_t dTot = dQ + dK + dV;
   const uint32_t dsaQ = c.heads * c.headDim;
   const uint32_t dsaKv = c.kvHeads * c.headDim;
-  const uint32_t cap = opt_.capacity;
+  if (opt_.numSlots < 1 || opt_.numSlots > Model::MaxMultiSlots)
+    throw sq::Error("nemochonk unsupported numSlots " + std::to_string(opt_.numSlots));
+  if (opt_.numSlots > 1) {
+    if (opt_.capacity == 0 || (opt_.capacity % Model::KvPageSize) != 0 || (opt_.capacity % opt_.numSlots) != 0)
+      throw sq::Error("nemochonk multi-slot capacity must be a non-zero multiple of numSlots and kv page size");
+    st.slotCap = opt_.capacity / opt_.numSlots;
+  } else {
+    st.slotCap = opt_.capacity;
+  }
+  const uint32_t cap = st.slotCap;
   const uint64_t kvRowBytes = st.kvQ4 ? uint64_t((c.headDim >> 1u) + (c.headDim >> 5u) * 2u) : uint64_t(dsaKv) * 4ull;
   const uint64_t idxRowBytes = st.kvQ4 ? uint64_t(c.dsaDim) * 2ull : uint64_t(c.dsaDim) * 4ull;
 
@@ -1857,6 +2309,44 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     mtpEnabled_ = true;
   }
 
+  // Per-slot mutable buffers for slots 1..numSlots-1 (slot 0 uses the live buffers above).
+  st.extraSlots.clear();
+  if (opt_.numSlots > 1) st.extraSlots.resize(opt_.numSlots - 1u);
+  for (uint32_t s = 1; s < opt_.numSlots; ++s) {
+    auto &sb = st.extraSlots[s - 1u];
+    sb.dsa.resize(c.layers);
+    sb.gdp.resize(c.layers);
+    for (uint32_t L = 0; L < c.layers; ++L) {
+      auto &lb = st.layers[L];
+      if (c.isDsa[L]) {
+        sb.dsa[L].k = gpu_.alloc(lb.dsaKCache.size, "nc_slot_dsa_k");
+        sb.dsa[L].v = gpu_.alloc(lb.dsaVCache.size, "nc_slot_dsa_v");
+        sb.dsa[L].idxK = gpu_.alloc(lb.dsaIdxKCache.size, "nc_slot_dsa_ik");
+      } else {
+        auto &q = sb.gdp[L];
+        q.conv = gpu_.alloc(lb.gdpConvState.size, "nc_slot_gdp_c");
+        q.rec = gpu_.alloc(lb.gdpRecState.size, "nc_slot_gdp_r");
+        q.snapConv = gpu_.alloc(lb.snapConv.size, "nc_slot_gdp_sc");
+        q.snapRec = gpu_.alloc(lb.snapRec.size, "nc_slot_gdp_sr");
+        q.snapConvMid = gpu_.alloc(lb.snapConvMid.size, "nc_slot_gdp_scm");
+        q.snapRecMid = gpu_.alloc(lb.snapRecMid.size, "nc_slot_gdp_srm");
+        gpu_.fill_zero(q.conv);
+        gpu_.fill_zero(q.rec);
+      }
+    }
+    if (st.mtp.loaded) {
+      sb.mtpK = gpu_.alloc(st.mtp.kCache.size, "nc_slot_mtp_k");
+      sb.mtpV = gpu_.alloc(st.mtp.vCache.size, "nc_slot_mtp_v");
+      sb.mtpIdxK = gpu_.alloc(st.mtp.idxKCache.size, "nc_slot_mtp_ik");
+      sb.mtpLastHid = gpu_.alloc(st.mtp.lastHid.size, "nc_slot_mtp_lh");
+      gpu_.fill_zero(sb.mtpLastHid);
+    }
+  }
+  if (opt_.numSlots > 1) {
+    kvTotalPages_ = opt_.capacity / KvPageSize;
+    kvFreePages_.resize(kvTotalPages_);
+  }
+
   st.emb = gpu_.alloc_host(uint64_t(H) * 4ull, "nc_emb");
   st.streams = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams");
   st.streamsPre = gpu_.alloc(uint64_t(S) * H * 4ull, "nc_streams_pre");
@@ -1936,8 +2426,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.ready = true;
   g_ncStates[this] = std::move(stPtr);
   pos_ = 0;
-  std::fprintf(stderr, "nemochonk: initialized %u layers (cap=%u, kv=%s, body_res=%d, mtp=%d, gtt=%.2f GiB, embed=file-backed, zero-sync MoE)\n",
-               c.layers, cap, st.kvQ4 ? "q4_0" : "fp32", int(st.bodyRes), int(st.mtp.loaded),
+  std::fprintf(stderr, "nemochonk: initialized %u layers (cap=%u/slot, slots=%u, total=%u, kv=%s, body_res=%d, mtp=%d, gtt=%.2f GiB, embed=file-backed, zero-sync MoE)\n",
+               c.layers, cap, opt_.numSlots, opt_.capacity, st.kvQ4 ? "q4_0" : "fp32", int(st.bodyRes), int(st.mtp.loaded),
                double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -2094,13 +2584,14 @@ void Model::nemochonk_reset() {
   st.hasSnap = false;
   st.hasMidSnap = false;
   pos_ = 0;
+  lastLogits_.clear();
 }
 
 std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
   (void)stopAfter;
   const auto &c = ck_.config();
-  if (pos_ >= opt_.capacity) throw sq::Error("nemochonk context capacity exhausted");
   NcState &st = nc_state(this);
+  if (pos_ >= st.slotCap) throw sq::Error("nemochonk context capacity exhausted");
   const uint32_t H = c.hidden, S = c.wideStreams;
   const uint32_t dQ = c.gdpHeads * c.gdpQkDim;
   const uint32_t dK = c.gdpHeads * c.gdpHouseholder * c.gdpQkDim;
@@ -2345,17 +2836,17 @@ void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
       if (v >= 16 && v <= 8192) maxChunk = uint32_t(v);
     }
     maxChunk = std::min<uint32_t>(maxChunk, uint32_t(ids.size()));
-    ensure_pf_buf(gpu_, ck_.config(), st, maxChunk, opt_.capacity);
+    ensure_pf_buf(gpu_, ck_.config(), st, maxChunk, st.slotCap);
     size_t i = 0;
     while (i < ids.size()) {
       uint32_t n = uint32_t(std::min<size_t>(maxChunk, ids.size() - i));
       bool last = (i + n == ids.size());
       if (last) {
         std::vector<float> lg;
-        run_nc_prefill_chunk(gpu_, ck_, st, pos_, opt_.capacity, ids.data() + i, n, &lg);
+        run_nc_prefill_chunk(gpu_, ck_, st, pos_, st.slotCap, ids.data() + i, n, &lg);
         lastLogits_ = std::move(lg);
       } else {
-        run_nc_prefill_chunk(gpu_, ck_, st, pos_, opt_.capacity, ids.data() + i, n, nullptr);
+        run_nc_prefill_chunk(gpu_, ck_, st, pos_, st.slotCap, ids.data() + i, n, nullptr);
       }
       i += n;
     }
@@ -2452,13 +2943,13 @@ void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_
   st.hasMidSnap = false;
 }
 
-std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos) {
+std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos, bool forceFull) {
   NcState &st = nc_state(this);
   if (!st.mtp.loaded) throw sq::Error("nemochonk_mtp_draft requires MTP enabled");
   const auto &c = ck_.config();
   const uint32_t H = c.hidden, dsaKv = c.kvHeads * c.headDim;
   auto &m = st.mtp;
-  if (mtpPos >= opt_.capacity) throw sq::Error("nemochonk MTP capacity exhausted");
+  if (mtpPos >= st.slotCap) throw sq::Error("nemochonk MTP capacity exhausted");
 
   std::vector<float> embRow(H);
   if (!ck_.embed_exl3(token, embRow.data())) throw sq::Error("nemochonk embed_exl3 failed");
@@ -2578,7 +3069,7 @@ std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos) {
 
   rec_rms_single(gpu_, st, m.x.address, m.norm, m.xNorm.address, H, c.eps);
   gpu_.barrier();
-  if (m.mtpHeadCore.buffer != VK_NULL_HANDLE && !m.mtpVocabIds.empty()) {
+  if (!forceFull && m.mtpHeadCore.buffer != VK_NULL_HANDLE && !m.mtpVocabIds.empty()) {
     const uint32_t outRows = uint32_t(m.mtpVocabIds.size());
     const uint32_t aStr = sq_stride_b(H);
     SqQuantPush qp{m.xNorm.address, 0ull, 0ull, 0ull, 0ull, 0ull, st.aRec.address,
@@ -2602,6 +3093,240 @@ std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos) {
   std::vector<float> logits(c.vocab);
   gpu_.download(st.logits, 0, logits.data(), uint64_t(c.vocab) * 4ull);
   return logits;
+}
+
+// ---- Multi-slot (2 concurrent conversations) support ----
+
+const std::vector<uint32_t> &Model::nemochonk_mtp_shortlist() const {
+  return nc_state(this).mtp.mtpVocabIds;
+}
+
+uint32_t Model::nemochonk_slot_pos(uint32_t slot) const {
+  if (opt_.numSlots <= 1) {
+    if (slot != 0) throw sq::Error("invalid slot index");
+    return pos_;
+  }
+  if (slot >= opt_.numSlots) throw sq::Error("invalid slot index");
+  if (slot == 0) return pos_;
+  NcState &st = nc_state(this);
+  return st.extraSlots[slot - 1u].pos;
+}
+
+uint32_t Model::nemochonk_slot_pages_used(uint32_t slot) const {
+  const uint32_t p = nemochonk_slot_pos(slot);
+  return (p + KvPageSize - 1u) / KvPageSize;
+}
+
+void Model::nemochonk_update_pages() {
+  if (opt_.numSlots <= 1) return;
+  NcState &st = nc_state(this);
+  auto pg = [](uint32_t p) { return (p + KvPageSize - 1u) / KvPageSize; };
+  uint64_t used = pg(pos_);
+  for (const auto &sb : st.extraSlots) used += pg(sb.pos);
+  if (used > kvTotalPages_) used = kvTotalPages_;
+  kvFreePages_.resize(size_t(kvTotalPages_ - used));
+}
+
+void Model::nemochonk_multi_slot_reset(uint32_t slot) {
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_reset requires --num-slots >= 2");
+  if (slot >= opt_.numSlots) throw sq::Error("invalid slot index");
+  NcState &st = nc_state(this);
+  {
+    NcSlotSwap sw(pos_, lastLogits_, st, slot);
+    nemochonk_reset();
+  }
+  nemochonk_update_pages();
+}
+
+void Model::nemochonk_multi_slot_trim(uint32_t slot, uint32_t newPos) {
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_trim requires --num-slots >= 2");
+  if (slot >= opt_.numSlots) throw sq::Error("invalid slot index");
+  NcState &st = nc_state(this);
+  {
+    NcSlotSwap sw(pos_, lastLogits_, st, slot);
+    if (newPos > pos_) throw sq::Error("multi_slot_trim past current pos");
+    pos_ = newPos;
+    st.hasSnap = false;
+    st.hasMidSnap = false;
+  }
+  nemochonk_update_pages();
+}
+
+void Model::nemochonk_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids) {
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_prefill requires --num-slots >= 2");
+  if (slot >= opt_.numSlots) throw sq::Error("invalid slot index");
+  if (ids.empty()) return;
+  NcState &st = nc_state(this);
+  {
+    NcSlotSwap sw(pos_, lastLogits_, st, slot);
+    if (uint64_t(pos_) + ids.size() > st.slotCap)
+      throw sq::Error("nemochonk multi_slot_prefill: slot context capacity exceeded");
+    nemochonk_prefill(ids);
+  }
+  nemochonk_update_pages();
+}
+
+void Model::nemochonk_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
+                                      std::vector<std::vector<float>> &outLogits) {
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_step requires --num-slots >= 2");
+  if (reqs.empty() || reqs.size() > MaxMultiSlots)
+    throw sq::Error("multi_slot_step: bad req count");
+  NcState &st = nc_state(this);
+  uint32_t Tn = 0;
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto &r = reqs[i];
+    if (r.slot >= opt_.numSlots) throw sq::Error("multi_slot_step: invalid slot");
+    for (size_t j = 0; j < i; ++j)
+      if (reqs[j].slot == r.slot) throw sq::Error("multi_slot_step: duplicate slot in batch");
+    if (r.tokens.empty()) throw sq::Error("multi_slot_step: empty tokens");
+    if (r.pos0 != nemochonk_slot_pos(r.slot))
+      throw sq::Error("multi_slot_step: pos0 mismatch for slot " + std::to_string(r.slot));
+    if (uint64_t(r.pos0) + r.tokens.size() > st.slotCap)
+      throw sq::Error("nemochonk multi_slot_step: slot context capacity exceeded");
+    Tn += uint32_t(r.tokens.size());
+  }
+  if (Tn < 1 || Tn > NcState::BMAX)
+    throw sq::Error("multi_slot_step: total tokens " + std::to_string(Tn) + " out of range");
+  outLogits.assign(reqs.size(), {});
+
+  // Single request, single token: keep the untouched single-slot fast path.
+  if (reqs.size() == 1 && reqs[0].tokens.size() == 1) {
+    const auto &r = reqs[0];
+    std::vector<float> lg;
+    {
+      NcSlotSwap sw(pos_, lastLogits_, st, r.slot);
+      lg = nemochonk_step(r.tokens[0], r.wantLogits ? -1 : -2);
+    }
+    nemochonk_update_pages();
+    if (r.wantLogits) outLogits[0] = std::move(lg);
+    return;
+  }
+
+  if (!env_flag("ENGINE_NC_SLOT_BATCH", true)) {
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const auto &r = reqs[i];
+      std::vector<float> lg;
+      {
+        NcSlotSwap sw(pos_, lastLogits_, st, r.slot);
+        for (size_t k = 0; k < r.tokens.size(); ++k) {
+          const bool last = (k + 1u == r.tokens.size());
+          lg = nemochonk_step(r.tokens[k], (last && r.wantLogits) ? -1 : -2);
+        }
+      }
+      if (r.wantLogits) outLogits[i] = std::move(lg);
+    }
+    nemochonk_update_pages();
+    return;
+  }
+
+  std::vector<uint32_t> tokens;
+  std::vector<NcSlotTok> tokInfo;
+  std::vector<uint32_t> logitRow(reqs.size(), UINT32_MAX);
+  tokens.reserve(Tn);
+  tokInfo.reserve(Tn);
+  bool anyWant = false;
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto &r = reqs[i];
+    NcSlotBufs *extra = r.slot ? &st.extraSlots[r.slot - 1u] : nullptr;
+    for (size_t k = 0; k < r.tokens.size(); ++k) {
+      tokens.push_back(r.tokens[k]);
+      NcSlotTok tk;
+      tk.slot = r.slot;
+      tk.extra = extra;
+      tk.pos = r.pos0 + uint32_t(k);
+      tk.lastInSlot = (k + 1u == r.tokens.size());
+      tokInfo.push_back(tk);
+    }
+    if (r.wantLogits) { logitRow[i] = uint32_t(tokens.size()) - 1u; anyWant = true; }
+  }
+  std::vector<std::vector<float>> outs;
+  run_nc_batch_slots(gpu_, ck_, st, tokens, tokInfo, logitRow, anyWant ? &outs : nullptr);
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto &r = reqs[i];
+    const uint32_t newPos = r.pos0 + uint32_t(r.tokens.size());
+    if (r.slot == 0) {
+      pos_ = newPos;
+      if (r.wantLogits) lastLogits_ = outs[i];
+    } else {
+      auto &sb = st.extraSlots[r.slot - 1u];
+      sb.pos = newPos;
+      if (r.wantLogits) sb.lastLogits = outs[i];
+    }
+    if (r.wantLogits) outLogits[i] = std::move(outs[i]);
+  }
+  nemochonk_update_pages();
+}
+
+std::vector<uint32_t> Model::nemochonk_multi_slot_draft(uint32_t slot, uint32_t anchorTok,
+                                                        uint32_t K, bool *outMtpHasFirst) {
+  std::vector<uint32_t> drafts;
+  if (outMtpHasFirst) *outMtpHasFirst = false;
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_draft requires --num-slots >= 2");
+  if (slot >= opt_.numSlots) throw sq::Error("multi_slot_draft: invalid slot");
+  NcState &st = nc_state(this);
+  if (!st.mtp.loaded || K == 0) return drafts;
+  const uint32_t pos0 = nemochonk_slot_pos(slot);
+  if (pos0 == 0 || pos0 >= st.slotCap) return drafts;
+  uint32_t maxK = std::min<uint32_t>(K, st.slotCap - pos0 - 1u);
+  maxK = std::min<uint32_t>(maxK, NcState::BMAX - 1u);
+  if (maxK == 0) return drafts;
+  {
+    NcSlotSwap sw(pos_, lastLogits_, st, slot);
+    uint32_t cur = anchorTok;
+    for (uint32_t k = 0; k < maxK; ++k) {
+      std::vector<float> lg = nemochonk_mtp_draft(cur, pos0 - 1u + k, false);
+      uint32_t best = 0;
+      float bestV = lg.empty() ? -1e30f : lg[0];
+      for (uint32_t i = 1; i < lg.size(); ++i)
+        if (lg[i] > bestV) { bestV = lg[i]; best = i; }
+      drafts.push_back(best);
+      cur = best;
+    }
+  }
+  if (outMtpHasFirst && !drafts.empty()) *outMtpHasFirst = true;
+  return drafts;
+}
+
+void Model::nemochonk_multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
+                                                std::vector<std::vector<std::vector<float>>> &outLogits) {
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_verify_forward requires --num-slots >= 2");
+  if (reqs.empty() || reqs.size() > MaxMultiSlots)
+    throw sq::Error("multi_slot_verify_forward: bad req count");
+  NcState &st = nc_state(this);
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto &r = reqs[i];
+    if (r.slot >= opt_.numSlots) throw sq::Error("multi_slot_verify_forward: invalid slot");
+    for (size_t j = 0; j < i; ++j)
+      if (reqs[j].slot == r.slot) throw sq::Error("multi_slot_verify_forward: duplicate slot");
+    if (r.tokens.empty() || r.tokens.size() > NcState::BMAX)
+      throw sq::Error("multi_slot_verify_forward: bad token count");
+    if (r.pos0 != nemochonk_slot_pos(r.slot))
+      throw sq::Error("multi_slot_verify_forward: pos0 mismatch");
+    if (uint64_t(r.pos0) + r.tokens.size() > st.slotCap)
+      throw sq::Error("multi_slot_verify_forward: slot context capacity exceeded");
+  }
+  outLogits.assign(reqs.size(), {});
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto &r = reqs[i];
+    NcSlotSwap sw(pos_, lastLogits_, st, r.slot);
+    nemochonk_verify_forward(r.tokens, outLogits[i]);
+  }
+  nemochonk_update_pages();
+}
+
+void Model::nemochonk_multi_slot_verify_commit(uint32_t slot, uint32_t tokOff,
+                                               const std::vector<uint32_t> &tokens,
+                                               uint32_t keep, bool mtpHasFirst) {
+  (void)tokOff;
+  (void)mtpHasFirst;
+  if (opt_.numSlots <= 1) throw sq::Error("multi_slot_verify_commit requires --num-slots >= 2");
+  if (slot >= opt_.numSlots) throw sq::Error("multi_slot_verify_commit: invalid slot");
+  NcState &st = nc_state(this);
+  {
+    NcSlotSwap sw(pos_, lastLogits_, st, slot);
+    nemochonk_verify_commit(tokens, keep, {});
+  }
+  nemochonk_update_pages();
 }
 
 } // namespace eng

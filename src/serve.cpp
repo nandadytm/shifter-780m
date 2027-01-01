@@ -177,13 +177,13 @@ int serve_stdio(Model &m) {
         m.multi_slot_reset(sl);
         if (sl < slotSamps.size()) slotSamps[sl].seen.clear();
         reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
-               {"pages_free", m.kv_pages_free()}});
+               {"pages_total", m.kv_pages_total()}, {"pages_free", m.kv_pages_free()}});
       } else if (op == "slot_trim") {
         uint32_t sl = r.value("slot", 0u);
         uint32_t np = r.value("pos", 0u);
         m.multi_slot_trim(sl, np);
         reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
-               {"pages_free", m.kv_pages_free()}});
+               {"pages_total", m.kv_pages_total()}, {"pages_free", m.kv_pages_free()}});
       } else if (op == "slot_begin") {
         uint32_t sl = r.value("slot", 0u);
         if (sl >= slotSamps.size()) throw std::runtime_error("invalid slot");

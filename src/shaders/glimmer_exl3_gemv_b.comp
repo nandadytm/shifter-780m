@@ -10,6 +10,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint BITS = 4;      // 2, 25, 3, 35, 4, 5, 6
 layout(constant_id = 1) const uint MAX_T = 16;    // compile-time batch cap (8 or 16)
 layout(constant_id = 2) const uint OUT_FP16 = 0;
+layout(constant_id = 3) const uint RESIDUAL = 0;  // 1 = use 2-plane residual activation record
 
 layout(push_constant, scalar) uniform P {
   uint64_t trellis, a_rec, svh, out_;
@@ -22,6 +23,7 @@ const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 shared uint s_tile[8][48];
 // 4 K-tiles x MAX_T tokens x 4 m-groups of pre-packed int8 quads (1 KB for MAX_T=16!)
 shared int s_av[4][MAX_T][4];
+shared int s_av2[4][MAX_T][4];
 // Epilogue H128 exchange: MAX_T tokens x 128 floats (8 KB for MAX_T=16)
 shared float s_ep[MAX_T][128];
 
@@ -105,7 +107,8 @@ void main() {
 
   // Register accumulators (ONLY ever indexed by compile-time constants -> 100% SSA VGPRs!)
   ivec2 acc[MAX_T];
-  [[unroll]] for (uint t = 0u; t < MAX_T; ++t) acc[t] = ivec2(0);
+  ivec2 acc2[MAX_T];
+  [[unroll]] for (uint t = 0u; t < MAX_T; ++t) { acc[t] = ivec2(0); acc2[t] = ivec2(0); }
 
   uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
   uint64_t wTilePtr = p.trellis + uint64_t(nb * TILE_U32) * 4u;
@@ -126,6 +129,13 @@ void main() {
       s_av[loadSub][loadTok][1] = int((v.x >> 16u)    | (v.z & 0xFFFF0000u));
       s_av[loadSub][loadTok][2] = int((v.y & 0xFFFFu) | ((v.w & 0xFFFFu) << 16u));
       s_av[loadSub][loadTok][3] = int((v.y >> 16u)    | (v.w & 0xFFFF0000u));
+      if (RESIDUAL != 0u) {
+        uvec4 r = V4U(aTokBase + uint64_t(p.K) + uint64_t((kt0 + loadSub) * 16u)).v[0];
+        s_av2[loadSub][loadTok][0] = int((r.x & 0xFFFFu) | ((r.z & 0xFFFFu) << 16u));
+        s_av2[loadSub][loadTok][1] = int((r.x >> 16u)    | (r.z & 0xFFFF0000u));
+        s_av2[loadSub][loadTok][2] = int((r.y & 0xFFFFu) | ((r.w & 0xFFFFu) << 16u));
+        s_av2[loadSub][loadTok][3] = int((r.y >> 16u)    | (r.w & 0xFFFF0000u));
+      }
     }
     barrier();
 
@@ -195,6 +205,11 @@ void main() {
           int av = s_av[sub][t][m];
           acc[t].x += dotPacked4x8EXT(q0, av);
           acc[t].y += dotPacked4x8EXT(q1, av);
+          if (RESIDUAL != 0u) {
+            int av2 = s_av2[sub][t][m];
+            acc2[t].x += dotPacked4x8EXT(q0, av2);
+            acc2[t].y += dotPacked4x8EXT(q1, av2);
+          }
         }
       }
     }
@@ -207,12 +222,24 @@ void main() {
       ivec2 a = acc[t];
       a += subgroupShuffleXor(a, 1u);
       a += subgroupShuffleXor(a, 2u);
+      ivec2 a2 = acc2[t];
+      if (RESIDUAL != 0u) {
+        a2 += subgroupShuffleXor(a2, 1u);
+        a2 += subgroupShuffleXor(a2, 2u);
+      }
       if (m == 0u) {
         uint64_t aHdr = p.a_rec + uint64_t(t) * uint64_t(p.aStrideB);
-        float sc = F32(aHdr).v[0] * MUL1_I8_SCALE;
+        float q1s = F32(aHdr).v[0];
+        float q2s = F32(aHdr).v[1];
         float bias = F32(aHdr).v[2] * MUL1_I8_BIAS;
-        s_ep[t][sg * 16u + col0]      = float(a.x) * sc + bias;
-        s_ep[t][sg * 16u + col0 + 8u] = float(a.y) * sc + bias;
+        float vx = float(a.x) * q1s;
+        float vy = float(a.y) * q1s;
+        if (RESIDUAL != 0u) {
+          vx += float(a2.x) * q2s;
+          vy += float(a2.y) * q2s;
+        }
+        s_ep[t][sg * 16u + col0]      = vx * MUL1_I8_SCALE + bias;
+        s_ep[t][sg * 16u + col0 + 8u] = vy * MUL1_I8_SCALE + bias;
       }
     }
   }

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -449,6 +450,278 @@ int main() {
     assert(!m3.restore(4u));
     m3.free_snapshot(3u);
     std::puts("Slice5 snapshot/restore: PASS");
+  }
+
+  // ---- Slices 6-8: 2-slot support (Phase 1 sequential, Phase 2 batched, Phase 3 MTP) ----
+  {
+    std::ofstream(tmp / "config.json") << cfg.dump(2);
+    auto argmax = [](const std::vector<float> &v) -> uint32_t {
+      return uint32_t(std::max_element(v.begin(), v.end()) - v.begin());
+    };
+    eng::Options og = opt; og.capacity = 512; og.numSlots = 1; og.mtp = true;
+    eng::Options o2 = opt; o2.capacity = 1024; o2.numSlots = 2; o2.mtp = true;
+    std::vector<uint32_t> p0 = {7,13,29,41,5,9,17,23,31,37,43,47,53,59,61,67,71,73,79,83};
+    std::vector<uint32_t> p1 = {11,19,27,33,39,45,51,57,63,69,75};
+    auto chunked = [](const std::vector<uint32_t> &v, const std::vector<size_t> &lens) {
+      std::vector<std::vector<uint32_t>> out;
+      size_t i = 0;
+      for (size_t n : lens) { out.emplace_back(v.begin() + i, v.begin() + i + n); i += n; }
+      return out;
+    };
+    auto c0 = chunked(p0, {8, 8, 3});   // 19 tokens (WMMA threshold crossed only by single-slot golden full prefill? both use same chunks)
+    auto c1 = chunked(p1, {5, 5});      // 10 tokens
+    const uint32_t steps = 6;
+    struct Ref { std::vector<std::vector<float>> lg; std::vector<uint32_t> tok; };
+    auto golden = [&](const std::vector<std::vector<uint32_t>> &chunks,
+                      uint32_t lastTok, uint32_t stSteps) {
+      eng::Model gm(tmp, "build-nc/spv", og);
+      for (const auto &ch : chunks) gm.prefill(ch);
+      Ref r;
+      uint32_t cur = lastTok;
+      for (uint32_t k = 0; k < stSteps; ++k) {
+        auto lg = gm.step(cur);
+        r.lg.push_back(lg);
+        cur = argmax(lg);
+        r.tok.push_back(cur);
+      }
+      return r;
+    };
+    Ref rg0 = golden(c0, p0.back(), steps);
+    Ref rg1 = golden(c1, p1.back(), steps);
+
+    // Slice 6: Phase 1 sequential multi-slot execution parity + state isolation + pages + reset.
+    {
+      setenv("ENGINE_NC_SLOT_BATCH", "0", 1);
+      eng::Model m2(tmp, "build-nc/spv", o2);
+      assert(m2.num_slots() == 2u);
+      assert(m2.capacity() == 512u);
+      assert(m2.kv_pages_total() == 2u && m2.kv_pages_free() == 2u);
+      assert(m2.slot_pos(0) == 0u && m2.slot_pos(1) == 0u);
+      m2.multi_slot_reset(0);
+      m2.multi_slot_reset(1);
+      size_t maxCh = std::max(c0.size(), c1.size());
+      for (size_t i = 0; i < maxCh; ++i) {
+        if (i < c0.size()) m2.multi_slot_prefill(0, c0[i]);
+        if (i < c1.size()) m2.multi_slot_prefill(1, c1[i]);
+      }
+      assert(m2.slot_pos(0) == 19u && m2.slot_pos(1) == 10u);
+      assert(m2.slot_pages_used(0) == 1u && m2.slot_pages_used(1) == 1u);
+      assert(m2.kv_pages_free() == 0u);
+      std::vector<uint32_t> cur = {p0.back(), p1.back()};
+      double worst = 0.0;
+      for (uint32_t k = 0; k < steps; ++k) {
+        std::vector<eng::Model::MultiSlotReq> rs;
+        rs.push_back({0u, m2.slot_pos(0), {cur[0]}, true});
+        rs.push_back({1u, m2.slot_pos(1), {cur[1]}, true});
+        std::vector<std::vector<float>> out;
+        m2.multi_slot_step(rs, out);
+        assert(out.size() == 2u && out[0].size() == V && out[1].size() == V);
+        double d0 = max_abs_diff(out[0], rg0.lg[k]);
+        double d1 = max_abs_diff(out[1], rg1.lg[k]);
+        worst = std::max(worst, std::max(d0, d1));
+        assert(d0 < 1e-4 && d1 < 1e-4);
+        cur[0] = argmax(out[0]);
+        cur[1] = argmax(out[1]);
+        assert(cur[0] == rg0.tok[k] && cur[1] == rg1.tok[k]);
+      }
+      assert(m2.slot_pos(0) == 19u + steps && m2.slot_pos(1) == 10u + steps);
+      assert(m2.kv_pages_free() == 0u);
+      // Capacity bound: 513-token prefill exceeds slotCap=512 and throws before GPU work.
+      bool overflow = false;
+      try { m2.multi_slot_prefill(0, std::vector<uint32_t>(513u, 7u)); }
+      catch (const std::exception &) { overflow = true; }
+      assert(overflow);
+      assert(m2.slot_pos(0) == 19u + steps); // exception-safe slot guard restored slot 0
+      // Reset slot 0 and reuse cleanly; slot 1 unaffected.
+      const uint32_t pos1Before = m2.slot_pos(1);
+      m2.multi_slot_reset(0);
+      assert(m2.slot_pos(0) == 0u && m2.slot_pages_used(0) == 0u);
+      assert(m2.slot_pos(1) == pos1Before);
+      assert(m2.kv_pages_free() == 1u);
+      for (const auto &ch : c0) m2.multi_slot_prefill(0, ch);
+      {
+        eng::Model gm(tmp, "build-nc/spv", og);
+        for (const auto &ch : c0) gm.prefill(ch);
+        uint32_t c = p0.back();
+        for (uint32_t k = 0; k < 3; ++k) {
+          std::vector<eng::Model::MultiSlotReq> rs = {{0u, m2.slot_pos(0), {c}, true}};
+          std::vector<std::vector<float>> out;
+          m2.multi_slot_step(rs, out);
+          auto ref = gm.step(c);
+          double d = max_abs_diff(out[0], ref);
+          assert(d < 1e-4);
+          c = argmax(out[0]);
+        }
+      }
+      // Slot 1 kept its state through slot 0's reset/reuse.
+      {
+        eng::Model g1r(tmp, "build-nc/spv", og);
+        for (const auto &ch : c1) g1r.prefill(ch);
+        uint32_t c1g = p1.back();
+        std::vector<float> lg;
+        for (uint32_t k = 0; k < steps; ++k) { lg = g1r.step(c1g); c1g = argmax(lg); }
+        std::vector<eng::Model::MultiSlotReq> rs = {{1u, m2.slot_pos(1), {c1g}, true}};
+        std::vector<std::vector<float>> out;
+        m2.multi_slot_step(rs, out);
+        auto ref = g1r.step(c1g);
+        double d = max_abs_diff(out[0], ref);
+        assert(d < 1e-4);
+      }
+      std::printf("Slice6 multi-slot Phase1 sequential: max_diff=%.3e pages/reset/reuse PASS\n", worst);
+    }
+
+    // Slice 7: Phase 2 batched 2-slot decode parity vs single-slot AR and vs sequential fallback.
+    {
+      setenv("ENGINE_NC_SLOT_BATCH", "1", 1);
+      eng::Model mb(tmp, "build-nc/spv", o2);
+      eng::Model mseq(tmp, "build-nc/spv", o2);
+      auto prep = [&](eng::Model &mm) {
+        mm.multi_slot_reset(0);
+        mm.multi_slot_reset(1);
+        for (size_t i = 0; i < std::max(c0.size(), c1.size()); ++i) {
+          if (i < c0.size()) mm.multi_slot_prefill(0, c0[i]);
+          if (i < c1.size()) mm.multi_slot_prefill(1, c1[i]);
+        }
+      };
+      prep(mb);
+      prep(mseq);
+      std::vector<uint32_t> curB = {p0.back(), p1.back()};
+      std::vector<uint32_t> curS = curB;
+      double worstB = 0.0, worstS = 0.0, worstBS = 0.0;
+      const uint32_t bothRounds = 5;
+      for (uint32_t k = 0; k < bothRounds; ++k) {
+        setenv("ENGINE_NC_SLOT_BATCH", "1", 1);
+        std::vector<eng::Model::MultiSlotReq> rb;
+        rb.push_back({0u, mb.slot_pos(0), {curB[0]}, true});
+        rb.push_back({1u, mb.slot_pos(1), {curB[1]}, true});
+        std::vector<std::vector<float>> outB;
+        mb.multi_slot_step(rb, outB);
+        setenv("ENGINE_NC_SLOT_BATCH", "0", 1);
+        std::vector<eng::Model::MultiSlotReq> rs;
+        rs.push_back({0u, mseq.slot_pos(0), {curS[0]}, true});
+        rs.push_back({1u, mseq.slot_pos(1), {curS[1]}, true});
+        std::vector<std::vector<float>> outS;
+        mseq.multi_slot_step(rs, outS);
+        double b0 = max_abs_diff(outB[0], rg0.lg[k]);
+        double b1 = max_abs_diff(outB[1], rg1.lg[k]);
+        double s0 = max_abs_diff(outS[0], rg0.lg[k]);
+        double s1 = max_abs_diff(outS[1], rg1.lg[k]);
+        double x0 = max_abs_diff(outB[0], outS[0]);
+        double x1 = max_abs_diff(outB[1], outS[1]);
+        worstB = std::max(worstB, std::max(b0, b1));
+        worstS = std::max(worstS, std::max(s0, s1));
+        worstBS = std::max(worstBS, std::max(x0, x1));
+        assert(argmax(outB[0]) == rg0.tok[k] && argmax(outB[1]) == rg1.tok[k]);
+        assert(s0 < 1e-4 && s1 < 1e-4);
+        assert(b0 < 5e-2 && b1 < 5e-2);
+        curB[0] = argmax(outB[0]); curB[1] = argmax(outB[1]);
+        curS[0] = argmax(outS[0]); curS[1] = argmax(outS[1]);
+      }
+      // Round 6: single-slot request in multi-slot mode takes the untouched step fast path.
+      setenv("ENGINE_NC_SLOT_BATCH", "1", 1);
+      {
+        std::vector<eng::Model::MultiSlotReq> r0 = {{0u, mb.slot_pos(0), {curB[0]}, true}};
+        std::vector<std::vector<float>> o0;
+        mb.multi_slot_step(r0, o0);
+        double d = max_abs_diff(o0[0], rg0.lg[bothRounds]);
+        assert(d < 5e-2);
+        assert(argmax(o0[0]) == rg0.tok[bothRounds]);
+      }
+      setenv("ENGINE_NC_SLOT_BATCH", "1", 1);
+      assert(mb.slot_pos(0) == 19u + bothRounds + 1u && mb.slot_pos(1) == 10u + bothRounds);
+      assert(mseq.slot_pos(0) == 19u + bothRounds && mseq.slot_pos(1) == 10u + bothRounds);
+      std::printf("Slice7 multi-slot Phase2 batched: vs-AR=%.3e vs-seq=%.3e (seq-vs-AR=%.3e) PASS\n",
+                  worstB, worstBS, worstS);
+    }
+
+    // Slice 8: Phase 3 MTP support (single-slot Model::mtp_draft API + multi-slot spec verify/commit).
+    {
+      setenv("ENGINE_NC_SLOT_BATCH", "1", 1);
+      eng::Model mm(tmp, "build-nc/spv", o2);
+      eng::Model sg0(tmp, "build-nc/spv", og);
+      eng::Model sg1(tmp, "build-nc/spv", og);
+      std::vector<uint32_t> pa = {5,8,13,21,34,55,89,3,4,6};
+      std::vector<uint32_t> pb = {9,18,27,36,45,54,63,72};
+      auto prepSlot = [&](eng::Model &mmz, eng::Model &sg, uint32_t slot,
+                          const std::vector<uint32_t> &pr) {
+        std::vector<uint32_t> pre(pr.begin(), pr.end() - 1);
+        mmz.multi_slot_prefill(slot, pre);
+        std::vector<eng::Model::MultiSlotReq> rs = {{slot, mmz.slot_pos(slot), {pr.back()}, true}};
+        std::vector<std::vector<float>> out;
+        mmz.multi_slot_step(rs, out);
+        sg.prefill(pre);
+        (void)sg.step(pr.back());
+      };
+      prepSlot(mm, sg0, 0u, pa);
+      prepSlot(mm, sg1, 1u, pb);
+      assert(mm.slot_pos(0) == pa.size() && mm.slot_pos(1) == pb.size());
+
+      auto verifyAndCommit = [&](uint32_t keep0, uint32_t keep1, const char *label) {
+        const uint32_t p0c = mm.slot_pos(0), p1c = mm.slot_pos(1);
+        uint32_t a0 = 17u + p0c, a1 = 23u + p1c;
+        sg0.snapshot(0u, true);
+        sg1.snapshot(0u, true);
+        bool hf0 = false, hf1 = false;
+        auto d0 = mm.multi_slot_draft(0u, a0, 2u, &hf0);
+        auto d1 = mm.multi_slot_draft(1u, a1, 2u, &hf1);
+        assert(hf0 && hf1 && d0.size() == 2u && d1.size() == 2u);
+        std::vector<uint32_t> b0 = {a0, d0[0], d0[1]};
+        std::vector<uint32_t> b1 = {a1, d1[0], d1[1]};
+        std::vector<std::vector<float>> ref0, ref1;
+        for (uint32_t t : b0) ref0.push_back(sg0.step(t));
+        for (uint32_t t : b1) ref1.push_back(sg1.step(t));
+        std::vector<eng::Model::MultiSlotReq> vreqs;
+        vreqs.push_back({0u, p0c, b0, true});
+        vreqs.push_back({1u, p1c, b1, true});
+        std::vector<std::vector<std::vector<float>>> allLg;
+        mm.multi_slot_verify_forward(vreqs, allLg);
+        double worst = 0.0;
+        for (uint32_t i = 0; i < 3u; ++i) {
+          worst = std::max(worst, max_abs_diff(allLg[0][i], ref0[i]));
+          worst = std::max(worst, max_abs_diff(allLg[1][i], ref1[i]));
+        }
+        std::printf("Slice8 spec[%s]: verify=%.3e PASS\n", label, worst);
+        assert(worst < 5e-2);
+        // Commit (keep0 tokens slot 0, keep1 tokens slot 1).
+        mm.multi_slot_verify_commit(0u, 0u, b0, keep0, hf0);
+        mm.multi_slot_verify_commit(1u, 3u, b1, keep1, hf1);
+        assert(mm.slot_pos(0) == p0c + keep0 && mm.slot_pos(1) == p1c + keep1);
+        // Golden: restore snapshot and replay only the kept prefix.
+        assert(sg0.restore(0u) && sg1.restore(0u));
+        for (uint32_t i = 0; i < keep0; ++i) (void)sg0.step(b0[i]);
+        for (uint32_t i = 0; i < keep1; ++i) (void)sg1.step(b1[i]);
+        // Continue both slots with a batched step and compare to the golden continuation.
+        uint32_t n0 = 7u + p0c, n1 = 11u + p1c;
+        std::vector<eng::Model::MultiSlotReq> cont;
+        cont.push_back({0u, mm.slot_pos(0), {n0}, true});
+        cont.push_back({1u, mm.slot_pos(1), {n1}, true});
+        std::vector<std::vector<float>> out;
+        mm.multi_slot_step(cont, out);
+        auto refN0 = sg0.step(n0);
+        auto refN1 = sg1.step(n1);
+        double c0d = max_abs_diff(out[0], refN0);
+        double c1d = max_abs_diff(out[1], refN1);
+        std::printf("Slice8 spec[%s]: verify=%.3e cont=%.3e/%.3e argmax=%d/%d\n", label, worst, c0d, c1d,
+                    int(argmax(out[0]) == argmax(refN0)), int(argmax(out[1]) == argmax(refN1)));
+        assert(c0d < 5e-2 && c1d < 5e-2);
+        assert(argmax(out[0]) == argmax(refN0) && argmax(out[1]) == argmax(refN1));
+      };
+      verifyAndCommit(2u, 3u, "partial+full");
+      verifyAndCommit(1u, 2u, "rollback1+partial");
+      verifyAndCommit(3u, 1u, "full+rollback1");
+
+      // Single-slot Model::mtp_draft / mtp_draft_greedy NemoChonk branch parity.
+      uint32_t mp = sg0.position() - 1u;
+      auto dl = sg0.mtp_draft(21u, mp, false, false);
+      auto dr = sg0.nemochonk_mtp_draft(21u, mp, true);
+      assert(dl.size() == V && dr.size() == V);
+      assert(max_abs_diff(dl, dr) < 1e-6);
+      float peak = 0.0f;
+      uint32_t gt = sg0.mtp_draft_greedy(21u, mp, false, false, &peak);
+      assert(gt == argmax(dr));
+      assert(peak > 0.0f && peak <= 1.0001f);
+      std::printf("Slice8 single-slot mtp_draft API: tok=%u peak=%.4f PASS\n", gt, peak);
+    }
   }
 
   fs::remove_all(tmp);
