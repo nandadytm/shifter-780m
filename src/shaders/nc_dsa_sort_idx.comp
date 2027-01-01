@@ -1,0 +1,47 @@
+#version 460
+// Ascending sort of DSA top-K selected KV indices in-place (LDS bitonic, max 2048).
+// Sorted indices give sequential L2/DRAM access in nc_dsa_attn_q4 / nc_dsa_attn_q4_mqa_wmma!
+// Grid: (T, 1, 1), local_size_x = 512.
+#include "common.glsl"
+
+layout(local_size_x = 512) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t idx;
+  uint topK;
+  uint pad_;
+} p;
+
+shared uint sIdx[2048];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  if (p.topK == 0u || p.topK > 2048u) return;
+  uint n = 1u;
+  while (n < p.topK) n <<= 1u;
+  U32 B = U32(p.idx + uint64_t(t) * uint64_t(p.topK) * 4ul);
+  for (uint i = tid; i < n; i += 512u) {
+    sIdx[i] = (i < p.topK) ? B.v[i] : 0xFFFFFFFFu;
+  }
+  barrier();
+  for (uint k = 2u; k <= n; k <<= 1u) {
+    for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+      for (uint i = tid; i < n; i += 512u) {
+        uint ixj = i ^ j;
+        if (ixj > i) {
+          uint a = sIdx[i], b = sIdx[ixj];
+          bool asc = ((i & k) == 0u);
+          if ((asc && a > b) || (!asc && a < b)) {
+            sIdx[i] = b;
+            sIdx[ixj] = a;
+          }
+        }
+      }
+      barrier();
+    }
+  }
+  for (uint i = tid; i < p.topK; i += 512u) {
+    B.v[i] = sIdx[i];
+  }
+}

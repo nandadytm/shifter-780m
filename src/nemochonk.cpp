@@ -66,6 +66,11 @@ struct DsaTopkPush {
   uint64_t scores, outIdx;
   uint32_t pos0, topK, scoreStride, pad_;
 };
+struct DsaSortIdxPush {
+  uint64_t idx;
+  uint topK;
+  uint pad_;
+};
 struct DsaAttnPush {
   uint64_t qIn, kCache, vCache, selIdx, out_;
   uint32_t nh, headDim, pos0, topK, useSparse;
@@ -248,7 +253,7 @@ struct NcState {
   // Pipelines
   vk::Pipeline pWrRead, pWrWrite, pRmsSingle, pRelu2;
   vk::Pipeline pGdpConv, pGdpConvSt, pGdpRec, pGdpGn;
-  vk::Pipeline pDsaLn, pDsaKvWrQ4, pDsaScore, pDsaTopk, pDsaAttn;
+  vk::Pipeline pDsaLn, pDsaKvWrQ4, pDsaScore, pDsaTopk, pDsaSortIdx, pDsaAttn;
   vk::Pipeline pMoeRouter, pMoeRouterMtp, pRouterLg, pRouterLgMtp, pRouterTk, pMoeAccum, pMoeIndQ0, pMoeIndQ1;
   std::map<uint32_t, vk::Pipeline> pMoeIndG;
   vk::Pipeline pQuantBody, pQuantHead, pQuantRelu2;
@@ -1018,6 +1023,9 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
           DsaTopkPush tkp{pf.dsaScores.address, pf.dsaSel.address, tp0, c.dsaTopK, kvLen, 0u};
           g.dispatch(st.pDsaTopk, tkp, nt, 1u, 1u);
           g.barrier();
+          DsaSortIdxPush sip{pf.dsaSel.address, c.dsaTopK, 0u};
+          g.dispatch(st.pDsaSortIdx, sip, nt, 1u, 1u);
+          g.barrier();
           if (prof) { g.submit_wait(); tDsaTk += ms(t0, now()); t0 = now(); g.begin(); }
         }
         DsaAttnPush ap{pf.dsaQ.address + uint64_t(ts) * dsaQ * 4ull,
@@ -1253,6 +1261,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pDsaKvWrQ4 = mk("nc_dsa_kv_write_q4", sizeof(DsaKvWrQ4Push));
   st.pDsaScore = mk("nc_dsa_score", sizeof(DsaScorePush), {idxFp16});
   st.pDsaTopk = mk("nc_dsa_topk", sizeof(DsaTopkPush));
+  st.pDsaSortIdx = mk("nc_dsa_sort_idx", sizeof(DsaSortIdxPush));
   st.pDsaAttn = mk(st.kvQ4 ? "nc_dsa_attn_q4" : "nc_dsa_attn", sizeof(DsaAttnPush));
   st.pMoeRouter = mk("nc_moe_router", sizeof(MoeRouterPush), {0u, 1u});
   st.pMoeRouterMtp = mk("nc_moe_router", sizeof(MoeRouterPush), {1u, 1u});
