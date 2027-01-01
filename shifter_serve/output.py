@@ -54,8 +54,95 @@ def parse_tool_calls(text, tools=None):
                 args[p.group(1)] = v
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                       "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
-    content = TOOL_RE.sub("", text).strip() if calls else text
-    return content, calls
+    if calls:
+        return TOOL_RE.sub("", text).strip(), calls
+    # NemoChonk chat template format: [TOOL_CALLS]name[ARGS]{json} (repeatable).
+    if "[TOOL_CALLS]" in text:
+        out, nemo_calls = _parse_nemo_tool_calls(text, strings)
+        if nemo_calls:
+            return out, nemo_calls
+    return text, calls
+
+
+def _scan_json_object(s, start):
+    """End index (exclusive) of the balanced JSON object starting at s[start], or -1."""
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(s)):
+        c = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def _parse_nemo_tool_calls(text, strings=None):
+    """Parse NemoChonk [TOOL_CALLS]name[ARGS]{json} calls, returning (content_before, calls)."""
+    strings = strings or {}
+    calls = []
+    content_parts = []
+    i = 0
+    marker = "[TOOL_CALLS]"
+    while True:
+        pos = text.find(marker, i)
+        if pos < 0:
+            content_parts.append(text[i:])
+            break
+        content_parts.append(text[i:pos])
+        p = pos + len(marker)
+        args_m = text.find("[ARGS]", p)
+        if args_m < 0:
+            break
+        name = text[p:args_m].strip()
+        j = args_m + len("[ARGS]")
+        while j < len(text) and text[j] in " \t\r\n":
+            j += 1
+        if j < len(text) and text[j] == "{":
+            end = _scan_json_object(text, j)
+            if end < 0:
+                raw = text[j:].strip()
+                j = len(text)
+            else:
+                raw = text[j:end]
+                j = end
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    parsed = {}
+            except ValueError:
+                parsed = {"_raw": raw}
+        else:
+            # No JSON: consume until next call marker or end.
+            nxt = text.find(marker, j)
+            raw = text[j:nxt if nxt >= 0 else len(text)].strip()
+            j = nxt if nxt >= 0 else len(text)
+            parsed = {}
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except ValueError:
+                    parsed = {"_raw": raw}
+        if name:
+            calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                          "function": {"name": name, "arguments": json.dumps(parsed, ensure_ascii=False)}})
+        i = j
+    return "".join(content_parts).strip(), calls
 
 
 INKLING_TAGS = (

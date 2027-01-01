@@ -124,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
 
     def log_request(self, code='-', size='-'):
-        if _is_slots_request(self.path):
+        if _is_slots_request(getattr(self, "path", "")):
             return  # /slots is polled often; its access log would drown real traffic
         super().log_request(code, size)
 
@@ -556,6 +556,8 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                 if "<tool_call>" in text.split(close_tag)[-1]:
                     continue  # tool calls are sent whole at the end
+                if nemo_think and "[TOOL_CALLS]" in text:
+                    continue  # NemoChonk tool calls are sent whole at the end
                 safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
                 if safe:
                     on_delta("content", safe)
