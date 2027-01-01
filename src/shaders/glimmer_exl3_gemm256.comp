@@ -20,7 +20,6 @@ layout(push_constant, scalar) uniform P {
 const uint TM = 256u, TN = 128u, KS = 64u, KP_U32 = 18u;
 const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 
-shared uint s_g6[16][48];
 shared uint Wp[2][TN * KP_U32];   // 18.43 KB
 shared uint Ap[2][TM * KP_U32];   // 36.86 KB
 shared float tokSc[TM];
@@ -146,11 +145,22 @@ void main() {
   // Prologue: load & decode tile 0 into buf 0
   uvec4 nxa0 = ok0 ? V4(xBase0).v[0] : uvec4(0u);
   uvec4 nxa1 = ok1 ? V4(xBase1).v[0] : uvec4(0u);
-  uint ntw[2], ntwB[2];
+  uint ntw[2], ntwB[2], ntwC[2];
   [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
     U32 Tbuf = U32(wTileBase + uint64_t(uKt0 + kti) * kTileStepBytes);
-    ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
-    ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : ((BITS == 5u) ? Tbuf.v[32u + (lane & 7u)] : 0u);
+    if (BITS == 5u) {
+      ntw[kti]  = Tbuf.v[k5_i0];
+      ntwB[kti] = Tbuf.v[k5_i1];
+      ntwC[kti] = Tbuf.v[k5_i2];
+    } else if (BITS == 6u) {
+      ntw[kti]  = Tbuf.v[k6_i0];
+      ntwB[kti] = Tbuf.v[k6_i1];
+      ntwC[kti] = Tbuf.v[k6_i2];
+    } else {
+      ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
+      ntwB[kti] = 0u;
+      ntwC[kti] = 0u;
+    }
   }
 
   // Main K-loop with ping-pong LDS (buf = 0, 1 -> ONLY 1 barrier() per K-step!)
@@ -184,20 +194,14 @@ void main() {
           store_i8_quads(curBuf, (s>>8u)&0xFFFFu, (s>>4u)&0xFFFFu, s&0xFFFFu, b>>16u,
                          (b>>12u)&0xFFFFu, (b>>8u)&0xFFFFu, (b>>4u)&0xFFFFu, b&0xFFFFu, uNb, lane, uKt0 + kti);
         } else if (BITS == 5u) {
-          s_g6[sg][lane] = ntw[kti];
-          if (lane < 8u) s_g6[sg][32u + lane] = ntwB[kti];
-          subgroupMemoryBarrierShared();
-          uint u0 = s_g6[sg][k5_i0], u1 = s_g6[sg][k5_i1], u2 = s_g6[sg][k5_i2];
+          uint u0 = ntw[kti], u1 = ntwB[kti], u2 = ntwC[kti];
           uint lo  = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> k5_sh);
           uint mid = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k5_sh);
           uint m0  = (lo >> 20u) | (mid << 12u);
           store_i8_quads(curBuf, (m0>>15u)&0xFFFFu, (m0>>10u)&0xFFFFu, (m0>>5u)&0xFFFFu, m0&0xFFFFu,
                          (lo>>15u)&0xFFFFu, (lo>>10u)&0xFFFFu, (lo>>5u)&0xFFFFu, lo&0xFFFFu, uNb, lane, uKt0 + kti);
         } else if (BITS == 6u) {
-          s_g6[sg][lane] = ntw[kti];
-          if (lane < 16u) s_g6[sg][32u + lane] = ntwB[kti];
-          subgroupMemoryBarrierShared();
-          uint u0 = s_g6[sg][k6_i0], u1 = s_g6[sg][k6_i1], u2 = s_g6[sg][k6_i2];
+          uint u0 = ntw[kti], u1 = ntwB[kti], u2 = ntwC[kti];
           uint lo = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> k6_sh);
           uint hi = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k6_sh);
           store_i8_quads(curBuf, (hi>>10u)&0xFFFFu, (hi>>4u)&0xFFFFu,
@@ -219,8 +223,19 @@ void main() {
       nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
       [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
         U32 Tbuf = U32(wTileBase + uint64_t(kn + uKt0 + kti) * kTileStepBytes);
-        ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
-        ntwB[kti] = (BITS == 6u) ? Tbuf.v[32u + (lane & 15u)] : ((BITS == 5u) ? Tbuf.v[32u + (lane & 7u)] : 0u);
+        if (BITS == 5u) {
+          ntw[kti]  = Tbuf.v[k5_i0];
+          ntwB[kti] = Tbuf.v[k5_i1];
+          ntwC[kti] = Tbuf.v[k5_i2];
+        } else if (BITS == 6u) {
+          ntw[kti]  = Tbuf.v[k6_i0];
+          ntwB[kti] = Tbuf.v[k6_i1];
+          ntwC[kti] = Tbuf.v[k6_i2];
+        } else {
+          ntw[kti] = (BITS == 2u) ? Tbuf.v[lane & 15u] : ((BITS == 25u || BITS == 35u) ? Tbuf.v[min(lane, TILE_U32 - 1u)] : ((BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]));
+          ntwB[kti] = 0u;
+          ntwC[kti] = 0u;
+        }
       }
     }
 
