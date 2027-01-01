@@ -11,7 +11,7 @@ layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t streams, readLogitA, normWA, outA, readLogitB, normWB, outB;
-  uint D, S, hasNorm;
+  uint D, S, hasNorm, pad_;
   float eps;
 } p;
 

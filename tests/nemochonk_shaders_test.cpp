@@ -228,12 +228,16 @@ static void test_gdp(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   struct ConvPush {
     uint64_t qkvIn, convW, convState, qkvOut;
     uint32_t T, dTot, K, pad_;
+    uint64_t snapOut;
+    uint32_t snapT, pad2;
   };
   struct RecPush {
     uint64_t qkv, aIn, bIn, aLog, dtBias, state, out_;
     uint32_t T, H, Dk, Dv, Ph, dTot;
     float decayMin;
     uint32_t hasDecayMin;
+    uint64_t snapOut;
+    uint32_t snapT, pad2;
   };
   struct GnPush {
     uint64_t oIn, zIn, oNorm, out_;
@@ -326,9 +330,10 @@ static void test_gdp(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
     gpu.upload(bB, 0, bIn.data(), bIn.size() * 4);
     gpu.upload(bZ, 0, zIn.data(), zIn.size() * 4);
 
-    ConvPush cp{bInQkv.address, bConvW.address, bConvSt.address, bOutQkv.address, stepT, dTot, K, 0u};
+    ConvPush cp{bInQkv.address, bConvW.address, bConvSt.address, bOutQkv.address, stepT, dTot, K, 0u,
+                0ull, 0u, 0u};
     RecPush rp{bOutQkv.address, bA.address, bB.address, bALog.address, bDtBias.address, bRecSt.address, bO.address,
-               stepT, H, Dk, Dv, Ph, dTot, 0.0f, 0u};
+               stepT, H, Dk, Dv, Ph, dTot, 0.0f, 0u, 0ull, 0u, 0u};
     GnPush gp{bO.address, bZ.address, bONorm.address, bGn.address, H, Dv, eps, 0u};
 
     gpu.begin();
@@ -354,6 +359,136 @@ static void test_gdp(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
     gpu.free(bZ); gpu.free(bO); gpu.free(bGn);
   }
   gpu.free(bConvW); gpu.free(bConvSt); gpu.free(bALog); gpu.free(bDtBias); gpu.free(bONorm); gpu.free(bRecSt);
+}
+
+static bool bits_equal(const std::vector<float> &a, const std::vector<float> &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (std::memcmp(&a[i], &b[i], 4) != 0) return false;
+  return true;
+}
+
+// Seam L2-1: optional per-token mid-state snapshot in nc_gdp_rec / nc_gdp_conv.
+// snapshot written after token snapT must be bit-exact with the final state of a
+// shorter run (T = snapT + 1), and enabling the snapshot must not alter final outputs/state.
+static void test_gdp_mid_snapshot(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
+  std::mt19937 rng(321);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  struct ConvPush {
+    uint64_t qkvIn, convW, convState, qkvOut;
+    uint32_t T, dTot, K, pad_;
+    uint64_t snapOut;
+    uint32_t snapT, pad2;
+  };
+  struct RecPush {
+    uint64_t qkv, aIn, bIn, aLog, dtBias, state, out_;
+    uint32_t T, H, Dk, Dv, Ph, dTot;
+    float decayMin;
+    uint32_t hasDecayMin;
+    uint64_t snapOut;
+    uint32_t snapT, pad2;
+  };
+  auto pConv = gpu.pipeline(spvDir / "nc_gdp_conv.spv", sizeof(ConvPush));
+  auto pRec = gpu.pipeline(spvDir / "nc_gdp_rec.spv", sizeof(RecPush));
+
+  // Recurrence snapshot: Dk=128 (fast path) and Dk=32 (generic path)
+  for (uint32_t Dk : {128u, 32u}) {
+    const uint32_t T = 4, H = 2, Dv = 4, Ph = 3;
+    const uint32_t dQ = H * Dk, dK = H * Ph * Dk, dV = H * Ph * Dv, dTot = dQ + dK + dV;
+    std::vector<uint16_t> aLog(H), dtBias(H);
+    for (auto &v : aLog) v = f32_to_bf16(dist(rng) * 0.5f);
+    for (auto &v : dtBias) v = f32_to_bf16(dist(rng) * 0.5f);
+    std::vector<float> qkvInit(T * dTot), aIn(T * H), bIn(T * H * Ph), initState(H * Dv * Dk);
+    for (auto &v : qkvInit) v = dist(rng);
+    for (auto &v : aIn) v = dist(rng);
+    for (auto &v : bIn) v = dist(rng);
+    for (auto &v : initState) v = dist(rng) * 0.25f;
+
+    auto bQkv = gpu.alloc(qkvInit.size() * 4, "snap_qkv");
+    auto bA = gpu.alloc(aIn.size() * 4, "snap_a");
+    auto bB = gpu.alloc(bIn.size() * 4, "snap_b");
+    auto bALog = gpu.alloc(aLog.size() * 2, "snap_al");
+    auto bDtB = gpu.alloc(dtBias.size() * 2, "snap_dt");
+    auto bState = gpu.alloc(initState.size() * 4, "snap_st");
+    auto bOut = gpu.alloc(T * H * Dv * 4, "snap_o");
+    auto bSnap = gpu.alloc(initState.size() * 4, "snap_mid");
+    gpu.upload(bQkv, 0, qkvInit.data(), qkvInit.size() * 4);
+    gpu.upload(bA, 0, aIn.data(), aIn.size() * 4);
+    gpu.upload(bB, 0, bIn.data(), bIn.size() * 4);
+    gpu.upload(bALog, 0, aLog.data(), aLog.size() * 2);
+    gpu.upload(bDtB, 0, dtBias.data(), dtBias.size() * 2);
+
+    auto runRec = [&](uint32_t nT, uint64_t snapOut, uint32_t snapT) {
+      gpu.upload(bState, 0, initState.data(), initState.size() * 4);
+      RecPush rp{bQkv.address, bA.address, bB.address, bALog.address, bDtB.address, bState.address,
+                 bOut.address, nT, H, Dk, Dv, Ph, dTot, 0.0f, 0u, snapOut, snapT, 0u};
+      gpu.begin();
+      gpu.dispatch(pRec, rp, H, Dv, 1);
+      gpu.submit_wait();
+      std::vector<float> st(initState.size());
+      gpu.download(bState, 0, st.data(), st.size() * 4);
+      return st;
+    };
+    auto s1 = runRec(1u, 0ull, 0u);
+    auto s2 = runRec(2u, 0ull, 0u);
+    auto s4Ref = runRec(4u, 0ull, 0u);
+
+    std::vector<float> snap1(initState.size()), snap2(initState.size());
+    gpu.fill_zero(bSnap);
+    auto s4a = runRec(4u, bSnap.address, 0u);
+    gpu.download(bSnap, 0, snap1.data(), snap1.size() * 4);
+    assert(bits_equal(snap1, s1));
+    assert(bits_equal(s4a, s4Ref));
+    gpu.fill_zero(bSnap);
+    auto s4b = runRec(4u, bSnap.address, 1u);
+    gpu.download(bSnap, 0, snap2.data(), snap2.size() * 4);
+    assert(bits_equal(snap2, s2));
+    assert(bits_equal(s4b, s4Ref));
+    std::printf("GDP rec mid-snapshot Dk=%u: t=0 bit-exact, t=1 bit-exact, final unchanged\n", Dk);
+    gpu.free(bQkv); gpu.free(bA); gpu.free(bB); gpu.free(bALog); gpu.free(bDtB);
+    gpu.free(bState); gpu.free(bOut); gpu.free(bSnap);
+  }
+
+  // Conv snapshot
+  {
+    const uint32_t T = 4, dTot = 16, K = 4;
+    std::vector<uint16_t> convW(dTot * K);
+    for (auto &w : convW) w = f32_to_bf16(dist(rng) * 0.5f);
+    std::vector<float> qkv(T * dTot), initSt(dTot * 3);
+    for (auto &v : qkv) v = dist(rng);
+    for (auto &v : initSt) v = dist(rng);
+    auto bQ = gpu.alloc(qkv.size() * 4, "cv_q");
+    auto bW = gpu.alloc(convW.size() * 2, "cv_w");
+    auto bSt = gpu.alloc(initSt.size() * 4, "cv_st");
+    auto bOut = gpu.alloc(qkv.size() * 4, "cv_o");
+    auto bSnap = gpu.alloc(initSt.size() * 4, "cv_sn");
+    gpu.upload(bQ, 0, qkv.data(), qkv.size() * 4);
+    gpu.upload(bW, 0, convW.data(), convW.size() * 2);
+    auto runConv = [&](uint32_t nT, uint64_t snapOut, uint32_t snapT) {
+      gpu.upload(bSt, 0, initSt.data(), initSt.size() * 4);
+      ConvPush cp{bQ.address, bW.address, bSt.address, bOut.address, nT, dTot, K, 0u, snapOut, snapT, 0u};
+      gpu.begin();
+      gpu.dispatch(pConv, cp, (dTot + 255u) / 256u, 1, 1);
+      gpu.submit_wait();
+      std::vector<float> st(initSt.size());
+      gpu.download(bSt, 0, st.data(), st.size() * 4);
+      return st;
+    };
+    auto c1 = runConv(1u, 0ull, 0u);
+    auto c2 = runConv(2u, 0ull, 0u);
+    auto c4 = runConv(4u, 0ull, 0u);
+    std::vector<float> snap1(initSt.size()), snap2(initSt.size());
+    gpu.fill_zero(bSnap);
+    assert(bits_equal(runConv(4u, bSnap.address, 0u), c4));
+    gpu.download(bSnap, 0, snap1.data(), snap1.size() * 4);
+    assert(bits_equal(snap1, c1));
+    gpu.fill_zero(bSnap);
+    assert(bits_equal(runConv(4u, bSnap.address, 1u), c4));
+    gpu.download(bSnap, 0, snap2.data(), snap2.size() * 4);
+    assert(bits_equal(snap2, c2));
+    std::printf("GDP conv mid-snapshot: t=0 bit-exact, t=1 bit-exact, final unchanged\n");
+    gpu.free(bQ); gpu.free(bW); gpu.free(bSt); gpu.free(bOut); gpu.free(bSnap);
+  }
 }
 
 static void test_dsa(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
@@ -660,6 +795,85 @@ static void test_dsa_q4_sparse_large(vk::Gpu &gpu, const std::filesystem::path &
   gpu.free(bQ); gpu.free(bK); gpu.free(bV); gpu.free(bSel); gpu.free(bOut);
 }
 
+// Seam L2-3a: nc_moe_ind_quant per-token slot mapping (topK push field).
+// Batched dispatch grid = T*topK with topK>0 must produce bit-identical per-slot records
+// to single-token calls (topK==0) using each slot's token row.
+static void test_moe_quant_batch(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
+  std::mt19937 rng(555);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t K = 256, T = 2, topK = 2, E = 4;
+  const uint32_t nSlots = T * topK;
+  // Allocate nSlots rows so an incorrect mapping reads deterministic (zero) rows instead of OOB.
+  std::vector<float> x(size_t(nSlots) * K, 0.0f);
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t k = 0; k < K; ++k) x[size_t(t) * K + k] = dist(rng);
+  std::vector<uint16_t> suh(size_t(E) * K);
+  for (auto &v : suh) v = f32_to_f16(0.25f + 0.5f * std::fabs(dist(rng)));
+  struct Desc { uint64_t pad0, suh, pad1, bits; };
+  std::vector<Desc> desc(E);
+  for (auto &d : desc) d = {0ull, 0ull, 0ull, 0ull};
+  auto bX = gpu.alloc(x.size() * 4, "mqb_x");
+  auto bSuh = gpu.alloc(suh.size() * 2, "mqb_suh");
+  auto bDesc = gpu.alloc(E * sizeof(Desc), "mqb_d");
+  for (uint32_t e = 0; e < E; ++e) desc[e].suh = bSuh.address + uint64_t(e) * K * 2;
+  gpu.upload(bX, 0, x.data(), x.size() * 4);
+  gpu.upload(bSuh, 0, suh.data(), suh.size() * 2);
+  gpu.upload(bDesc, 0, desc.data(), E * sizeof(Desc));
+
+  const uint32_t outStride = ((16u + K) + 15u) & ~15u;
+  std::vector<uint32_t> selB(nSlots);
+  for (uint32_t i = 0; i < nSlots; ++i) selB[i] = i % E;
+  auto bSelB = gpu.alloc(nSlots * 4, "mqb_selb");
+  auto bOutB = gpu.alloc(uint64_t(nSlots) * outStride, "mqb_ob");
+  gpu.upload(bSelB, 0, selB.data(), nSlots * 4);
+
+  struct QPush {
+    uint64_t x, desc, sel, out_;
+    uint32_t K, xStride, outStride, xShared;
+    float clampScale;
+    uint32_t topK;
+  };
+  auto pQ = gpu.pipeline(spvDir / "nc_moe_ind_quant.spv", sizeof(QPush), {0u, 0u});
+
+  auto runOne = [&](const float *xRow, uint32_t exp) -> std::vector<uint8_t> {
+    auto bx1 = gpu.alloc(K * 4, "mqb_x1");
+    gpu.upload(bx1, 0, xRow, K * 4);
+    auto bs1 = gpu.alloc(4, "mqb_s1");
+    uint32_t e = exp;
+    gpu.upload(bs1, 0, &e, 4);
+    auto bo1 = gpu.alloc(outStride, "mqb_o1");
+    gpu.fill_zero(bo1);
+    QPush qp{bx1.address, bDesc.address, bs1.address, bo1.address, K, K, outStride, 0u, 0.0f, 0u};
+    gpu.begin();
+    gpu.dispatch(pQ, qp, 1u, 1u, 1u);
+    gpu.submit_wait();
+    std::vector<uint8_t> bytes(outStride);
+    gpu.download(bo1, 0, bytes.data(), outStride);
+    gpu.free(bx1); gpu.free(bs1); gpu.free(bo1);
+    return bytes;
+  };
+
+  QPush qb{bX.address, bDesc.address, bSelB.address, bOutB.address, K, K, outStride, 0u, 0.0f, topK};
+  gpu.begin();
+  gpu.dispatch(pQ, qb, nSlots, 1u, 1u);
+  gpu.submit_wait();
+  std::vector<uint8_t> got(size_t(nSlots) * outStride);
+  gpu.download(bOutB, 0, got.data(), got.size());
+
+  bool ok = true;
+  for (uint32_t slot = 0; slot < nSlots; ++slot) {
+    uint32_t t = slot / topK;
+    auto ref = runOne(x.data() + size_t(t) * K, selB[slot]);
+    if (std::memcmp(ref.data(), got.data() + size_t(slot) * outStride, outStride) != 0) {
+      ok = false;
+      std::printf("  FAIL slot %u (tok %u) mismatch\n", slot, t);
+    }
+  }
+  std::printf("nc_moe_ind_quant batch topK mapping: %s\n", ok ? "BIT-EXACT" : "MISMATCH");
+  assert(ok);
+  gpu.free(bX); gpu.free(bSuh); gpu.free(bDesc); gpu.free(bSelB); gpu.free(bOutB);
+}
+
 static void test_moe(vk::Gpu &gpu, const std::filesystem::path &spvDir) {
   std::mt19937 rng(999);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -774,8 +988,10 @@ int main() {
   const std::filesystem::path spvDir = "build-nc/spv";
   test_wide_residual_and_relu2(gpu, spvDir);
   test_gdp(gpu, spvDir);
+  test_gdp_mid_snapshot(gpu, spvDir);
   test_dsa(gpu, spvDir);
   test_dsa_q4_sparse_large(gpu, spvDir);
+  test_moe_quant_batch(gpu, spvDir);
   test_moe(gpu, spvDir);
   std::puts("nemochonk_shaders_test (Slices 2-5): ALL PASS");
   return 0;

@@ -18,6 +18,8 @@ layout(push_constant, scalar) uniform P {
   uint T, H, Dk, Dv, Ph, dTot;
   float decayMin;
   uint hasDecayMin;
+  uint64_t snapOut;
+  uint snapT, pad2;
 } p;
 
 const uint BT = 10u;       // 10 tokens/chunk -> 30 virtual steps (padded to 32)

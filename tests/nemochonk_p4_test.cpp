@@ -375,6 +375,32 @@ int main() {
   auto dLogits2 = m.nemochonk_mtp_draft(41u, 3u);
   assert(max_abs_diff(dLogits, dLogits2) == 0.0);
 
+  // 4. Batched dense-DSA verify path: same weights with dsa_topk=64 so T=2 batches stay dense
+  //    (exercises the batched DSA indexer/KV-write/attention schedule + batched MoE path).
+  {
+    json cfg64 = cfg;
+    cfg64["text_config"]["dsa_topk"] = 64;
+    std::ofstream(tmp / "config.json") << cfg64.dump(2);
+    eng::Model m2(tmp, "build-nc/spv", opt);
+    m2.reset();
+    (void)m2.step(7);
+    auto r1 = m2.step(13);
+    auto r2 = m2.step(29);
+    m2.reset();
+    (void)m2.step(7);
+    std::vector<std::vector<float>> vlg2;
+    m2.verify_forward({13u, 29u}, vlg2);
+    double dB0 = max_abs_diff(vlg2[0], r1);
+    double dB1 = max_abs_diff(vlg2[1], r2);
+    std::printf("Slice4 dense-batch DSA verify T=2 vs AR: tok1=%.6e tok2=%.6e\n", dB0, dB1);
+    assert(dB0 < 1e-2 && dB1 < 1e-2);
+    m2.verify_commit({13u, 29u}, 1u, vlg2[0]);
+    auto r2_after = m2.step(29);
+    double dAfter = max_abs_diff(r2_after, r2);
+    std::printf("Slice4 dense-batch DSA rollback(keep=1) continuation: tok2=%.6e\n", dAfter);
+    assert(dAfter < 1e-2);
+  }
+
   fs::remove_all(tmp);
   std::puts("nemochonk_p4_test (Slices 1-3): ALL PASS");
   return 0;

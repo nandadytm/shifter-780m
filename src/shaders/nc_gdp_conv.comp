@@ -9,6 +9,9 @@ layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t qkvIn, convW, convState, qkvOut;
   uint T, dTot, K, pad_;
+  uint64_t snapOut;   // optional mid-state snapshot (legacy grid.y==1 path only; 0 = disabled)
+  uint snapT;         // snapshot after processing token index snapT
+  uint pad2;
 } p;
 
 void main() {
@@ -72,6 +75,12 @@ void main() {
     else if (p.K == 2u) { acc = h0 * w0 + x * w1; h0 = x; }
     else { acc = x * w0; }
     F32(p.qkvOut + uint64_t(t) * uint64_t(p.dTot) * 4ul).v[c] = silu(acc);
+    if (p.snapOut != uint64_t(0) && t == p.snapT) {
+      uint64_t sb = p.snapOut + uint64_t(c) * uint64_t(pm1) * 4ul;
+      if (pm1 >= 1u) F32(sb).v[0] = h0;
+      if (pm1 >= 2u) F32(sb).v[1] = h1;
+      if (pm1 >= 3u) F32(sb).v[2] = h2;
+    }
   }
   if (pm1 >= 1u) F32(sBase).v[0] = h0;
   if (pm1 >= 2u) F32(sBase).v[1] = h1;

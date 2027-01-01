@@ -8,6 +8,8 @@ layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t qkvIn, convW, convState, qkvOut;
   uint T, dTot, K, pad_;
+  uint64_t snapOut;
+  uint snapT, pad2;
 } p;
 
 void main() {

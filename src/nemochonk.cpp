@@ -35,12 +35,16 @@ struct WrWritePush {
 struct GdpConvPush {
   uint64_t qkvIn, convW, convState, qkvOut;
   uint32_t T, dTot, K, pad_;
+  uint64_t snapOut; // optional mid-state snapshot (0 = disabled)
+  uint32_t snapT, pad2;
 };
 struct GdpRecPush {
   uint64_t qkv, aIn, bIn, aLog, dtBias, state, out_;
   uint32_t T, H, Dk, Dv, Ph, dTot;
   float decayMin;
   uint32_t hasDecayMin;
+  uint64_t snapOut; // optional mid-state snapshot (0 = disabled)
+  uint32_t snapT, pad2;
 };
 struct GdpGnPush {
   uint64_t oIn, zIn, oNorm, out_;
@@ -101,7 +105,7 @@ struct MoeIndQuantPush {
   uint64_t x, desc, sel, out_;
   uint32_t K, xStride, outStride, xShared;
   float clampScale;
-  uint32_t pad_;
+  uint32_t topK; // >0: batched mode, xSlot = slot / topK
 };
 struct MoeIndGemvPush {
   uint64_t desc, a_rec, out_, sel;
@@ -208,6 +212,7 @@ struct NcLayerBuf {
   vk::Buffer gdpDecay, gdpBeta, gdpConvW, gdpALog, gdpDtBias, gdpONorm;
   vk::Buffer gdpConvState, gdpRecState;
   vk::Buffer snapConv, snapRec; // rollback snapshot (~24.5 MiB total)
+  vk::Buffer snapConvMid, snapRecMid; // post-token-0 mid snapshot for replay-free keep=1
   NcExl3Buf dsaQExl, dsaKExl, dsaVExl, dsaOExl;
   vk::Buffer dsaIdxQNormW, dsaIdxQNormB, dsaIdxWq, dsaIdxWk;
   vk::Buffer dsaIdxKNormW, dsaIdxKNormB, dsaIdxWp;
@@ -242,6 +247,7 @@ struct NcState {
   bool kvQ4 = true;
   bool bodyRes = true;
   bool hasSnap = false;
+  bool hasMidSnap = false;
   uint32_t snapPos = 0;
   vk::Buffer wrReadout, finalNorm;
   NcExl3Buf lmHead;
@@ -306,6 +312,7 @@ struct NcState {
   vk::Buffer bQkv, bQkvC, bAIn, bBIn, bZIn, bGdpO;
   vk::Buffer bDsaQ, bDsaK, bDsaV, bDsaO, bDenseH, bMoeLatIn, bMoeLatOut;
   vk::Buffer bARec, bLogits, bLastHidAll;
+  vk::Buffer bMoeIdx, bMoeW, bMoeARec, bMoeExpH, bMoeExpOut, bDsaIdxK;
   static constexpr uint32_t BMAX = 8u;
   bool ready = false;
 
@@ -321,6 +328,7 @@ struct NcState {
       g.free(L.gdpDecay); g.free(L.gdpBeta); g.free(L.gdpConvW);
       g.free(L.gdpALog); g.free(L.gdpDtBias); g.free(L.gdpONorm);
       g.free(L.gdpConvState); g.free(L.gdpRecState); g.free(L.snapConv); g.free(L.snapRec);
+      g.free(L.snapConvMid); g.free(L.snapRecMid);
       free_exl(g, L.dsaQExl); free_exl(g, L.dsaKExl); free_exl(g, L.dsaVExl); free_exl(g, L.dsaOExl);
       g.free(L.dsaIdxQNormW); g.free(L.dsaIdxQNormB); g.free(L.dsaIdxWq); g.free(L.dsaIdxWk);
       g.free(L.dsaIdxKNormW); g.free(L.dsaIdxKNormB); g.free(L.dsaIdxWp);
@@ -351,7 +359,7 @@ struct NcState {
                     &qkv, &qkvConv, &aIn, &bIn, &zIn, &gdpO,
                     &dsaQ, &dsaK, &dsaV, &dsaIdxX, &dsaIdxQ, &dsaIdxK, &dsaIdxW, &dsaScores, &dsaSel, &dsaO,
                     &denseH, &moeLatIn, &moeLogits, &moeIdx, &moeW, &moeExpH, &moeExpOut, &moeLatOut,
-                    &aRec, &moeARec, &logits, &bEmb, &bStr, &bStrPre, &bStrMid, &bX, &bXSc, &bU, &bUSh, &bURt, &bQkv, &bQkvC, &bAIn, &bBIn, &bZIn, &bGdpO, &bDsaQ, &bDsaK, &bDsaV, &bDsaO, &bDenseH, &bMoeLatIn, &bMoeLatOut, &bARec, &bLogits, &bLastHidAll}) {
+                    &aRec, &moeARec, &logits, &bEmb, &bStr, &bStrPre, &bStrMid, &bX, &bXSc, &bU, &bUSh, &bURt, &bQkv, &bQkvC, &bAIn, &bBIn, &bZIn, &bGdpO, &bDsaQ, &bDsaK, &bDsaV, &bDsaO, &bDenseH, &bMoeLatIn, &bMoeLatOut, &bARec, &bLogits, &bLastHidAll, &bMoeIdx, &bMoeW, &bMoeARec, &bMoeExpH, &bMoeExpOut, &bDsaIdxK}) {
       g.free(*b);
     }
     pf.free_all(g);
@@ -571,8 +579,27 @@ void rec_batch_relu2_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t i
   rec_batch_lin(g, st, w, inAddr, outAddr, outStride, 0u, T, false);
 }
 
+// Quantize T tokens into a caller-chosen EXL3 activation-record region (row stride outStrideB bytes).
+// Caller is responsible for issuing the barrier after grouping independent quant kernels.
+void rec_batch_quant_to(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
+                        uint32_t T, uint64_t outAddr, uint32_t outStrideB) {
+  NcQuantPush qp{inAddr, w.suh.address, outAddr, w.K, w.K, outStrideB, 0u};
+  g.dispatch(st.pQuantPf0, qp, T, 1u, 1u);
+}
+
+// Batched EXL3 gemv reading from an explicit activation-record region (row stride aStrideB bytes).
+void rec_batch_gemv_at(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t aRecAddr,
+                       uint32_t aStrideB, uint64_t outAddr, uint32_t outStride, uint32_t outColOff,
+                       uint32_t T) {
+  Exl3GemvBPush gp{w.trellis.address, aRecAddr, w.svh.address, outAddr,
+                   w.K, w.N, aStrideB, outStride, outColOff, T};
+  auto &pm = (T == 2u) ? st.pGemvB2 : ((T == 3u || T == 4u) ? st.pGemvB4 : st.pGemvB);
+  g.dispatch(pm.at(w.bits), gp, w.N / 128u, 1u, 1u);
+}
+
 void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &pos,
-                  const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> *outLogits) {
+                  const std::vector<uint32_t> &tokens, std::vector<std::vector<float>> *outLogits,
+                  bool captureMidSnap = false) {
   const auto &c = ck.config();
   const uint32_t T = uint32_t(tokens.size());
   const uint32_t H = c.hidden, S = c.wideStreams;
@@ -600,9 +627,17 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
 
   for (uint32_t L = 0; L < c.layers; ++L) {
     auto &lb = st.layers[L];
-    if (c.isMoe[L]) g.copy(st.bStr, 0, st.bStrPre, 0, uint64_t(T) * S * H * 4ull);
-    WrReadPush rp{st.bStr.address, lb.attnWrRead.address, lb.attnNorm.address, st.bX.address, H, S, 1u, c.eps};
-    g.dispatch(st.pWrRead, rp, T, 1u, 1u);
+    const bool dualSc = c.isMoe[L] && (H & 3u) == 0u && H <= 4096u && S <= 3u;
+    if (c.isMoe[L] && !dualSc) g.copy(st.bStr, 0, st.bStrPre, 0, uint64_t(T) * S * H * 4ull);
+    if (dualSc) {
+      WrReadDualPush rdp{st.bStr.address, lb.attnWrRead.address, lb.attnNorm.address, st.bX.address,
+                         lb.scWrRead.address, lb.scPreNorm.address, st.bXSc.address,
+                         H, S, 1u, 0u, c.eps, 0.0f};
+      g.dispatch(st.pWrReadDual, rdp, T, 1u, 1u);
+    } else {
+      WrReadPush rp{st.bStr.address, lb.attnWrRead.address, lb.attnNorm.address, st.bX.address, H, S, 1u, c.eps};
+      g.dispatch(st.pWrRead, rp, T, 1u, 1u);
+    }
     g.barrier();
 
     if (c.isGdp[L]) {
@@ -621,6 +656,28 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
         rec_batch_gemv(g, st, lb.gdpVExl, st.bQkv.address, dTot, dQ + dK, T);
         rec_batch_gemv(g, st, lb.gdpOGateExl, st.bZIn.address, dO, 0u, T);
         g.barrier();
+      } else if (!lb.gdpQExl.isSq4 && !lb.gdpKExl.isSq4 && !lb.gdpVExl.isSq4 && !lb.gdpOGateExl.isSq4) {
+        // Batched schedule: 4 quant kernels + decay/beta f16 mvs -> 1 barrier ->
+        // 4 independent gemvs back-to-back (overlap small-N gemvs) -> 1 barrier.
+        const uint32_t sStride = st.aRecSlotStride;
+        const uint64_t baseSl = st.bARec.address;
+        const uint64_t slStep = uint64_t(NcState::BMAX) * uint64_t(sStride);
+        rec_batch_quant_to(g, st, lb.gdpQExl, st.bX.address, T, baseSl + 0ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.gdpKExl, st.bX.address, T, baseSl + 1ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.gdpVExl, st.bX.address, T, baseSl + 2ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.gdpOGateExl, st.bX.address, T, baseSl + 3ull * slStep, sStride);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.gdpDecay, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bAIn.address + uint64_t(t) * c.gdpHeads * 4ull, H, c.gdpHeads);
+          rec_f16_mv(g, st, lb.gdpBeta, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bBIn.address + uint64_t(t) * c.gdpHeads * c.gdpHouseholder * 4ull, H, c.gdpHeads * c.gdpHouseholder);
+        }
+        g.barrier();
+        rec_batch_gemv_at(g, st, lb.gdpQExl, baseSl + 0ull * slStep, sStride, st.bQkv.address, dTot, 0u, T);
+        rec_batch_gemv_at(g, st, lb.gdpKExl, baseSl + 1ull * slStep, sStride, st.bQkv.address, dTot, dQ, T);
+        rec_batch_gemv_at(g, st, lb.gdpVExl, baseSl + 2ull * slStep, sStride, st.bQkv.address, dTot, dQ + dK, T);
+        rec_batch_gemv_at(g, st, lb.gdpOGateExl, baseSl + 3ull * slStep, sStride, st.bZIn.address, dO, 0u, T);
+        g.barrier();
       } else {
         rec_batch_lin(g, st, lb.gdpQExl, st.bX.address, st.bQkv.address, dTot, 0u, T);
         rec_batch_lin(g, st, lb.gdpKExl, st.bX.address, st.bQkv.address, dTot, dQ, T);
@@ -634,13 +691,16 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
         }
         g.barrier();
       }
+      const bool capMid = captureMidSnap && T >= 2u;
       GdpConvPush cp{st.bQkv.address, lb.gdpConvW.address, lb.gdpConvState.address, st.bQkvC.address,
-                     T, dTot, c.gdpConvKernel, 0u};
+                     T, dTot, c.gdpConvKernel, 0u,
+                     capMid ? lb.snapConvMid.address : 0ull, 0u, 0u};
       g.dispatch(st.pGdpConv, cp, (dTot + 255u) / 256u, 1u, 1u);
       g.barrier();
       GdpRecPush recp{st.bQkvC.address, st.bAIn.address, st.bBIn.address, lb.gdpALog.address,
                       lb.gdpDtBias.address, lb.gdpRecState.address, st.bGdpO.address,
-                      T, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u};
+                      T, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u,
+                      capMid ? lb.snapRecMid.address : 0ull, 0u, 0u};
       g.dispatch(st.pGdpRec, recp, c.gdpHeads, c.gdpVDim, 1u);
       g.barrier();
       GdpGnPush gp{st.bGdpO.address, st.bZIn.address, lb.gdpONorm.address, st.bGdpO.address,
@@ -650,7 +710,54 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
       rec_batch_lin(g, st, lb.gdpOExl, st.bGdpO.address, st.bU.address, H, 0u, T);
     } else {
       const bool shareD = lb.dsaQExl.isSq4 && lb.dsaKExl.isSq4 && lb.dsaVExl.isSq4;
-      if (shareD) {
+      const bool denseBatchDsa = !shareD && !lb.dsaQExl.isSq4 && !lb.dsaKExl.isSq4 && !lb.dsaVExl.isSq4 &&
+                                 (pos + T <= c.dsaTopK);
+      if (denseBatchDsa) {
+        const uint32_t sStride = st.aRecSlotStride;
+        const uint64_t baseSl = st.bARec.address;
+        const uint64_t slStep = uint64_t(NcState::BMAX) * uint64_t(sStride);
+        rec_batch_quant_to(g, st, lb.dsaQExl, st.bX.address, T, baseSl + 0ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.dsaKExl, st.bX.address, T, baseSl + 1ull * slStep, sStride);
+        rec_batch_quant_to(g, st, lb.dsaVExl, st.bX.address, T, baseSl + 2ull * slStep, sStride);
+        for (uint32_t t = 0; t < T; ++t) {
+          rec_f16_mv(g, st, lb.dsaIdxWk, st.bX.address + uint64_t(t) * H * 4ull,
+                     st.bDsaIdxK.address + uint64_t(t) * c.dsaDim * 4ull, H, c.dsaDim);
+        }
+        if (!st.kvQ4) {
+          for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t tp = pos + t;
+            g.copy(st.bDsaK, uint64_t(t) * dsaKv * 4ull, lb.dsaKCache, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+            g.copy(st.bDsaV, uint64_t(t) * dsaKv * 4ull, lb.dsaVCache, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
+          }
+        }
+        g.barrier();
+        rec_batch_gemv_at(g, st, lb.dsaQExl, baseSl + 0ull * slStep, sStride, st.bDsaQ.address, dsaQ, 0u, T);
+        rec_batch_gemv_at(g, st, lb.dsaKExl, baseSl + 1ull * slStep, sStride, st.bDsaK.address, dsaKv, 0u, T);
+        rec_batch_gemv_at(g, st, lb.dsaVExl, baseSl + 2ull * slStep, sStride, st.bDsaV.address, dsaKv, 0u, T);
+        if (st.kvQ4) {
+          DsaLnPush knp{st.bDsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                        st.bDsaIdxK.address, c.dsaDim, c.dsaEps};
+          g.dispatch(st.pDsaLn, knp, T, 1u, 1u);
+        } else {
+          DsaLnPush knp{st.bDsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                        lb.dsaIdxKCache.address + uint64_t(pos) * c.dsaDim * 4ull, c.dsaDim, c.dsaEps};
+          g.dispatch(st.pDsaLn, knp, T, 1u, 1u);
+        }
+        g.barrier();
+        if (st.kvQ4) {
+          DsaKvWrQ4Push kwp{st.bDsaK.address, st.bDsaV.address, st.bDsaIdxK.address,
+                            lb.dsaKCache.address, lb.dsaVCache.address, lb.dsaIdxKCache.address,
+                            pos, c.headDim, c.dsaDim, 0u};
+          g.dispatch(st.pDsaKvWrQ4B, kwp, T, 1u, 1u);
+          g.barrier();
+        }
+        DsaAttnPush ap{st.bDsaQ.address, lb.dsaKCache.address, lb.dsaVCache.address, st.dsaSel.address,
+                       st.bDsaO.address, c.heads, c.headDim, pos, c.dsaTopK, 0u,
+                       1.0f / std::sqrt(float(c.headDim)), 0u};
+        g.dispatch(st.pDsaAttn, ap, T, c.heads, 1u);
+        g.barrier();
+        rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
+      } else if (shareD) {
         rec_batch_quant(g, st, lb.dsaQExl, st.bX.address, T);
         g.barrier();
         rec_batch_gemv(g, st, lb.dsaQExl, st.bDsaQ.address, dsaQ, 0u, T);
@@ -662,6 +769,7 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
         rec_batch_lin(g, st, lb.dsaKExl, st.bX.address, st.bDsaK.address, dsaKv, 0u, T);
         rec_batch_lin(g, st, lb.dsaVExl, st.bX.address, st.bDsaV.address, dsaKv, 0u, T);
       }
+      if (!denseBatchDsa) {
       for (uint32_t t = 0; t < T; ++t) {
         const uint32_t tp = pos + t;
         const uint64_t xT = st.bX.address + uint64_t(t) * H * 4ull;
@@ -710,6 +818,7 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
         g.barrier();
       }
       rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
+      }
     }
 
     WrWritePush wp{st.bStr.address, st.bU.address, lb.attnWrWrite.address, lb.attnWrRet.address,
@@ -728,6 +837,75 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
     if (c.isDenseFfn[L]) {
       rec_batch_lin(g, st, lb.denseW1, st.bX.address, st.bDenseH.address, c.sharedFf, 0u, T);
       rec_batch_relu2_lin(g, st, lb.denseW2, st.bDenseH.address, st.bU.address, H, T, c.relu2Clamp);
+    } else if (!lb.sharedW1.isSq4 && !lb.sharedW2.isSq4 && !lb.moeDown.isSq4 && !lb.moeUp.isSq4) {
+      // Batched + overlapped MoE schedule:
+      //   sharedW1/moeDown quants overlap; gemvs overlap; router topk/q1/accum batched over T tokens
+      //   with T*topK slots for indirect experts.
+      const uint32_t sStride = st.aRecSlotStride;
+      const uint64_t baseSl = st.bARec.address;
+      const uint64_t slStep = uint64_t(NcState::BMAX) * uint64_t(sStride);
+      const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
+      const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
+      const uint32_t nSlots = T * c.topK;
+      if (!dualSc) {
+        WrReadPush srp{st.bStrPre.address, lb.scWrRead.address, lb.scPreNorm.address, st.bXSc.address, H, S, 1u, c.eps};
+        g.dispatch(st.pWrRead, srp, T, 1u, 1u);
+        g.barrier();
+      }
+      // Phase 1: sharedW1 + moeDown quants
+      rec_batch_quant_to(g, st, lb.sharedW1, st.bX.address, T, baseSl + 0ull * slStep, sStride);
+      rec_batch_quant_to(g, st, lb.moeDown, st.bXSc.address, T, baseSl + 1ull * slStep, sStride);
+      g.barrier();
+      // Phase 2: sharedW1 + moeDown gemvs + router logits
+      rec_batch_gemv_at(g, st, lb.sharedW1, baseSl + 0ull * slStep, sStride, st.bDenseH.address, c.expertFf, 0u, T);
+      rec_batch_gemv_at(g, st, lb.moeDown, baseSl + 1ull * slStep, sStride, st.bMoeLatIn.address, c.expertLatent, 0u, T);
+      RouterLogitsPush rlpAll{st.bXSc.address, lb.moeGate.address, st.moeLogits.address, H, c.experts};
+      g.dispatch(st.pRouterLg, rlpAll, c.experts, T, 1u);
+      g.barrier();
+      // Phase 3: relu2(denseH) + batched router top-K (grid T)
+      Relu2Push r2{st.bDenseH.address, st.bDenseH.address, T * c.expertFf, c.relu2Clamp};
+      g.dispatch(st.pRelu2, r2, (T * c.expertFf + 255u) / 256u, 1u, 1u);
+      RouterTopkPush rtpB{st.moeLogits.address, lb.moeBias.address, st.bMoeIdx.address, st.bMoeW.address,
+                          c.experts, c.topK, biasInScore ? 1u : 0u, c.routeScale};
+      g.dispatch(st.pRouterTk, rtpB, T, 1u, 1u);
+      g.barrier();
+      // Phase 4: sharedW2 quant + batched MoE q1 (grid T*topK, xSlot = slot/topK)
+      rec_batch_quant_to(g, st, lb.sharedW2, st.bDenseH.address, T, baseSl + 2ull * slStep, sStride);
+      MoeIndQuantPush q1p{st.bMoeLatIn.address, lb.moeDescW1.address, st.bMoeIdx.address, st.bMoeARec.address,
+                          c.expertLatent, c.expertLatent, aStrW1, 0u, c.relu2Clamp, c.topK};
+      g.dispatch(st.pMoeIndQ0, q1p, nSlots, 1u, 1u);
+      g.barrier();
+      // Phase 5: sharedW2 gemv + batched W1 expert gemv
+      rec_batch_gemv_at(g, st, lb.sharedW2, baseSl + 2ull * slStep, sStride, st.bUSh.address, H, 0u, T);
+      MoeIndGemvPush g1p{lb.moeDescW1.address, st.bMoeARec.address, st.bMoeExpH.address, st.bMoeIdx.address,
+                         c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
+      for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g1p, c.expertFf / 128u, nSlots, 1u);
+      g.barrier();
+      // Phase 6: batched q2
+      MoeIndQuantPush q2p{st.bMoeExpH.address, lb.moeDescW2.address, st.bMoeIdx.address, st.bMoeARec.address,
+                          c.expertFf, c.expertFf, aStrW2, 0u, c.relu2Clamp, 0u};
+      g.dispatch(st.pMoeIndQ1, q2p, nSlots, 1u, 1u);
+      g.barrier();
+      // Phase 7: batched W2 expert gemv
+      MoeIndGemvPush g2p{lb.moeDescW2.address, st.bMoeARec.address, st.bMoeExpOut.address, st.bMoeIdx.address,
+                         c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
+      for (uint32_t b : {2u, 25u, 3u}) g.dispatch(st.pMoeIndG[b], g2p, c.expertLatent / 128u, nSlots, 1u);
+      g.barrier();
+      // Phase 8: batched weighted accum + routed norm (grid T)
+      MoeAccumPush acp{st.bMoeExpOut.address, st.bMoeW.address, lb.moeLatNorm.address,
+                       st.bMoeLatOut.address, c.expertLatent, c.topK, 1u, c.eps};
+      g.dispatch(st.pMoeAccum, acp, T, 1u, 1u);
+      g.barrier();
+      // Phase 9: moeUp quant
+      rec_batch_quant_to(g, st, lb.moeUp, st.bMoeLatOut.address, T, baseSl + 3ull * slStep, sStride);
+      g.barrier();
+      // Phase 10: moeUp gemv
+      rec_batch_gemv_at(g, st, lb.moeUp, baseSl + 3ull * slStep, sStride, st.bURt.address, H, 0u, T);
+      g.barrier();
+      // Phase 11: residual add
+      VecAddPush va{st.bURt.address, st.bUSh.address, st.bU.address, T * H, 0u};
+      g.dispatch(st.pVecAdd, va, (T * H + 255u) / 256u, 1u, 1u);
+      g.barrier();
     } else {
       rec_batch_lin(g, st, lb.sharedW1, st.bX.address, st.bDenseH.address, c.expertFf, 0u, T);
       rec_batch_relu2_lin(g, st, lb.sharedW2, st.bDenseH.address, st.bUSh.address, H, T, c.relu2Clamp);
@@ -735,10 +913,8 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
       g.dispatch(st.pWrRead, srp, T, 1u, 1u);
       g.barrier();
       rec_batch_lin(g, st, lb.moeDown, st.bXSc.address, st.bMoeLatIn.address, c.expertLatent, 0u, T);
-      // Run per-token MoE routing + indirect experts (only 14.7% of model bytes!)
       const uint32_t aStrW1 = rec_stride_b(c.expertLatent, st.bodyRes);
       const uint32_t aStrW2 = rec_stride_b(c.expertFf, st.bodyRes);
-      // Batched router logits across all T tokens (grid.y = T)
       RouterLogitsPush rlpAll{st.bXSc.address, lb.moeGate.address, st.moeLogits.address, H, c.experts};
       g.dispatch(st.pRouterLg, rlpAll, c.experts, T, 1u);
       g.barrier();
@@ -968,7 +1144,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       g.barrier();
       if (prof) { g.submit_wait(); tGdp += ms(t0, now()); t0 = now(); g.begin(); }
       GdpConvPush cp{pf.qkv.address, lb.gdpConvW.address, lb.gdpConvState.address, pf.qkvC.address,
-                     T, dTot, c.gdpConvKernel, 0u};
+                     T, dTot, c.gdpConvKernel, 0u, 0ull, 0u, 0u};
       if (c.gdpConvKernel == 4u && (dTot % 4u) == 0u && T >= 128u) {
         g.dispatch(st.pGdpConv, cp, (dTot / 4u + 255u) / 256u, (T + 63u) / 64u, 1u);
         g.barrier();
@@ -979,7 +1155,8 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
       g.barrier();
       GdpRecPush recp{pf.qkvC.address, pf.aIn.address, pf.bIn.address, lb.gdpALog.address,
                       lb.gdpDtBias.address, lb.gdpRecState.address, pf.gdpO.address,
-                      T, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u};
+                      T, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u,
+                      0ull, 0u, 0u};
       if (c.gdpQkDim == 128u && c.gdpVDim == 64u && c.gdpHouseholder == 3u)
         g.dispatch(st.pGdpRecWy, recp, c.gdpHeads, 1u, 1u);
       else
@@ -1488,6 +1665,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
       lb.gdpRecState = gpu_.alloc(rsBytes, "nc_gdp_rst");
       lb.snapConv = gpu_.alloc(csBytes, "nc_gdp_scst");
       lb.snapRec = gpu_.alloc(rsBytes, "nc_gdp_srst");
+      lb.snapConvMid = gpu_.alloc(csBytes, "nc_gdp_scstm");
+      lb.snapRecMid = gpu_.alloc(rsBytes, "nc_gdp_srstm");
       gpu_.fill_zero(lb.gdpConvState);
       gpu_.fill_zero(lb.gdpRecState);
     }
@@ -1687,7 +1866,7 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   const uint32_t maxTopK = std::max(c.topK, 1u);
   st.denseH = gpu_.alloc(uint64_t(maxFf) * 4ull, "nc_denseh");
   st.moeLatIn = gpu_.alloc(uint64_t(maxLat) * 4ull, "nc_moeli");
-  st.moeLogits = gpu_.alloc(uint64_t(std::max(c.experts, 1u)) * 4ull, "nc_moelg");
+  st.moeLogits = gpu_.alloc(uint64_t(NcState::BMAX) * std::max(c.experts, 1u) * 4ull, "nc_moelg");
   st.moeIdx = gpu_.alloc(uint64_t(maxTopK) * 4ull, "nc_moei");
   st.moeW = gpu_.alloc(uint64_t(maxTopK) * 4ull, "nc_moew");
   st.moeExpH = gpu_.alloc(uint64_t(maxTopK) * maxFf * 4ull, "nc_moeeh");
@@ -1722,9 +1901,15 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.bDenseH = gpu_.alloc(B * maxFf * 4ull, "nc_b_dh");
     st.bMoeLatIn = gpu_.alloc(B * maxLat * 4ull, "nc_b_mli");
     st.bMoeLatOut = gpu_.alloc(B * maxLat * 4ull, "nc_b_mlo");
-    st.bARec = gpu_.alloc(B * st.aRecSlotStride, "nc_b_arec");
+    st.bARec = gpu_.alloc(B * 4ull * st.aRecSlotStride, "nc_b_arec");
     st.bLogits = gpu_.alloc(B * c.vocab * 4ull, "nc_b_logits");
     st.bLastHidAll = gpu_.alloc(B * H * 4ull, "nc_b_lhid");
+    st.bMoeIdx = gpu_.alloc(B * maxTopK * 4ull, "nc_b_moei");
+    st.bMoeW = gpu_.alloc(B * maxTopK * 4ull, "nc_b_moew");
+    st.bMoeARec = gpu_.alloc(B * maxTopK * rec_stride_b(std::max(maxFf, maxLat), st.bodyRes) + 64ull, "nc_b_moearec");
+    st.bMoeExpH = gpu_.alloc(B * maxTopK * std::max(c.expertFf, 1u) * 4ull, "nc_b_moeeh");
+    st.bMoeExpOut = gpu_.alloc(B * maxTopK * maxLat * 4ull, "nc_b_moeeo");
+    st.bDsaIdxK = gpu_.alloc(B * std::max(c.dsaDim, 1u) * 4ull, "nc_b_dsaik");
   }
 
   st.ready = true;
@@ -1743,6 +1928,7 @@ void Model::nemochonk_reset() {
   }
   if (st.mtp.loaded) gpu_.fill_zero(st.mtp.lastHid);
   st.hasSnap = false;
+  st.hasMidSnap = false;
   pos_ = 0;
 }
 
@@ -1802,12 +1988,13 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       rec_exl3_gemv_slot(gpu_, st, lb.gdpOGateExl, st.zIn.address, shareGdp ? 0u : 3u, 0u);
       pBar(2);
       GdpConvPush cp{st.qkv.address, lb.gdpConvW.address, lb.gdpConvState.address, st.qkvConv.address,
-                     1u, dTot, c.gdpConvKernel, 0u};
+                     1u, dTot, c.gdpConvKernel, 0u, 0ull, 0u, 0u};
       gpu_.dispatch(st.pGdpConv, cp, (dTot + 255u) / 256u, 1u, 1u);
       pBar(2);
       GdpRecPush recp{st.qkvConv.address, st.aIn.address, st.bIn.address, lb.gdpALog.address,
                       lb.gdpDtBias.address, lb.gdpRecState.address, st.gdpO.address,
-                      1u, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u};
+                      1u, c.gdpHeads, c.gdpQkDim, c.gdpVDim, c.gdpHouseholder, dTot, 0.0f, 0u,
+                      0ull, 0u, 0u};
       gpu_.dispatch(st.pGdpRec, recp, c.gdpHeads, c.gdpVDim, 1u);
       pBar(2);
       GdpGnPush gp{st.gdpO.address, st.zIn.address, lb.gdpONorm.address, st.gdpO.address,
@@ -2033,18 +2220,25 @@ void Model::nemochonk_prefill(const std::vector<uint32_t> &ids) {
 void Model::nemochonk_verify_forward(const std::vector<uint32_t> &tokens,
                                      std::vector<std::vector<float>> &outLogits) {
   NcState &st = nc_state(this);
-  // Snapshot GDP recurrent + conv state (~60 MiB live+snap across 32 layers) before advancing.
-  gpu_.begin();
-  for (auto &lb : st.layers) {
-    if (lb.gdpConvState.buffer) gpu_.copy(lb.gdpConvState, 0, lb.snapConv, 0, lb.gdpConvState.size);
-    if (lb.gdpRecState.buffer) gpu_.copy(lb.gdpRecState, 0, lb.snapRec, 0, lb.gdpRecState.size);
+  const bool batchPath = (tokens.size() >= 2 && tokens.size() <= NcState::BMAX);
+  const bool midSnap = env_flag("ENGINE_NC_MID_SNAP", true);
+  // Snapshot GDP conv+rec state before advancing, except T==2 batch where keep=1
+  // restores the mid-state captured during the batch (replay-free).
+  if (!batchPath || tokens.size() != 2 || !midSnap) {
+    gpu_.begin();
+    for (auto &lb : st.layers) {
+      if (lb.gdpConvState.buffer) gpu_.copy(lb.gdpConvState, 0, lb.snapConv, 0, lb.gdpConvState.size);
+      if (lb.gdpRecState.buffer) gpu_.copy(lb.gdpRecState, 0, lb.snapRec, 0, lb.gdpRecState.size);
+    }
+    gpu_.submit_wait();
   }
-  gpu_.submit_wait();
   st.snapPos = pos_;
   st.hasSnap = true;
+  st.hasMidSnap = false;
 
-  if (tokens.size() >= 2 && tokens.size() <= NcState::BMAX) {
-    run_nc_batch(gpu_, ck_, st, pos_, tokens, &outLogits);
+  if (batchPath) {
+    st.hasMidSnap = midSnap;
+    run_nc_batch(gpu_, ck_, st, pos_, tokens, &outLogits, /*captureMidSnap=*/midSnap);
   } else {
     outLogits.clear();
     outLogits.reserve(tokens.size());
@@ -2058,24 +2252,39 @@ void Model::nemochonk_verify_commit(const std::vector<uint32_t> &tokens, uint32_
   NcState &st = nc_state(this);
   if (!st.hasSnap) return;
   if (keep < tokens.size()) {
-    // Restore exact GDP state & pos_, replay ONLY the accepted prefix (batched, no lm_head)!
-    gpu_.begin();
-    for (auto &lb : st.layers) {
-      if (lb.gdpConvState.buffer) gpu_.copy(lb.snapConv, 0, lb.gdpConvState, 0, lb.gdpConvState.size);
-      if (lb.gdpRecState.buffer) gpu_.copy(lb.snapRec, 0, lb.gdpRecState, 0, lb.gdpRecState.size);
-    }
-    gpu_.submit_wait();
-    pos_ = st.snapPos;
-    if (keep == 1) {
-      (void)nemochonk_step(tokens[0], -2);
-    } else if (keep >= 2 && keep <= NcState::BMAX) {
-      std::vector<uint32_t> pfx(tokens.begin(), tokens.begin() + keep);
-      run_nc_batch(gpu_, ck_, st, pos_, pfx, nullptr);
+    if (keep == 1 && st.hasMidSnap) {
+      // Replay-free rollback: restore post-token-0 GDP state captured during batch verify.
+      gpu_.begin();
+      for (auto &lb : st.layers) {
+        if (lb.gdpConvState.buffer) gpu_.copy(lb.snapConvMid, 0, lb.gdpConvState, 0, lb.gdpConvState.size);
+        if (lb.gdpRecState.buffer) gpu_.copy(lb.snapRecMid, 0, lb.gdpRecState, 0, lb.gdpRecState.size);
+      }
+      if (st.mtp.loaded) {
+        gpu_.copy(st.bLastHidAll, 0, st.mtp.lastHid, 0, uint64_t(ck_.config().hidden) * 4ull);
+      }
+      gpu_.submit_wait();
+      pos_ = st.snapPos + 1u;
     } else {
-      for (uint32_t i = 0; i < keep; ++i) (void)nemochonk_step(tokens[i], -2);
+      // Restore exact GDP state & pos_, replay ONLY the accepted prefix (batched, no lm_head)!
+      gpu_.begin();
+      for (auto &lb : st.layers) {
+        if (lb.gdpConvState.buffer) gpu_.copy(lb.snapConv, 0, lb.gdpConvState, 0, lb.gdpConvState.size);
+        if (lb.gdpRecState.buffer) gpu_.copy(lb.snapRec, 0, lb.gdpRecState, 0, lb.gdpRecState.size);
+      }
+      gpu_.submit_wait();
+      pos_ = st.snapPos;
+      if (keep == 1) {
+        (void)nemochonk_step(tokens[0], -2);
+      } else if (keep >= 2 && keep <= NcState::BMAX) {
+        std::vector<uint32_t> pfx(tokens.begin(), tokens.begin() + keep);
+        run_nc_batch(gpu_, ck_, st, pos_, pfx, nullptr);
+      } else {
+        for (uint32_t i = 0; i < keep; ++i) (void)nemochonk_step(tokens[i], -2);
+      }
     }
   }
   st.hasSnap = false;
+  st.hasMidSnap = false;
 }
 
 std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos) {

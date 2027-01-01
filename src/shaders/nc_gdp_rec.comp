@@ -14,6 +14,9 @@ layout(push_constant, scalar) uniform P {
   uint T, H, Dk, Dv, Ph, dTot;
   float decayMin;
   uint hasDecayMin;
+  uint64_t snapOut;   // optional mid-state snapshot (0 = disabled)
+  uint snapT;         // snapshot after processing token index snapT
+  uint pad2;
 } p;
 
 void main() {
@@ -67,6 +70,9 @@ void main() {
       qv *= inversesqrt(qNorm2 + 1e-6) * qScale;
       float ot = subgroupAdd(dot(s, qv));
       if (lane == 0u) F32(oPtr).v[0] = ot;
+      if (p.snapOut != uint64_t(0) && t == p.snapT) {
+        F4(p.snapOut + (uint64_t(h) * uint64_t(p.Dv) + uint64_t(iv)) * 128ul * 4ul).v[lane] = s;
+      }
 
       rowBase += rowStep;
       aPtr += aStep;
@@ -116,6 +122,13 @@ void main() {
     float ot = subgroupAdd(s0*q0 + s1*q1 + s2*q2 + s3*q3) * qInv;
     if (lane == 0u) {
       F32(p.out_ + (uint64_t(t) * uint64_t(p.H) + h) * uint64_t(p.Dv) * 4ul).v[iv] = ot;
+    }
+    if (p.snapOut != uint64_t(0) && t == p.snapT) {
+      uint64_t sb = p.snapOut + (uint64_t(h) * uint64_t(p.Dv) + uint64_t(iv)) * uint64_t(p.Dk) * 4ul;
+      if (lane +  0u < p.Dk) F32(sb).v[lane +  0u] = s0;
+      if (lane + 32u < p.Dk) F32(sb).v[lane + 32u] = s1;
+      if (lane + 64u < p.Dk) F32(sb).v[lane + 64u] = s2;
+      if (lane + 96u < p.Dk) F32(sb).v[lane + 96u] = s3;
     }
   }
 

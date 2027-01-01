@@ -14,7 +14,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t x, desc, sel, out_;
   uint K, xStride, outStride, xShared;
   float clampScale;
-  uint pad_;
+  uint topK; // >0: batch mode, xSlot = slot / topK
 } p;
 
 shared float shMax[8];
@@ -47,7 +47,7 @@ void main() {
   uint expert = U32(p.sel).v[slot];
   uint64_t dBase = p.desc + uint64_t(expert) * 32ul;
   uint64_t suhAddr = U64(dBase + 8ul).v[0];
-  uint xSlot = (p.xShared != 0u) ? 0u : slot;
+  uint xSlot = (p.xShared != 0u) ? 0u : ((p.topK != 0u) ? (slot / p.topK) : slot);
   uint64_t xBase = p.x + uint64_t(xSlot) * uint64_t(p.xStride) * 4ul;
   bool useLds = (p.K <= 8192u);
 
