@@ -1,0 +1,228 @@
+#version 460
+// Zero-sync GPU MoE bucketing for NemoChonk prefill.
+// Replaces host download(moeIdx) -> CPU bucket sort -> upload(pairs/tiles) (28 syncs/chunk)
+// with ONE dispatch per MoE layer. Host reads only the 8-word control block after.
+//
+// Inputs:  moeIdx [T*topK]  (expert per pair), expOrder [E] (trellis-ascending order).
+// Outputs: pairExp/pairTok/pairDst  [nbMax * maxPairs]   (per-batch slots)
+//          tilesW1/tilesW2          [nbMax * tileCap]     ({expert, pairStart, count, pad})
+//          ctrl [8]:  ctrl[0]=nBatches, ctrl[1]=nTilesW1Batch0, ... ctrl[5]=nTilesW1Batch4
+//                     (nBatches <= 6 at T=4096/topK=10/maxPairs=8192)
+// Tile split mirrors host logic: tileM=128 for T>=4096 else 64 (T>=1024) else 32.
+// Within-expert pair order is atomic (non-deterministic) - safe: accum sums by dstSlot.
+// Grid: (1,1,1), local_size_x = 512.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 512) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t moeIdx, expOrder, expBits, pairExp, pairTok, pairDst, tilesW1, tilesW2, ctrl;
+  uint T, topK, E, tileM;
+  uint maxPairs, nbMax, tileCap, pad_;
+} p;
+
+const uint E_CAP = 512u;   // production E=512
+const uint NB_CAP = 16u;   // max batches (T=8192, topK=10, maxPairs=8192 -> <=11)
+
+shared uint sCnt[E_CAP];   // per-expert pair count (expert-id space)
+shared uint sRankCnt[E_CAP]; // count indexed by RANK (expOrder order)
+shared uint sRankBase[E_CAP]; // exclusive prefix (rank space) = sorted base
+shared uint sRankExp[E_CAP];  // expert id indexed by RANK
+shared uint sCursor[E_CAP];   // scatter cursor (rank space)
+shared uint sWaveTot[16];
+shared uint sWaveBase[16];
+shared uint sBatchBase[NB_CAP];
+shared uint sBatchEnd[NB_CAP];
+shared uint sBStart[NB_CAP];  // per-batch global start (disjoint from sCtrl!)
+shared uint sSegCnt[NB_CAP * 3u];
+shared uint sSegStart[NB_CAP * 3u];
+shared uint sSegCursor[NB_CAP * 3u];
+shared uint sCtrl[16];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nPairs = p.T * p.topK;
+
+  if (tid < 16u) sCtrl[tid] = 0u;
+  for (uint e = tid; e < p.E; e += 512u) sCnt[e] = 0u;
+  // Init batch bookkeeping: slot bases + default end boundaries
+  for (uint b = tid; b < p.nbMax; b += 512u) {
+    sBatchBase[b] = b * p.maxPairs;
+    sBatchEnd[b] = nPairs;
+  }
+  for (uint i = tid; i < p.nbMax * 3u; i += 512u) {
+    sSegCnt[i] = 0u;
+    sSegCursor[i] = 0u;
+  }
+  barrier();
+
+  // Phase A: histogram (expert-id space)
+  for (uint i = tid; i < nPairs; i += 512u) {
+    uint e = min(U32(p.moeIdx).v[i], p.E - 1u);
+    atomicAdd(sCnt[e], 1u);
+  }
+  barrier();
+
+
+  // Copy to rank space
+  for (uint r = tid; r < p.E; r += 512u) {
+    uint e = U32(p.expOrder).v[r];
+    sRankExp[r] = e;
+    sRankCnt[r] = sCnt[e];
+  }
+  barrier();
+
+  // Phase B: exclusive scan over ranks (512 = 16 waves of 32)
+  {
+    uint r = sg * 32u + lane;
+    uint v = (r < p.E) ? sRankCnt[r] : 0u;
+    uint inc = subgroupInclusiveAdd(v);
+    if (lane == 31u) sWaveTot[sg] = inc;
+    barrier();
+    // serial chain of 16 wave totals by wave 0 (32 lanes; lane w < 16 handles w)
+    if (sg == 0u) {
+      if (lane < 16u) {
+        uint b = 0u;
+        for (uint w = 0u; w < lane; ++w) b += sWaveTot[w];
+        sWaveBase[lane] = b;
+      }
+    }
+    barrier();
+    uint exc = sWaveBase[sg] + (inc - v); // exclusive prefix for this lane's rank
+    if (r < p.E) sRankBase[r] = exc;
+  }
+  barrier();
+
+  // Batch split: walk ranks in order, fill batches up to maxPairs.
+  // Single-threaded walk over <= 512 ranks.
+  if (tid == 0u) {
+    uint nB = 0u;
+    uint batchFill = 0u;
+    for (uint r = 0u; r < p.E; ++r) {
+      uint c = sRankCnt[r];
+      if (batchFill + c > p.maxPairs && c <= p.maxPairs && batchFill > 0u) {
+        sBatchEnd[nB] = sRankBase[r];
+        nB += 1u;
+        if (nB >= p.nbMax) { nB = p.nbMax - 1u; break; }
+        batchFill = 0u;
+      }
+      batchFill += c;
+    }
+    sBatchEnd[nB] = nPairs;
+    sCtrl[0] = nB + 1u;
+  }
+  barrier();
+
+  // Tile emission: for each rank r with count>0, find its batch b (binary-free linear
+  // probe via sBatchEnd boundaries), emit {expert, pairStart, count} tiles split by tileM.
+  // pairStart is the GLOBAL sorted pair offset (batch-internal slot index used by the
+  // pair arrays is batchBase + (rankBase - batchGlobalStart); we store per-tile
+  // pairStart in BATCH-SLOT space so nc_moe_ind_quant_g / wmma read contiguously).
+  // Per-batch global start offsets into sBStart[b] (batch b covers global
+  // [sBStart[b], sBatchEnd[b]) in sorted-pair order). Only nB batches valid.
+  for (uint b = tid; b < p.nbMax; b += 512u) {
+    sBStart[b] = (b < sCtrl[0]) ? ((b == 0u) ? 0u : sBatchEnd[b - 1u]) : nPairs;
+  }
+  // sCtrl[1+b] untouched -> per-batch tile atomic counters stay zero.
+  barrier();
+
+  // Tile emission, bits-major within each batch (segments: 2b, 25b, 3b in tile order).
+  // Pass 1: count tiles per (batch, bitsSlot).
+  // bitsSlot: 0=2b, 1=25b, 2=3b (host dispatches one BITS-specialized wmma per segment).
+  // Need expert bits: not available here! Host passes desc? We approximate: the host
+  // tile segmentation already split per-bits via spans; GPU kernel cannot read desc bits.
+  // -> handled by push constant bitsMode? NO. See host: it uploads 3 SEPARATE tile
+  // arrays grouped by bits. Instead: host precomputes per-expert bitsSlot into expOrder
+  // sidecar? Cleanest: host uploads an expBits[E] u32 array; kernel reads it.
+  for (uint r = tid; r < p.E; r += 512u) {
+    uint cnt = sRankCnt[r];
+    if (cnt == 0u) continue;
+    uint b = 0u;
+    while (b + 1u < sCtrl[0] && sBStart[b + 1u] <= sRankBase[r]) b += 1u;
+    uint bitsSlot = U32(p.expBits).v[sRankExp[r]];   // 0/1/2 per expert (host-uploaded)
+    uint nTiles = (cnt + p.tileM - 1u) / p.tileM;
+    atomicAdd(sSegCnt[b * 3u + bitsSlot], nTiles);
+  }
+  barrier();
+  // exclusive scan of the 3*nB segment counters (batch-local: each batch starts at 0)
+  if (tid == 0u) {
+    for (uint b = 0u; b < sCtrl[0]; ++b) {
+      uint run = 0u;
+      for (uint k = 0u; k < 3u; ++k) {
+        uint c = sSegCnt[b * 3u + k];
+        sSegStart[b * 3u + k] = run;
+        run += c;
+      }
+    }
+  }
+  barrier();
+  // Pass 2: emit tiles into their (batch, bits) segment.
+  for (uint r = tid; r < p.E; r += 512u) {
+    uint cnt = sRankCnt[r];
+    if (cnt == 0u) continue;
+    uint b = 0u;
+    while (b + 1u < sCtrl[0] && sBStart[b + 1u] <= sRankBase[r]) b += 1u;
+    uint bitsSlot = U32(p.expBits).v[sRankExp[r]];
+    uint nTiles = (cnt + p.tileM - 1u) / p.tileM;
+    uint tIdx = atomicAdd(sSegCursor[b * 3u + bitsSlot], nTiles) + sSegStart[b * 3u + bitsSlot];
+    uint slotOff = sRankBase[r] - sBStart[b];
+    uint64_t tBase = p.tilesW1 + (uint64_t(b) * p.tileCap + tIdx) * 16ul;
+    uint64_t t2Base = p.tilesW2 + (uint64_t(b) * p.tileCap + tIdx) * 16ul;
+    for (uint i = 0u; i < nTiles; ++i) {
+      uint c = min(p.tileM, cnt - i * p.tileM);
+      uint st = slotOff + i * p.tileM;
+      U32(tBase + uint64_t(i) * 16ul).v[0] = sRankExp[r];
+      U32(tBase + uint64_t(i) * 16ul).v[1] = st;
+      U32(tBase + uint64_t(i) * 16ul).v[2] = c;
+      U32(tBase + uint64_t(i) * 16ul).v[3] = 0u;
+      U32(t2Base + uint64_t(i) * 16ul).v[0] = sRankExp[r];
+      U32(t2Base + uint64_t(i) * 16ul).v[1] = st;
+      U32(t2Base + uint64_t(i) * 16ul).v[2] = c;
+      U32(t2Base + uint64_t(i) * 16ul).v[3] = 0u;
+    }
+  }
+  barrier();
+
+  // Phase C: scatter pairs. Build inverse map exp -> rank first (thread owns rank).
+  // sCnt reused as expRank (counts no longer needed).
+  for (uint r = tid; r < p.E; r += 512u) {
+    uint e = sRankExp[r];
+    sCnt[e] = r; // expRank[e] = r
+  }
+  barrier();
+
+  // Per-expert batch + slot base (expert-id space), then atomic scatter.
+  for (uint e = tid; e < p.E; e += 512u) {
+    uint r = sCnt[e];
+    uint rb = sRankBase[r];
+    uint b = 0u;
+    while (b + 1u < sCtrl[0] && sBStart[b + 1u] <= rb) b += 1u;
+    sCursor[e] = sBatchBase[b] + (rb - sBStart[b]); // slot start for expert e
+  }
+  barrier();
+
+  for (uint i = tid; i < nPairs; i += 512u) {
+    uint e = min(U32(p.moeIdx).v[i], p.E - 1u);
+    uint t = i / p.topK;
+    uint slot = atomicAdd(sCursor[e], 1u);
+    U32(p.pairExp + uint64_t(slot) * 4ul).v[0] = e;
+    U32(p.pairTok + uint64_t(slot) * 4ul).v[0] = t;
+    U32(p.pairDst + uint64_t(slot) * 4ul).v[0] = i;
+  }
+  barrier();
+
+  // Publish control block: [0]=nBatches, [1+b]=pairsInBatch[b] (b<nbMax),
+  // [1+nbMax+3b+k]=tile count for batch b segment k (k: 0=2b,1=25b,2=3b).
+  if (tid == 0u) U32(p.ctrl).v[0] = sCtrl[0];
+  for (uint b = tid; b < p.nbMax; b += 512u) {
+    U32(p.ctrl).v[1u + b] = (b < sCtrl[0]) ? (sBatchEnd[b] - sBStart[b]) : 0u;
+  }
+  const uint ctrlHdr = 1u + p.nbMax;
+  for (uint i = tid; i < sCtrl[0] * 3u; i += 512u) {
+    U32(p.ctrl).v[ctrlHdr + i] = sSegCnt[i];
+  }
+}
