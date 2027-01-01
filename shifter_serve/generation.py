@@ -260,14 +260,26 @@ class Model:
             effort = body["reasoning"].get("effort")
 
         if getattr(self, "is_nemochonk", False):
-            kwargs.pop("enable_thinking", None)
+            # NemoChonk template understands reasoning_effort values such as
+            # "none" (thinking disabled) and "low"/"high"; map common aliases
+            # ("off", booleans, enable_thinking) so thinking-off actually works.
+            raw_enable = kwargs.pop("enable_thinking", None)
             kwargs.pop("preserve_thinking", None)
             if "bos_token" not in kwargs:
                 kwargs["bos_token"] = self.nemo_bos
             if "eos_token" not in kwargs:
                 kwargs["eos_token"] = self.nemo_eos
+            if effort is None:
+                effort = raw_enable if raw_enable is not None else body.get("enable_thinking")
+            if effort is None and getattr(self, "default_thinking", None) is False:
+                effort = "none"
             if effort is not None and "reasoning_effort" not in kwargs:
-                kwargs["reasoning_effort"] = str(effort)
+                eff_s = str(effort).strip().lower()
+                if eff_s in ("off", "none", "disabled", "false", "0"):
+                    eff_s = "none"
+                elif eff_s in ("true", "on", "1"):
+                    eff_s = "high"
+                kwargs["reasoning_effort"] = eff_s
             return kwargs
 
         if self.is_inkling:
@@ -945,7 +957,7 @@ class Model:
         prompt_text, when given, is the rendered prompt text published to GET /slots
         as the slot's prompt (llama.cpp detokenizes its prompt tokens instead)."""
         if skip_special_tokens is None:
-            skip_special_tokens = not (self.is_inkling or self.is_qwen4 or self.is_glimmer)
+            skip_special_tokens = not (self.is_inkling or self.is_qwen4 or self.is_glimmer or self.is_nemochonk)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)

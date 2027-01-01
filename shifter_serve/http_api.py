@@ -511,6 +511,9 @@ class Handler(BaseHTTPRequestHandler):
             return {"reasoning": reasoning, "content": content, "calls": calls,
                     "finish": finish, "usage": usage, "stats": stats}
         text, in_think, held, sent_content = "", thinking, "", ""
+        nemo_think = bool(getattr(m, "is_nemochonk", False))
+        open_tag = "[THINK]" if nemo_think else ""
+        close_tag = "[/THINK]" if nemo_think else THINK_CLOSE_TAG
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
@@ -522,13 +525,25 @@ class Handler(BaseHTTPRequestHandler):
             if on_delta is None or not delta:
                 continue
             held += delta
+            if nemo_think and not in_think:
+                if held.startswith(open_tag):
+                    held = held[len(open_tag):]
+                    in_think = True
+                elif open_tag.startswith(held):
+                    continue
             if in_think:
-                close_at = _think_close_index(held)
-                if close_at is not None:
-                    r, held = held[:close_at], held[close_at + len(THINK_CLOSE_TAG):].lstrip("\n")
+                close_at = held.find(close_tag) if nemo_think else _think_close_index(held)
+                if close_at is not None and close_at >= 0:
+                    r, held = held[:close_at], held[close_at + len(close_tag):].lstrip("\n")
                     if r:
                         on_delta("reasoning", r)
                     in_think = False
+                elif nemo_think:
+                    keep = len(close_tag) - 1
+                    if len(held) > keep:
+                        r, held = held[:-keep], held[-keep:]
+                        if r:
+                            on_delta("reasoning", r)
                 elif not THINK_CLOSE_TAG.startswith(held[-8:].lstrip()) or len(held) > 16:
                     keep = 8
                     r, held = held[:-keep], held[-keep:]
@@ -539,7 +554,7 @@ class Handler(BaseHTTPRequestHandler):
                     held = held.lstrip("\n")
                     if not held:
                         continue
-                if "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
+                if "<tool_call>" in text.split(close_tag)[-1]:
                     continue  # tool calls are sent whole at the end
                 safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
                 if safe:
@@ -549,7 +564,13 @@ class Handler(BaseHTTPRequestHandler):
         if finish is None:
             raise Preempted
         reasoning, content = "", text
-        if thinking:
+        if nemo_think and open_tag in text:
+            after = text.split(open_tag, 1)[1]
+            if close_tag in after:
+                reasoning, content = after.split(close_tag, 1)
+            else:
+                reasoning, content = after, ""
+        elif thinking:
             close_at = _think_close_index(text)
             if close_at is None:
                 close_at = text.find(THINK_CLOSE_TAG)
