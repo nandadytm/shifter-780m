@@ -15,7 +15,7 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
 | **Qwen4-35B-A3B (`EXL3 3.65bpw` ablit, 2-slot)** | `512K` dynamic paged `Q4`, `SQ5`, `MTP K=2` | — | **41.4 tok/s** *(+56% vs `K=0` `26.5`)* | **43.2 agg tok/s** *(`26.9 + 23.9`)* | `23.17 GiB` | Live tool call `40.4 tok/s` (`82.6%` accept); 4K needle `39.6 tok/s` (`ok`); LCB v6 `31/50 (62.0%)` |
 | **Qwen4-35B-A3B (`EXL3 3.65bpw` ablit, 1-slot)** | `128K` `Q8`, `SQ5`, `MTP K=3` | — | — | **41.6–51.5 tok/s** | `19.73 GiB` | Single-slot baseline (`K=3` MTP) |
 | **Qwen4-35B-A3B (`SHI4`, 1-slot)** | `128K` `Q8`, `MTP K=3` | **852–868 tok/s** *(4K chunk)* / **780–793** *(7K–9K)* | — | **36.3–39.5 tok/s** *(1K)* / **29.6–31.9** *(7K–9K)* | `24.3–24.6 GiB` | `~62.9%` avg MTP accept |
-| **Muse-Glimmer 1.5 30B (`EXL3 2.5bpw`)** | `DFlash-2` EXL3 + `LazyLLM` + `Q8_0`/`Q4_0` global KV | **450–550 tok/s** *(`LazyLLM`)* / **173.8** *(2K base)* | **6.2 tok/s** *(`161.4 ms/tok`, `+10.9%`)* | **21.3–26+ tok/s** *(`T=0.0` greedy/code; `-36 ms/rnd` `treeFa` @ 4K, `-35.6 ms/rnd` `DFlash pp16`)* · **12.1+ tok/s** *(`T=1.0` adaptive `treeN=12` + `useFa T>=8`)* | `9.47 GiB` *(8K)* / `-0.76–1.17 GiB` w/ `Q8`/`Q4` | 16-wave `V4` `global_load_b128` (`2–4bpw`), `400.9 MiB` 2-bit LM head proxy (`-8.9 ms/tok`, exact), tree-masked WMMA FA (`T>=8`), `DFlash pp16` default-on, `gemm32_pp`, 16-wave decode split, `MADV_HUGEPAGE` |
+| **Muse-Glimmer 1.5 30B (`EXL3 2.5bpw`)** | `DFlash-2` EXL3 + `LazyLLM` + `Q8_0`/`Q4_0` global KV | **469.6 tok/s** *(`LazyLLM=1` 4K, `8.72 s`)* / **178.0–178.2** *(4K dense, `22.98 s`)* / **181.2** *(2K dense, `11.30 s`)* | **6.2 tok/s** *(`161.4 ms/tok`, `+10.9%`)* | **29.4 tok/s** *(`PASTree-16` 4K, `71.1%` acc)* · **62.0 tok/s** *(`CompactSam` copy bursts)* · **12.1+ tok/s** *(`T=1.0` `treeN=12`)* | `9.43 GiB` *(`11.44` w/ DFlash)* | Fused `post_add+norm_quant`, `Qs`+`KV0/KV1` ping-pong FA (`-23.9%`), `40 KiB` single-pass `swig_q` (`-42.4%`), running-ptr branchless `gemm256`, `321.5 MiB` DFlash 2-bit head proxy (`12w`), `400.9 MiB` target head proxy, fused GU `T=1` |
 | **NemoChonk-Nano-95B-A7B (`EXL3 2.18bpw`)** | `64K` `Q4_0` DSA KV, `s125` MTP | **420.4–426.2 tok/s** *(4K)* / **421.3–421.9** *(16K)* | **18.0 tok/s** *(`~55 ms/tok`, `58+ GB/s` = 88% of 66.1 GB/s read ceiling)* | **15.6–15.7 tok/s** *(4K ctx)* · MTP `K=1` **18.6 tok/s** *(`5.4 ms` 65K SQ4 draft, `81.2 ms` verify, `1.0 ms` replay-free commit; 63% accept)* | `24.95 GiB` *(`25.86` w/ MTP, `25.96` 65K SQ4 dl)* | `CHUNK=4096` WMMA prefill (`TM=128` grouped MoE `T>=4096`, zero-sync GPU MoE bucketing, reg-only `5b/6b` unpack), `MAX_T=2` verify, wide router, WY GDP, zero `BO_VA` |
 | **NemoChonk-Nano-95B-A7B 2-slot (`EXL3 2.18bpw`, Round 8)** | `2 × 256K` `Q4_0` DSA KV + `Q8_0` indexer, `--spec-k 0` | **491.6 tok/s** *(4K, `+12.1%`)* · **479.0 tok/s** *(2K `W128`)* | **20.5 tok/s** *(`48.9 ms/tok`, `+10.8%`, `32/32` exact)* | **26.7 agg tok/s** *(`74.8 ms/step` live 2-slot w/ 4B GPU argmax, `+15.2%` vs Round 7; `24/24` exact on both slots)* | **26.52 GiB** *live GTT (`-371 MiB`, `1.48 GiB` free)* | `Q8_0` `dsaIdxKCache` (`-480 MiB` 2-slot) + `QSAQUAD` 4-lane scoring, `240 MiB` 2-bit LM head proxy (`-4.8 ms/tok`, exact), `MQA_DECODE=1`, 16-wave `b16` + `V4` `global_load_b128`, `W128_T=2048`, `pDsaLn` barrier overlap |
 
@@ -70,6 +70,17 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
 - **Fused `mlp_gate + mlp_up + SwiGLU` (`exl3_gemv_w16_gu`, `glimmer_exl3_gemm16_pp_gu`):** `T=1` fused GU (`64 VGPRs`, `16 waves/SIMD`, default on) keeps `24/24` exact (`5.9 tok/s` @ 4K ctx, `6.2 tok/s` short); `T≤16` `gemm16_pp_gu` (`80 VGPRs`, `12 waves/SIMD`, `96/96` exact on 4K real code) stays opt-in (`ENGINE_GLIMMER_FUSED_GU16=1`) as it was neutral vs unfused (`354.1/353.9` vs `353.8/357.2 ms/rnd`). Target `ENGINE_GLIMMER_PP16` returned to default `0` (`DFlash pp16` stays default on).
 - **`CompactSam` Wide Suffix Matcher (`src/prompt_lookup.hpp`) + `max_verify=32` (`gemm32_pp`):** `O(1)`-amortized suffix automaton (`32K` append in `27.6 ms`) supporting `W=24..31` copy bursts while DFlash tree stays capped at `12/16`. On a 1K-code + 18-token copy-burst prompt (`96/96` exact): **`33.52` (DFlash-only) → `47.41` (`max=15`) → `62.02 tok/s` (`max=31`, `100%` acc, `1.85×`)**.
 
+### 7. Glimmer Prefill Optimizations (`66146a7` + `5057da9`)
+- **`Qs` LDS + `KV0`/`KV1` Ping-Pong FlashAttention (`glimmer_attn_fa.comp`):** `60,416 B` total LDS cuts `VMEM 165 → 47`, `VGPRs 256 → 144` (`4 → 5 waves/SIMD`, `0` spills). 4K `fa` total: **`1,430.2 → 1,087.7 ms` (`-23.9%`)**.
+- **Single-Pass `40 KiB` SwiGLU Quantizer (`glimmer_exl3_quant.comp`):** Caches post-H128 FP16 values in `5120 × uvec2` LDS when `SWIGLU != 0` (`K ≤ 20480`). `swig_q`: **`138.6 → 79.8 ms/1K` (`-42.4%`)**.
+- **Fused `postnorm_add + next norm_quant` (`glimmer_post_add_nq.comp`):** Fuses both `pa1+nq2` and `pa2+next_nq4` (`29,184 B` LDS, `128 VGPRs`, `8 waves/SIMD`, `0` spills), removing the intermediate global `x` round-trip and barrier. Interleaved A/B vs `66146a7`: **2K `-150 ms`**, **4K `-328 ms` (`-82 ms/1K`)**.
+- **Branchless `gemm256` + Running Pointers (`glimmer_exl3_gemm256.comp`):** Branchless `mtActive == 4u` fast path plus running `xBase`/`wPtr` pointers across K-steps (`-18` insts, `-11` SALU, `Pre-Sched VGPRs 118 → 117`). Interleaved 4K A/B: **`23.113 → 23.009 s` / `23.096 → 22.980 s` (`-110 ms`)**.
+- **End-to-End Results (exact greedy `779` 2K, `4202` 4K, `2997` 4K `LazyLLM=1`):**
+  - 2K dense: `11.789 s (173.7 tok/s)` → `11.461 s (178.7)` → **`11.303 s (181.2 tok/s)`**
+  - 4K dense: `24.076–24.609 s (166.4–170.1 tok/s)` → `23.340 s (175.5)` → **`22.980–23.013 s (178.0–178.2 tok/s)`**
+  - 4K `LazyLLM=1`: `9.245 s (443.0 tok/s)` → `8.866 s (462.0)` → **`8.722 s (469.6 tok/s)`**
+- **Measured Ceiling & Dropped Experiments:** Raw `gfx1103` `v_wmma_i32_16x16x16_iu8` peak measured **`14.47 TOPS`** regs-only / **`14.15 TOPS`** LDS 1-barrier (vs `9.92 TOPS` in `gemm256`, capped by `8 waves/SIMD` at `57.3 KiB` LDS / `128 VGPRs` and `ds_load_2addr_b64` `lgkmcnt(0)` waits). Tested and dropped: `mul1_hash16` fold (already folded to `0x83dcd12d` by ACO), `KP_U32=16` (`-15.6%` bank conflicts) / `20` (neutral), `GROUP_N=1/2/6/8` (`4` is optimal), `kGlimmerChunkT=2048` (`-25 ms`, neutral), `KS=32` ping-pong (`-2.2%`, 2× barriers), `post_add_nq` FP16 `shH` (neutral), `deq_i8`+`i8gemm256` (`116.5 tok/s`).
+
 ---
 
 ## Build & Run
@@ -108,6 +119,19 @@ ENGINE_KV_Q4=1 ENGINE_EXL3_RES=0 ENGINE_HEAD_PROXY=1 ENGINE_NC_MQA_DECODE=1 RADV
   --host 0.0.0.0 --port 8084 \
   --capacity 524288 --num-slots 2 \
   --prefill-chunk 512 --max-prefill-chunk 2048 --spec-k 0
+```
+
+### Muse-Glimmer 1.5 30B EXL3 — `DFlash-2` + `LazyLLM` + `CompactSam`
+```sh
+ENGINE_PROMPT_LOOKUP=6 ENGINE_PROMPT_LOOKUP_MIN=4 ENGINE_PROMPT_LOOKUP_COOLDOWN=3 \
+ENGINE_GLIMMER_LAZY_PREFILL=1 RADV_PERFTEST=cswave32 \
+  .venv/bin/python serve.py \
+  --model /path/to/muse-glimmer-1.5-exl3-2.5bpw \
+  --draft /path/to/muse-glimmer-1.5-assistant-exl3-3.0bpw \
+  --engine build-nc/engine \
+  --name muse-glimmer \
+  --host 0.0.0.0 --port 8083 \
+  --capacity 131072 --spec-k 15
 ```
 
 ### Key Environment Toggles
