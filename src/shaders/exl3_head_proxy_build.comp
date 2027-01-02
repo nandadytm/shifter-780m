@@ -1,0 +1,126 @@
+#version 460
+// Chunked GPU builder for Basalt-style 2-bit symmetric LM head proxy + per-32 FP16 scale.
+// Operates directly on EXL3 mul1 trellis + svh in rotated x_rot = H128(x * suh) space:
+//   W_eff = W_trellis * H128 * diag(svh)
+// Zero temporary GTT allocation; dispatches in host-chunked n128-block slices.
+// Grid: (nBlks, K / 32, 1), local_size_x = 128 (4 waves).
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BITS = 6; // 2, 3, 4, 5, 6
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, svh, wq, sc;
+  uint K, N, blk0, nBlks;
+} p;
+
+shared float shW[32][129]; // 16,512 B: 32 K-rows x 128 N-cols (bank-conflict-free)
+
+uint quant_level(float w, float sh) {
+  if (sh == 0.0) return 2u;
+  return uint(clamp(int(floor(w / sh + 2.0)), 0, 3));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint blk = p.blk0 + gl_WorkGroupID.x;
+  uint g = gl_WorkGroupID.y;
+  uint NT = p.N >> 4u;
+  uint words = BITS * 8u;
+
+  // 1. Decode 2 kt-tiles x 8 nt-tiles = 16 trellis tiles (4096 weights) into shW[32][128]
+  for (uint e = tid; e < 4096u; e += 128u) {
+    uint tileIdx = e >> 8u; // 0..15
+    uint t = e & 255u;      // 0..255
+    uint kt_loc = tileIdx >> 3u; // 0..1
+    uint ni = tileIdx & 7u;      // 0..7
+    uint kt = g * 2u + kt_loc;
+    uint nt = blk * 8u + ni;
+    uint64_t tilePtr = p.trellis + uint64_t((kt * NT + nt) * words) * 4ul;
+
+    uint b0 = (t + 257u) * BITS - 16u;
+    uint b1 = b0 + 16u;
+    uint i0 = (b0 >> 5u) % words;
+    uint i1 = ((b1 - 1u) >> 5u) % words;
+    uint s0 = (0u - b1) & 31u;
+    uint64_t merged = (uint64_t(U32(tilePtr).v[i0]) << 32ul) | uint64_t(U32(tilePtr).v[i1]);
+    uint state = uint((merged >> s0) & 0xFFFFul);
+    uint h = mul1_hash16(state);
+    float bsum = float(dotPacked4x8EXT(h, 0x01010101u));
+    float w = (1024.0 + bsum) * MUL1_K_INV + MUL1_K_BIAS;
+
+    uint tl = t >> 3u;
+    uint tj = t & 7u;
+    uint tm = tl & 3u;
+    uint tcol = tl >> 2u;
+    uint n_loc = ni * 16u + tcol + ((tj >> 2u) * 8u);
+    uint k_loc = kt_loc * 16u + (tm * 2u) + (tj & 1u) + (((tj >> 1u) & 1u) * 8u);
+    shW[k_loc][n_loc] = w;
+  }
+  barrier();
+
+  // 2. Apply right H128 + svh across the 128 output columns for each of the 32 K-rows
+  uvec2 svp = V2U(p.svh + uint64_t(blk * 128u) * 2ul).v[lane];
+  vec4 sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+  uint c4 = lane * 4u;
+  for (uint r = sg; r < 32u; r += 4u) {
+    vec4 v = vec4(shW[r][c4 + 0u], shW[r][c4 + 1u], shW[r][c4 + 2u], shW[r][c4 + 3u]);
+    had128_wave(v, lane);
+    v *= sv;
+    shW[r][c4 + 0u] = v.x;
+    shW[r][c4 + 1u] = v.y;
+    shW[r][c4 + 2u] = v.z;
+    shW[r][c4 + 3u] = v.w;
+  }
+  barrier();
+
+  // 3. Thread tid owns output row (blk*128 + tid): fit 2-bit symmetric group & pack
+  float w[32];
+  float amax = 1e-9;
+  [[unroll]] for (uint l = 0u; l < 32u; ++l) {
+    float val = shW[l][tid];
+    w[l] = val;
+    amax = max(amax, abs(val));
+  }
+  float bestSh = float(float16_t(amax / 1.5));
+  float bestErr = 1e30;
+  for (uint cand = 0u; cand < 6u; ++cand) {
+    float s = (amax / 1.5) * (1.0 - 0.1 * float(cand));
+    float sh = float(float16_t(s));
+    float err = 0.0;
+    for (uint l = 0u; l < 32u; ++l) {
+      float diff = (float(quant_level(w[l], sh)) - 1.5) * sh - w[l];
+      err += diff * diff;
+    }
+    if (err < bestErr) {
+      bestErr = err;
+      bestSh = sh;
+    }
+  }
+
+  uint words2[2] = uint[2](0u, 0u);
+  [[unroll]] for (uint c = 0u; c < 2u; ++c) {
+    [[unroll]] for (uint ii = 0u; ii < 4u; ++ii) {
+      [[unroll]] for (uint bb = 0u; bb < 4u; ++bb) {
+        uint lv = quant_level(w[c * 16u + 4u * ii + bb], bestSh);
+        words2[c] |= lv << (8u * bb + 2u * ii);
+      }
+    }
+  }
+
+  uint row = blk * 128u + tid;
+  uint tile = row >> 5u;
+  uint rlane = row & 31u;
+  uint kPairs = p.K >> 6u;
+  uint wp = g >> 1u;
+  uint wh = g & 1u;
+  uint64_t baseEntry = (uint64_t(tile) * uint64_t(kPairs) + uint64_t(wp)) * 32ul + uint64_t(rlane);
+  uint64_t wPtr = p.wq + (baseEntry * 4ul + uint64_t(wh) * 2ul) * 4ul;
+  U32(wPtr).v[0] = words2[0];
+  U32(wPtr).v[1] = words2[1];
+  uint64_t sPtr = p.sc + (baseEntry * 2ul + uint64_t(wh)) * 2ul;
+  F16(sPtr).v[0] = float16_t(bestSh);
+}

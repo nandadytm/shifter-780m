@@ -1,12 +1,14 @@
 #version 460
-// NemoChonk DSA Lightning Indexer scorer:
+// NemoChonk DSA Lightning Indexer scorer with QSAQUAD (4 lanes/key, 8 keys/Wave32, 32 keys/WG):
 //   score[t, s] = sum_{h=0..idxH-1} max(0.0, dot(qIdx[t, h], kIdx[s])) * (wRaw[t, h] * weightScale)
 // for s <= pos0 + t; else -1e30.
-// Grid: ((kvLen + 3) / 4, T, 1), local_size_x = 128 (4 subgroups = 4 key positions / WG).
+// IDX_FMT: 0 = FP32 (512 B/key), 1 = FP16 (256 B/key), 2 = Q8_0 (136 B/key for idxD=128).
+// Grid: ((kvLen + 31) / 32, T, 1), local_size_x = 128 (4 waves x 8 keys/wave = 32 keys/WG).
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 128) in;
-layout(constant_id = 0) const uint IDX_FP16 = 0;
+layout(constant_id = 0) const uint IDX_FMT = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIdx, kIdx, wRaw, scores;
@@ -14,37 +16,117 @@ layout(push_constant, scalar) uniform P {
   float weightScale;
 } p;
 
+shared vec4 ShQ[4][32]; // 2,048 B: Q[idxH <= 4, idxD = 128]
+shared float ShW[4];    //    16 B: wRaw[t, h] * weightScale
+
 void main() {
+  uint tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
-  uint s = gl_WorkGroupID.x * 4u + sg;
   uint t = gl_WorkGroupID.y;
-  if (s >= p.kvLen) return;
+  uint64_t qBase = p.qIdx + uint64_t(t) * uint64_t(p.idxH) * uint64_t(p.idxD) * 4ul;
+  uint64_t wBase = p.wRaw + uint64_t(t) * uint64_t(p.idxH) * 4ul;
+  uint64_t sBase = p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul;
 
-  if (s > p.pos0 + t) {
-    if (lane == 0u) {
-      F32(p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul).v[s] = -1e30;
+  if (p.idxD == 128u && p.idxH <= 4u) {
+    // Cooperatively load Q[idxH, 128] (<= 128 vec4s) and W[idxH] into LDS once per WG
+    uint qhIdx = tid >> 5u;
+    uint qd4 = tid & 31u;
+    if (qhIdx < p.idxH) {
+      ShQ[qhIdx][qd4] = F4(qBase + uint64_t(qhIdx) * 512ul).v[qd4];
+    }
+    if (tid < p.idxH) {
+      ShW[tid] = F32(wBase).v[tid] * p.weightScale;
+    }
+    barrier();
+
+    // QSAQUAD: 4 lanes per key (j4 = 0..3 owns 32 dims = 1 Q8_0 block = 8 vec4s), 8 keys per Wave32
+    uint slot = lane >> 2u;
+    uint j4 = lane & 3u;
+    uint s = gl_WorkGroupID.x * 32u + sg * 8u + slot;
+    bool inBounds = (s < p.kvLen);
+    bool causalOk = inBounds && (s <= p.pos0 + t);
+
+    vec4 kk[8];
+    if (causalOk) {
+      if (IDX_FMT == 2u) {
+        // Q8_0: 128 int8 codes + 4 FP16 scales = 136 B/key (8-byte aligned!)
+        uint64_t kBase = p.kIdx + uint64_t(s) * 136ul;
+        float sc = float(F16(kBase + 128ul).v[j4]);
+        uint64_t kb = kBase + uint64_t(j4) * 32ul;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          uvec2 w2 = V2U(kb).v[i];
+          kk[i * 2u + 0u] = unpackSnorm4x8(w2.x) * sc;
+          kk[i * 2u + 1u] = unpackSnorm4x8(w2.y) * sc;
+        }
+      } else if (IDX_FMT == 1u) {
+        uint64_t kb = p.kIdx + uint64_t(s) * 256ul + uint64_t(j4) * 64ul;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+          uvec2 h2 = V2U(kb).v[i];
+          kk[i] = vec4(unpackHalf2x16(h2.x), unpackHalf2x16(h2.y));
+        }
+      } else {
+        uint64_t kb = p.kIdx + uint64_t(s) * 512ul + uint64_t(j4) * 128ul;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+          kk[i] = F4(kb).v[i];
+        }
+      }
+    } else {
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) kk[i] = vec4(0.0);
+    }
+
+    uint qb = j4 * 8u;
+    float total = 0.0;
+    for (uint h = 0u; h < p.idxH; ++h) {
+      float c = ((dot(kk[0], ShQ[h][qb + 0u]) + dot(kk[1], ShQ[h][qb + 1u]))
+               + (dot(kk[2], ShQ[h][qb + 2u]) + dot(kk[3], ShQ[h][qb + 3u])))
+              + ((dot(kk[4], ShQ[h][qb + 4u]) + dot(kk[5], ShQ[h][qb + 5u]))
+               + (dot(kk[6], ShQ[h][qb + 6u]) + dot(kk[7], ShQ[h][qb + 7u])));
+      // Wave-uniform 2-shuffle quad reduction across j4 = 0..3
+      c += subgroupShuffleXor(c, 2u);
+      c += subgroupShuffleXor(c, 1u);
+      total += max(0.0, c) * ShW[h];
+    }
+
+    if (j4 == 0u && inBounds) {
+      F32(sBase).v[s] = causalOk ? total : -1e30;
     }
     return;
   }
 
-  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(p.idxD) * (IDX_FP16 != 0u ? 2ul : 4ul);
-  uint64_t qBase = p.qIdx + uint64_t(t) * uint64_t(p.idxH) * uint64_t(p.idxD) * 4ul;
-  uint64_t wBase = p.wRaw + uint64_t(t) * uint64_t(p.idxH) * 4ul;
-
+  // Generic fallback for non-128 idxD or idxH > 4 (32 keys/WG, 4 lanes/key)
+  uint slot = lane >> 2u;
+  uint j4 = lane & 3u;
+  uint s = gl_WorkGroupID.x * 32u + sg * 8u + slot;
+  bool inBounds = (s < p.kvLen);
+  bool causalOk = inBounds && (s <= p.pos0 + t);
+  uint rowBytes = (IDX_FMT == 2u) ? (p.idxD + (p.idxD >> 5u) * 2u)
+                : ((IDX_FMT == 1u) ? (p.idxD * 2u) : (p.idxD * 4u));
+  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(rowBytes);
   float total = 0.0;
   for (uint h = 0u; h < p.idxH; ++h) {
     float acc = 0.0;
-    uint64_t qh = qBase + uint64_t(h) * uint64_t(p.idxD) * 4ul;
-    for (uint d = lane; d < p.idxD; d += 32u) {
-      float kv = (IDX_FP16 != 0u) ? float(F16(kBase).v[d]) : F32(kBase).v[d];
-      acc += F32(qh).v[d] * kv;
+    if (causalOk) {
+      uint64_t qh = qBase + uint64_t(h) * uint64_t(p.idxD) * 4ul;
+      for (uint d = j4; d < p.idxD; d += 4u) {
+        float kv;
+        if (IDX_FMT == 2u) {
+          float sc = float(F16(kBase + uint64_t(p.idxD)).v[d >> 5u]) * (1.0 / 127.0);
+          kv = float(I8(kBase).v[d]) * sc;
+        } else if (IDX_FMT == 1u) {
+          kv = float(F16(kBase).v[d]);
+        } else {
+          kv = F32(kBase).v[d];
+        }
+        acc += F32(qh).v[d] * kv;
+      }
     }
-    float dotv = subgroupAdd(acc);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
     float w = F32(wBase).v[h] * p.weightScale;
-    total += max(0.0, dotv) * w;
+    total += max(0.0, acc) * w;
   }
-  if (lane == 0u) {
-    F32(p.scores + uint64_t(t) * uint64_t(p.scoreStride) * 4ul).v[s] = total;
+  if (j4 == 0u && inBounds) {
+    F32(sBase).v[s] = causalOk ? total : -1e30;
   }
 }

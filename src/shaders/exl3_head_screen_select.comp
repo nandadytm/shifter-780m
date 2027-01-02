@@ -1,0 +1,102 @@
+#version 460
+// Stage 1.5 of Two-Stage 2-Bit LM Head Screening:
+// Reduces per-32-row tileMax into per-128-row EXL3 block maxes, finds global max m,
+// and emits all surviving 128-row block indices with blkMax >= m - delta (capped at maxBlocks
+// via exact threshold tightening if > maxBlocks survive).
+// Grid: (T, 1, 1), local_size_x = 512 (16 waves).
+#include "common.glsl"
+
+layout(local_size_x = 512) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t tileMax, survBlocks, survCount;
+  uint nTiles, nBlocks, maxBlocks;
+  float delta;
+} p;
+
+shared float sBlkMax[4096]; // supports N <= 524,288 (4096 x 128-row blocks)
+shared float sWMax[16];
+shared uint sCnt;
+shared float sLo, sHi;
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint64_t tmBase = p.tileMax + uint64_t(t) * uint64_t(p.nTiles) * 4ul;
+  uint64_t sbBase = p.survBlocks + uint64_t(t) * uint64_t(p.maxBlocks) * 4ul;
+
+  float lmax = -1e30;
+  for (uint b = tid; b < p.nBlocks; b += 512u) {
+    uint t0 = b * 4u;
+    float m = F32(tmBase).v[t0 + 0u];
+    if (t0 + 1u < p.nTiles) m = max(m, F32(tmBase).v[t0 + 1u]);
+    if (t0 + 2u < p.nTiles) m = max(m, F32(tmBase).v[t0 + 2u]);
+    if (t0 + 3u < p.nTiles) m = max(m, F32(tmBase).v[t0 + 3u]);
+    sBlkMax[b] = m;
+    lmax = max(lmax, m);
+  }
+  lmax = subgroupMax(lmax);
+  if (lane == 0u) sWMax[sg] = lmax;
+  if (tid == 0u) sCnt = 0u;
+  barrier();
+
+  float gmax = -1e30;
+  if (sg == 0u) {
+    gmax = subgroupMax(lane < 16u ? sWMax[lane] : -1e30);
+    if (lane == 0u) sWMax[0] = gmax;
+  }
+  barrier();
+  gmax = sWMax[0];
+
+  float thresh = gmax - p.delta;
+  for (uint b = tid; b < p.nBlocks; b += 512u) {
+    if (sBlkMax[b] >= thresh) {
+      uint idx = atomicAdd(sCnt, 1u);
+      if (idx < p.maxBlocks) {
+        U32(sbBase).v[idx] = b;
+      }
+    }
+  }
+  barrier();
+
+  uint total = sCnt;
+  if (total <= p.maxBlocks) {
+    if (tid == 0u) U32(p.survCount).v[t] = total;
+    return;
+  }
+
+  // More than maxBlocks blocks survived (flat distribution): tighten threshold via binary search
+  if (tid == 0u) {
+    sLo = thresh;
+    sHi = gmax;
+  }
+  barrier();
+  for (uint iter = 0u; iter < 20u; ++iter) {
+    if (tid == 0u) sCnt = 0u;
+    barrier();
+    float mid = 0.5 * (sLo + sHi);
+    for (uint b = tid; b < p.nBlocks; b += 512u) {
+      if (sBlkMax[b] >= mid) atomicAdd(sCnt, 1u);
+    }
+    barrier();
+    if (tid == 0u) {
+      if (sCnt > p.maxBlocks) sLo = mid;
+      else sHi = mid;
+    }
+    barrier();
+  }
+
+  if (tid == 0u) sCnt = 0u;
+  barrier();
+  float finalThresh = sHi;
+  for (uint b = tid; b < p.nBlocks; b += 512u) {
+    if (sBlkMax[b] >= finalThresh) {
+      uint idx = atomicAdd(sCnt, 1u);
+      if (idx < p.maxBlocks) U32(sbBase).v[idx] = b;
+    }
+  }
+  barrier();
+  if (tid == 0u) U32(p.survCount).v[t] = min(sCnt, p.maxBlocks);
+}

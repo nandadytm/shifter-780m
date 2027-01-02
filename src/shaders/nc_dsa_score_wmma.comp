@@ -2,13 +2,14 @@
 // FP16 WMMA Lightning Indexer scorer for NemoChonk DSA prefill (10x faster than scalar!).
 // score[t, s] = sum_{h=0..idxH-1} max(0.0, dot(qIdx[t, h], kIdx[s])) * (wRaw[t, h] * weightScale)
 // Grid: ((kvLen + 63) / 64, (T + 15) / 16, 1), local_size_x = 128 (4 waves -> 16 queries x 64 keys!).
-// Fixed fast geometry: idxH = 4, idxD = 128, kIdx = FP16.
+// Fixed fast geometry: idxH = 4, idxD = 128, kIdx = FP16 (IDX_Q8 == 0) or Q8_0 (IDX_Q8 != 0).
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint IDX_Q8 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIdx, kIdx, wRaw, scores;
@@ -54,16 +55,36 @@ void main() {
     sW[r][h] = w;
   }
 
-  // Load K[64 x 128] FP16 once into ShK (128 threads x 32 u32 pairs = 4096 uints = 64*64)
-  for (uint i = tid; i < 4096u; i += 128u) {
-    uint r = i >> 6u;     // 0..63
-    uint c2 = i & 63u;    // 0..63 (x2 = 0..126)
-    uint val = 0u;
-    if (r < nk) {
-      uint64_t kp = p.kIdx + uint64_t(k0 + r) * 128ul * 2ul;
-      val = U32(kp).v[c2];
+  // Load K[64 x 128] once into ShK as packed FP16
+  if (IDX_Q8 != 0u) {
+    // Q8_0: 136 B/row (32 u32 words of int8 + 4 FP16 scales) -> 2048 u32 words total
+    for (uint i = tid; i < 2048u; i += 128u) {
+      uint r = i >> 5u;  // 0..63
+      uint c4 = i & 31u; // 0..31 (4 dims each = 128 dims)
+      uint p0 = 0u, p1 = 0u;
+      if (r < nk) {
+        uint64_t kp = p.kIdx + uint64_t(k0 + r) * 136ul;
+        uint w = U32(kp).v[c4];
+        float sc = float(F16(kp + 128ul).v[c4 >> 3u]);
+        vec4 v = unpackSnorm4x8(w) * sc;
+        p0 = packHalf2x16(v.xy);
+        p1 = packHalf2x16(v.zw);
+      }
+      ShK[r * KS + c4 * 2u + 0u] = p0;
+      ShK[r * KS + c4 * 2u + 1u] = p1;
     }
-    ShK[r * KS + c2] = val;
+  } else {
+    // FP16: 256 B/row (128 threads x 32 u32 pairs = 4096 uints)
+    for (uint i = tid; i < 4096u; i += 128u) {
+      uint r = i >> 6u;     // 0..63
+      uint c2 = i & 63u;    // 0..63 (x2 = 0..126)
+      uint val = 0u;
+      if (r < nk) {
+        uint64_t kp = p.kIdx + uint64_t(k0 + r) * 128ul * 2ul;
+        val = U32(kp).v[c2];
+      }
+      ShK[r * KS + c2] = val;
+    }
   }
   barrier();
 

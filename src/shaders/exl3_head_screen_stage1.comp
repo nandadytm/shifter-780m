@@ -1,0 +1,112 @@
+#version 460
+// Stage 1 of Two-Stage 2-Bit LM Head Screening (Basalt 2-bit symmetric proxy + dp4a).
+// Reads 2-bit proxy weights ONCE for T tokens (1 <= T <= MAX_T), writes approximate logits
+// to outLogits[t, row], and writes per-32-row tile max to tileMax[t, tile].
+// Grid: (N / 32, 1, 1), local_size_x = 128 (4 waves, lane 0..31 = 32 rows of tile).
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MAX_T = 1;
+layout(constant_id = 1) const uint MAX_K = 4096; // 4096 for NemoChonk (K=3072), 8192 for Glimmer (K=6656)
+
+layout(push_constant, scalar) uniform P {
+  uint64_t wq, sc, a_rec, outLogits, tileMax;
+  uint K, N, aStrideB, outStride, T, nTiles;
+} p;
+
+const uint MAX_Q = MAX_K / 4u;
+const uint MAX_G = MAX_K / 32u;
+
+shared int xi[MAX_T][MAX_Q];
+shared float xs[MAX_T][MAX_G];
+shared float q1s[MAX_T];
+shared float red[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint tile = gl_WorkGroupID.x;
+  uint nTok = min(p.T, MAX_T);
+  uint nQ = p.K >> 2u;
+  uint nG = p.K >> 5u;
+  uint kPairs = p.K >> 6u;
+
+  // Cooperatively load quantized rotated activations a1[0..K-1] and precompute 1.5 * sum(a1_g)
+  for (uint t = 0u; t < nTok; ++t) {
+    uint64_t aBase = p.a_rec + uint64_t(t) * uint64_t(p.aStrideB);
+    if (tid == 0u) q1s[t] = F32(aBase).v[0];
+    for (uint i = tid; i < nQ; i += 128u) {
+      xi[t][i] = I32(aBase + EXL3_A1_OFF).v[i];
+    }
+  }
+  barrier();
+
+  for (uint t = 0u; t < nTok; ++t) {
+    for (uint g = tid; g < nG; g += 128u) {
+      uint b = g * 8u;
+      int s = 0;
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        s += dotPacked4x8EXT(0x01010101, xi[t][b + i]);
+      }
+      xs[t][g] = 1.5 * float(s);
+    }
+  }
+  barrier();
+
+  float acc[MAX_T];
+  [[unroll]] for (uint t = 0u; t < MAX_T; ++t) acc[t] = 0.0;
+
+  for (uint wp = sg; wp < kPairs; wp += 4u) {
+    uint64_t off = (uint64_t(tile) * uint64_t(kPairs) + uint64_t(wp)) * 32ul + uint64_t(lane);
+    uvec4 w4 = V4(p.wq + off * 16ul).v[0];
+    uint sc2 = U32(p.sc + off * 4ul).v[0];
+    vec2 sgs = unpackHalf2x16(sc2);
+    uint g0 = wp * 2u;
+    uint g1 = g0 + 1u;
+    uint xb0 = g0 * 8u;
+    uint xb1 = g1 * 8u;
+
+    for (uint t = 0u; t < nTok; ++t) {
+      int P0 = dotPacked4x8EXT(int(w4.x & 0x03030303u), xi[t][xb0 + 0u])
+             + dotPacked4x8EXT(int((w4.x >> 2u) & 0x03030303u), xi[t][xb0 + 1u])
+             + dotPacked4x8EXT(int((w4.x >> 4u) & 0x03030303u), xi[t][xb0 + 2u])
+             + dotPacked4x8EXT(int((w4.x >> 6u) & 0x03030303u), xi[t][xb0 + 3u])
+             + dotPacked4x8EXT(int(w4.y & 0x03030303u), xi[t][xb0 + 4u])
+             + dotPacked4x8EXT(int((w4.y >> 2u) & 0x03030303u), xi[t][xb0 + 5u])
+             + dotPacked4x8EXT(int((w4.y >> 4u) & 0x03030303u), xi[t][xb0 + 6u])
+             + dotPacked4x8EXT(int((w4.y >> 6u) & 0x03030303u), xi[t][xb0 + 7u]);
+      acc[t] += sgs.x * (float(P0) - xs[t][g0]);
+
+      int P1 = dotPacked4x8EXT(int(w4.z & 0x03030303u), xi[t][xb1 + 0u])
+             + dotPacked4x8EXT(int((w4.z >> 2u) & 0x03030303u), xi[t][xb1 + 1u])
+             + dotPacked4x8EXT(int((w4.z >> 4u) & 0x03030303u), xi[t][xb1 + 2u])
+             + dotPacked4x8EXT(int((w4.z >> 6u) & 0x03030303u), xi[t][xb1 + 3u])
+             + dotPacked4x8EXT(int(w4.w & 0x03030303u), xi[t][xb1 + 4u])
+             + dotPacked4x8EXT(int((w4.w >> 2u) & 0x03030303u), xi[t][xb1 + 5u])
+             + dotPacked4x8EXT(int((w4.w >> 4u) & 0x03030303u), xi[t][xb1 + 6u])
+             + dotPacked4x8EXT(int((w4.w >> 6u) & 0x03030303u), xi[t][xb1 + 7u]);
+      acc[t] += sgs.y * (float(P1) - xs[t][g1]);
+    }
+  }
+
+  uint row = tile * 32u + lane;
+  for (uint t = 0u; t < nTok; ++t) {
+    red[sg][lane] = acc[t];
+    barrier();
+    if (sg == 0u) {
+      float v = q1s[t] * (red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane]);
+      if (row < p.N) {
+        F32(p.outLogits + uint64_t(t) * uint64_t(p.outStride) * 4ul).v[row] = v;
+      } else {
+        v = -1e30;
+      }
+      float mTile = subgroupMax(v);
+      if (lane == 0u) {
+        F32(p.tileMax + uint64_t(t) * uint64_t(p.nTiles) * 4ul).v[tile] = mTile;
+      }
+    }
+    barrier();
+  }
+}
