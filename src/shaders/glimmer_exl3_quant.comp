@@ -17,7 +17,7 @@ layout(push_constant, scalar) uniform P {
 
 shared float shMax[8];
 shared float shSum[8];
-shared uvec2 shH[2048]; // 16 KB: holds up to 8192 FP16 post-H128 values (K=6656 -> 1664 uvec2)
+shared uvec2 shH[SWIGLU != 0u ? 5120u : 2048u]; // 16 KB: holds up to 8192 FP16 post-H128 values (K=6656 -> 1664 uvec2)
 
 vec4 load_h128_block(uint64_t xBase, uint qidx) {
   vec4 v;
@@ -54,7 +54,7 @@ void main() {
   uint lane = gl_SubgroupInvocationID;
   uint nBlocks = p.K >> 7u;
   uint64_t xBase = p.x + uint64_t(slot) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2u : 4u);
-  bool useLds = (p.K <= 8192u);
+  bool useLds = (SWIGLU != 0u) ? (p.K <= 20480u) : (p.K <= 8192u);
 
   // Pass 1: find global amax after suh * H128 (+ cache in LDS when K <= 8192)
   float lmax = 0.0;

@@ -47,8 +47,10 @@ uvec4 g_kv_ld8(uint64_t row, uint i8) {
 }
 
 const uint RS = 17u;
-shared uvec4 KV[32u * RS];  // 8,704 B (also reused for epilogue coopMatStore: 8 * 64 = 512 <= 544!)
-shared uvec4 Ps[8u][64u];   // 8,192 B -> 16,896 B total LDS
+shared uvec4 KV0[32u * RS];    //  8,704 B (K buffer; also reused for epilogue coopMatStore)
+shared uvec4 KV1[32u * RS];    //  8,704 B (V buffer -> ping-pong overlaps K/V loads w/ WMMA, 2 barriers/tile!)
+shared uvec4 Ps[8u][64u];      //  8,192 B
+shared uvec4 Qs[8u][16u * RS]; // 34,816 B -> 60,416 B total LDS (<= 64 KiB/CU!)
 
 void main() {
   uint sg = gl_SubgroupID;       // 0..7
@@ -103,9 +105,34 @@ void main() {
   float m = -1e30;
   float l = 0.0;
 
+  // Stage Q[sg][16 x 128 fp16] once into LDS before the kb loop (zero extra VGPRs!)
+  if (waveActive) {
+    uint qrBase = (safeTok0 * p.nh * 128u + gh * 128u) >> 3u;
+    uint qrLane = lane & 15u;
+    uint qrRow0 = lane >> 4u;
+    [[unroll]] for (uint ri = 0u; ri < 8u; ++ri) {
+      uint rr = ri * 2u + qrRow0;
+      Qs[sg][rr * RS + qrLane] = (rr < rows) ? Q4.v[qrBase + rr * qStride4 + qrLane] : uvec4(0u);
+    }
+  }
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
   // 256 threads cooperatively load 32 x 16 uvec4 (512 uvec4) in 2 loads per thread
   uint r0_ = tid >> 4u, c0_ = tid & 15u;
   uint r1_ = (tid + 256u) >> 4u, c1_ = (tid + 256u) & 15u;
+
+  // Prologue: load first K tile into KV0
+  if (kbStart < nkb) {
+    uint kbBase0 = kbStart * 32u;
+    uint p0 = min(kbBase0 + r0_, wgLastPos);
+    uint p1 = min(kbBase0 + r1_, wgLastPos);
+    uint s0_idx = (p.swaWindow > 0u) ? (p0 % p.swaWindow) : p0;
+    uint s1_idx = (p.swaWindow > 0u) ? (p1 % p.swaWindow) : p1;
+    KV0[r0_ * RS + c0_] = g_kv_ld8(kHead + uint64_t(s0_idx) * uint64_t(KVROW), c0_);
+    KV0[r1_ * RS + c1_] = g_kv_ld8(kHead + uint64_t(s1_idx) * uint64_t(KVROW), c1_);
+    barrier();
+  }
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
     uint kbBase = kb * 32u;
@@ -113,9 +140,9 @@ void main() {
     uint p1 = min(kbBase + r1_, wgLastPos);
     uint s0_idx = (p.swaWindow > 0u) ? (p0 % p.swaWindow) : p0;
     uint s1_idx = (p.swaWindow > 0u) ? (p1 % p.swaWindow) : p1;
-    KV[r0_ * RS + c0_] = g_kv_ld8(kHead + uint64_t(s0_idx) * uint64_t(KVROW), c0_);
-    KV[r1_ * RS + c1_] = g_kv_ld8(kHead + uint64_t(s1_idx) * uint64_t(KVROW), c1_);
-    barrier();
+    // Start loading V[kb] into KV1 while Q@K^T reads KV0 (separate LDS array -> 0 barrier needed!)
+    KV1[r0_ * RS + c0_] = g_kv_ld8(vHead + uint64_t(s0_idx) * uint64_t(KVROW), c0_);
+    KV1[r1_ * RS + c1_] = g_kv_ld8(vHead + uint64_t(s1_idx) * uint64_t(KVROW), c1_);
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -123,17 +150,13 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     [[unroll]] for (uint k = 0u; k < 8u; ++k) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bq;
-      coopMatLoad(bq, Q4.v, qBase4 + k * 2u, qStride4, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(bq, Qs[sg], k * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1;
-      coopMatLoad(ak0, KV, 0u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(ak1, KV, 16u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak0, KV0, 0u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak1, KV0, 16u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
       s0 = coopMatMulAdd(ak0, bq, s0);
       s1 = coopMatMulAdd(ak1, bq, s1);
     }
-
-    barrier();
-    KV[r0_ * RS + c0_] = g_kv_ld8(vHead + uint64_t(s0_idx) * uint64_t(KVROW), c0_);
-    KV[r1_ * RS + c1_] = g_kv_ld8(vHead + uint64_t(s1_idx) * uint64_t(KVROW), c1_);
 
     bool fullCausal = waveActive && (rows == 16u) && (kbBase >= waveMaxQPStart) &&
                       (hasTreeMask ? (kbBase + 31u < p.pos0) : (kbBase + 31u <= firstPos));
@@ -187,13 +210,23 @@ void main() {
     }
     barrier();
 
+    // Overlap K[kb+1] load into KV0 while P@V reads KV1!
+    if (kb + 1u < nkb) {
+      uint kbNext = (kb + 1u) * 32u;
+      uint np0 = min(kbNext + r0_, wgLastPos);
+      uint np1 = min(kbNext + r1_, wgLastPos);
+      uint ns0 = (p.swaWindow > 0u) ? (np0 % p.swaWindow) : np0;
+      uint ns1 = (p.swaWindow > 0u) ? (np1 % p.swaWindow) : np1;
+      KV0[r0_ * RS + c0_] = g_kv_ld8(kHead + uint64_t(ns0) * uint64_t(KVROW), c0_);
+      KV0[r1_ * RS + c1_] = g_kv_ld8(kHead + uint64_t(ns1) * uint64_t(KVROW), c1_);
+    }
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bp0, bp1;
     coopMatLoad(bp0, Ps[sg], 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(bp1, Ps[sg], 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
     [[unroll]] for (uint d = 0u; d < 8u; ++d) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;
-      coopMatLoad(av0, KV, 0u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
-      coopMatLoad(av1, KV, 16u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(av0, KV1, 0u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(av1, KV1, 16u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
       o[d] = coopMatMulAdd(av0, bp0, o[d]);
       o[d] = coopMatMulAdd(av1, bp1, o[d]);
     }
@@ -207,15 +240,15 @@ void main() {
   [[unroll]] for (uint d = 0u; d < 8u; ++d) {
     [[unroll]] for (uint r = 0u; r < 8u; ++r) o[d][r] *= inv;
     subgroupBarrier();
-    coopMatStore(o[d], KV, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatStore(o[d], KV0, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     if (rr < rows) {
       uint t = tok0 + rr;
       uint dim0 = d * 16u + cc0;
       uint64_t elemIdx = uint64_t(t) * p.nh * 128u + gh * 128u + dim0;
-      vec4 v0 = uintBitsToFloat(KV[sg * 64u + rr * 4u + (lane & 1u) * 2u]);
-      vec4 v1 = uintBitsToFloat(KV[sg * 64u + rr * 4u + (lane & 1u) * 2u + 1u]);
+      vec4 v0 = uintBitsToFloat(KV0[sg * 64u + rr * 4u + (lane & 1u) * 2u]);
+      vec4 v1 = uintBitsToFloat(KV0[sg * 64u + rr * 4u + (lane & 1u) * 2u + 1u]);
       if (p.gate != uint64_t(0)) {
         vec4 g0 = F4(p.gate + elemIdx * 4u).v[0];
         vec4 g1 = F4(p.gate + (elemIdx + 4u) * 4u).v[0];

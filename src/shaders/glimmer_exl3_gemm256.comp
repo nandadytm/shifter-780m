@@ -239,7 +239,19 @@ void main() {
       }
     }
 
-    if (mtActive > 0u) {
+    if (mtActive == 4u) {
+      [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopMatLoad(b0, Wp[curBuf], (sgN * 32u +  0u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Wp[curBuf], (sgN * 32u + 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+          coopMatLoad(a, Ap[curBuf], (sgTokOff + i * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+          acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
+          acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
+        }
+      }
+    } else if (mtActive > 0u) {
       [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
         coopMatLoad(b0, Wp[curBuf], (sgN * 32u +  0u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
