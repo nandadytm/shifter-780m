@@ -1,0 +1,144 @@
+#version 460
+// Fused Post-RMSNorm + Residual Add + Next RMSNorm (1+w) + 1/2/4-way EXL3 Activation Quantizer.
+// Eliminates global x write+read + inter-kernel barrier between postnorm_add and norm_quant!
+// Keeps exact same 29 KiB LDS as glimmer_norm_quant (2 WGs/CU on gfx1103).
+// Grid: (T, 1, 1), local_size_x = 256 (8 waves).
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint N_OUT = 2;    // 1, 2, or 4
+layout(constant_id = 1) const uint RESIDUAL = 0; // 0 or 1
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, branch, wpost, wnext;
+  uint64_t suh0, suh1, suh2, suh3;
+  uint64_t out0, out1, out2, out3;
+  uint K, outStride;
+  float postEps, nextEps;
+} p;
+
+shared float shRed[8];
+shared vec4 shX[1792]; // 28 KB LDS, covers K <= 7168 (H=6656)
+
+vec4 unpack_bf16x4(uvec2 u) {
+  return vec4(
+    uintBitsToFloat((u.x & 0xFFFFu) << 16u),
+    uintBitsToFloat(u.x & 0xFFFF0000u),
+    uintBitsToFloat((u.y & 0xFFFFu) << 16u),
+    uintBitsToFloat(u.y & 0xFFFF0000u)
+  );
+}
+
+void quant_one(uint64_t suhPtr, uint64_t outBase, uint nBlocks, uint sg, uint lane) {
+  float lmax = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 v = shX[qidx];
+    if (suhPtr != uint64_t(0)) {
+      uvec2 sp = V2U(suhPtr).v[qidx];
+      v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+    }
+    had128_wave(v, lane);
+    lmax = max(lmax, max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+  }
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shRed[sg] = lmax;
+  barrier();
+  float amax = subgroupMax(lane < 8u ? shRed[lane] : 0.0);
+  float q1 = max(amax, 1e-12) / 127.0;
+  float invQ1 = 1.0 / q1;
+  float q2 = (RESIDUAL != 0u) ? (q1 / 254.0) : 0.0;
+  float invQ2 = (RESIDUAL != 0u) ? (1.0 / q2) : 0.0;
+
+  float lsum = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 v = shX[qidx];
+    if (suhPtr != uint64_t(0)) {
+      uvec2 sp = V2U(suhPtr).v[qidx];
+      v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+    }
+    had128_wave(v, lane);
+    lsum += v.x + v.y + v.z + v.w;
+
+    ivec4 q1v = clamp(ivec4(roundEven(v * invQ1)), ivec4(-127), ivec4(127));
+    uint p1 = (uint(q1v.x) & 0xFFu) | ((uint(q1v.y) & 0xFFu) << 8u) |
+              ((uint(q1v.z) & 0xFFu) << 16u) | ((uint(q1v.w) & 0xFFu) << 24u);
+    U32(outBase + EXL3_A1_OFF).v[qidx] = p1;
+
+    if (RESIDUAL != 0u) {
+      vec4 rem = v - vec4(q1v) * q1;
+      ivec4 q2v = clamp(ivec4(roundEven(rem * invQ2)), ivec4(-127), ivec4(127));
+      uint p2 = (uint(q2v.x) & 0xFFu) | ((uint(q2v.y) & 0xFFu) << 8u) |
+                ((uint(q2v.z) & 0xFFu) << 16u) | ((uint(q2v.w) & 0xFFu) << 24u);
+      U32(outBase + EXL3_A1_OFF + uint64_t(p.K)).v[qidx] = p2;
+    }
+  }
+  lsum = subgroupAdd(lsum);
+  if (subgroupElect()) shRed[sg] = lsum;
+  barrier();
+  float sumTot = subgroupAdd(lane < 8u ? shRed[lane] : 0.0);
+  if (sg == 0u && lane == 0u) {
+    F32 H = F32(outBase);
+    H.v[0] = q1;
+    H.v[1] = q2;
+    H.v[2] = sumTot;
+    H.v[3] = 0.0;
+  }
+  barrier();
+}
+
+void main() {
+  uint slot = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nBlocks = p.K >> 7u;
+  uint64_t rowOff = uint64_t(slot) * uint64_t(p.K) * 4u;
+  uint64_t xBase = p.x + rowOff;
+  uint64_t bBase = p.branch + rowOff;
+
+  // 1. Load branch into shX and compute sum-of-squares for postnorm_add
+  float lssB = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 b = F4(bBase).v[qidx];
+    shX[qidx] = b;
+    lssB += dot(b, b);
+  }
+  lssB = subgroupAdd(lssB);
+  if (subgroupElect()) shRed[sg] = lssB;
+  barrier();
+  float invRmsB = inversesqrt(subgroupAdd(lane < 8u ? shRed[lane] : 0.0) / float(p.K) + p.postEps);
+
+  // 2. Compute updated x = x + branch * invRmsB * (wpost + 1), store x back, AND accumulate ssX!
+  float lssX = 0.0;
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 wp = unpack_bf16x4(V2U(p.wpost).v[qidx]) + vec4(1.0);
+    vec4 upd = F4(xBase).v[qidx] + shX[qidx] * invRmsB * wp;
+    F4(xBase).v[qidx] = upd;
+    shX[qidx] = upd;
+    lssX += dot(upd, upd);
+  }
+  lssX = subgroupAdd(lssX);
+  if (subgroupElect()) shRed[sg] = lssX;
+  barrier();
+  float invRmsX = inversesqrt(subgroupAdd(lane < 8u ? shRed[lane] : 0.0) / float(p.K) + p.nextEps);
+
+  // 3. Apply next RMSNorm weight (1 + w) in-place in shX
+  for (uint blk = sg; blk < nBlocks; blk += 8u) {
+    uint qidx = blk * 32u + lane;
+    vec4 wn = unpack_bf16x4(V2U(p.wnext).v[qidx]) + vec4(1.0);
+    shX[qidx] = shX[qidx] * invRmsX * wn;
+  }
+
+  // 4. Run 1, 2, or 4 EXL3 quantizations directly from shX
+  uint64_t sOff = uint64_t(slot) * uint64_t(p.outStride);
+  quant_one(p.suh0, p.out0 + sOff, nBlocks, sg, lane);
+  if (N_OUT >= 2u) quant_one(p.suh1, p.out1 + sOff, nBlocks, sg, lane);
+  if (N_OUT >= 4u) {
+    quant_one(p.suh2, p.out2 + sOff, nBlocks, sg, lane);
+    quant_one(p.suh3, p.out3 + sOff, nBlocks, sg, lane);
+  }
+}

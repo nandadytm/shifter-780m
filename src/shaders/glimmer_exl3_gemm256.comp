@@ -141,13 +141,15 @@ void main() {
   bool ok1 = (lr + 128u) < nt;
   uint64_t xBase0 = p.a_rec + uint64_t(t0 + min(lr, nt - 1u)) * uint64_t(p.aStrideB) + EXL3_A1_OFF + uint64_t(lq * 16u);
   uint64_t xBase1 = p.a_rec + uint64_t(t0 + min(lr + 128u, nt - 1u)) * uint64_t(p.aStrideB) + EXL3_A1_OFF + uint64_t(lq * 16u);
+  uint64_t wPtr0 = wTileBase + uint64_t(uKt0) * kTileStepBytes;
+  uint64_t wStep4 = uint64_t(4u) * kTileStepBytes;
 
   // Prologue: load & decode tile 0 into buf 0
   uvec4 nxa0 = ok0 ? V4(xBase0).v[0] : uvec4(0u);
   uvec4 nxa1 = ok1 ? V4(xBase1).v[0] : uvec4(0u);
   uint ntw[2], ntwB[2], ntwC[2];
   [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
-    U32 Tbuf = U32(wTileBase + uint64_t(uKt0 + kti) * kTileStepBytes);
+    U32 Tbuf = U32(wPtr0 + uint64_t(kti) * kTileStepBytes);
     if (BITS == 5u) {
       ntw[kti]  = Tbuf.v[k5_i0];
       ntwB[kti] = Tbuf.v[k5_i1];
@@ -218,11 +220,13 @@ void main() {
     barrier();
 
     if (kt + 4u < KT) {
-      uint kn = kt + 4u;
-      nxa0 = ok0 ? V4(xBase0 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
-      nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
+      xBase0 += uint64_t(64u);
+      xBase1 += uint64_t(64u);
+      wPtr0 += wStep4;
+      nxa0 = ok0 ? V4(xBase0).v[0] : uvec4(0u);
+      nxa1 = ok1 ? V4(xBase1).v[0] : uvec4(0u);
       [[unroll]] for (uint kti = 0u; kti < 2u; ++kti) {
-        U32 Tbuf = U32(wTileBase + uint64_t(kn + uKt0 + kti) * kTileStepBytes);
+        U32 Tbuf = U32(wPtr0 + uint64_t(kti) * kTileStepBytes);
         if (BITS == 5u) {
           ntw[kti]  = Tbuf.v[k5_i0];
           ntwB[kti] = Tbuf.v[k5_i1];

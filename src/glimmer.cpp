@@ -77,6 +77,13 @@ struct Exl3GemmPush {
   uint64_t trellis, a_rec, svh, y, cnt, off, tiles;
   uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff;
 };
+struct PostAddNqPush {
+  uint64_t x, branch, wpost, wnext;
+  uint64_t suh0, suh1, suh2, suh3;
+  uint64_t out0, out1, out2, out3;
+  uint32_t K, outStride;
+  float postEps, nextEps;
+};
 struct AttnPrepPush {
   uint64_t qIn, kIn, vIn, qOut, kcache, vcache, treeDepths;
   uint32_t nh, nkv, pos0, kvStride, swaWindow;
@@ -214,6 +221,10 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   pipe_["g_nq2_r1"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {2u, 1u});
   pipe_["g_nq4_r0"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {4u, 0u});
   pipe_["g_nq4_r1"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {4u, 1u});
+  pipe_["g_panq2_r0"] = mk("glimmer_post_add_nq", sizeof(PostAddNqPush), {2u, 0u});
+  pipe_["g_panq2_r1"] = mk("glimmer_post_add_nq", sizeof(PostAddNqPush), {2u, 1u});
+  pipe_["g_panq4_r0"] = mk("glimmer_post_add_nq", sizeof(PostAddNqPush), {4u, 0u});
+  pipe_["g_panq4_r1"] = mk("glimmer_post_add_nq", sizeof(PostAddNqPush), {4u, 1u});
   const uint32_t gKvFmt = glimmer_global_kv_fmt();
   if (gKvFmt != 0u && c.headDim != 128u)
     throw sq::Error("Glimmer quantized global KV requires headDim=128");
@@ -674,6 +685,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     gpu_.barrier();
   }
 
+  bool pa2FusedIntoNext = false;
   for (uint32_t L = layerStart; L < LEnd; ++L) {
     const std::string pm = "text/layers/" + std::to_string(L) + "/";
     const std::string sh = "text.layers." + std::to_string(L) + ".";
@@ -693,8 +705,8 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     const uint64_t kCacheAddr = kvLayerBase;
     const uint64_t vCacheAddr = kvLayerBase + uint64_t(c.kvHeads) * kvStride * rowBytes;
 
-    // 1+2. Fused Pre-attention RMSNorm (1 + w) + 4-way EXL3 Quant (0 global xn traffic!)
-    {
+    // 1+2. Fused Pre-attention RMSNorm (1 + w) + 4-way EXL3 Quant (skipped if fused into prev layer's post_add!)
+    if (!pa2FusedIntoNext) {
       const uint32_t aStrideB = 16u + (bodyRes ? (2u * H) : H);
       NormQuantPush nq{
         S + off_["x"], addr(ck_.param_tensor(pm + "input_layernorm")),
@@ -706,6 +718,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.dispatch(pipe_.at(bodyRes ? "g_nq4_r1" : "g_nq4_r0"), nq, T, 1, 1);
       gpu_.barrier();
     }
+    pa2FusedIntoNext = false;
     glimmer_gem_only(sh + "attn_q",    S + off_["a_rec0"], T, S + off_["q"],     Q,  0u, bodyRes);
     glimmer_gem_only(sh + "attn_k",    S + off_["a_rec1"], T, S + off_["k"],     KV, 0u, bodyRes);
     glimmer_gem_only(sh + "attn_v",    S + off_["a_rec2"], T, S + off_["v"],     KV, 0u, bodyRes);
@@ -774,24 +787,18 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     // 5. O-proj + post_attention_layernorm (eps = postNormEps, 1 + w) + residual add
     glimmer_linear(sh + "attn_o", S + off_["aout"], T, S + off_["branch"], H);
     gpu_.barrier();
-    {
-      PostNormAddPush pna{S + off_["x"], S + off_["branch"],
-                          addr(ck_.param_tensor(pm + "post_attention_layernorm")),
-                          H, 1u, c.postNormEps};
-      gpu_.dispatch(pipe_.at("g_post_add"), pna, T, 1, 1);
-      gpu_.barrier();
-    }
-
-    // 6. Fused Pre-FFN RMSNorm (1 + w) + 2-way Gate/Up EXL3 Quant
+    // 5b+6. Fused post_attention_layernorm + residual add + pre_feedforward_layernorm + 2-way Gate/Up Quant
     {
       const uint32_t aStrideB = 16u + (bodyRes ? (2u * H) : H);
-      NormQuantPush nq{
-        S + off_["x"], addr(ck_.param_tensor(pm + "pre_feedforward_layernorm")),
+      PostAddNqPush panq{
+        S + off_["x"], S + off_["branch"],
+        addr(ck_.param_tensor(pm + "post_attention_layernorm")),
+        addr(ck_.param_tensor(pm + "pre_feedforward_layernorm")),
         addr(ck_.weight(sh + "mlp_gate").suh), addr(ck_.weight(sh + "mlp_up").suh), 0ull, 0ull,
         S + off_["a_rec0"], S + off_["a_rec1"], 0ull, 0ull,
-        H, aStrideB, 1u, c.eps
+        H, aStrideB, c.postNormEps, c.eps
       };
-      gpu_.dispatch(pipe_.at(bodyRes ? "g_nq2_r1" : "g_nq2_r0"), nq, T, 1, 1);
+      gpu_.dispatch(pipe_.at(bodyRes ? "g_panq2_r1" : "g_panq2_r0"), panq, T, 1, 1);
       gpu_.barrier();
     }
     const bool mlpFp16 = (T >= 4u) && gpu_.info().cooperativeMatrix;
@@ -829,13 +836,34 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     glimmer_gem_only(sh + "mlp_down", S + off_["a_rec0"], T, S + off_["branch"], H, 0u, bodyRes, false);
     gpu_.barrier();
 
-    // 7. Post-FFN RMSNorm (eps = postNormEps, 1 + w) + residual add
+    // 7. Post-FFN RMSNorm (1 + w) + residual add (fused w/ next layer's input_layernorm + 4-way quant!)
     {
-      PostNormAddPush pna{S + off_["x"], S + off_["branch"],
-                          addr(ck_.param_tensor(pm + "post_feedforward_layernorm")),
-                          H, 1u, c.postNormEps};
-      gpu_.dispatch(pipe_.at("g_post_add"), pna, T, 1, 1);
-      gpu_.barrier();
+      const bool nextSplit = (T >= 256u && ((L + 1u) % 13u) == 0u);
+      const bool isTapL = (captureTaps || tapTailN > 0u) && glimmerTaps_.buffer &&
+                          (L == 1u || L == 13u || L == 25u || L == 37u || L == 49u);
+      if (L + 1u < LEnd && !nextSplit && !isTapL) {
+        const std::string pmN = "text/layers/" + std::to_string(L + 1u) + "/";
+        const std::string shN = "text.layers." + std::to_string(L + 1u) + ".";
+        const uint32_t aStrideB = 16u + (bodyRes ? (2u * H) : H);
+        PostAddNqPush panq{
+          S + off_["x"], S + off_["branch"],
+          addr(ck_.param_tensor(pm + "post_feedforward_layernorm")),
+          addr(ck_.param_tensor(pmN + "input_layernorm")),
+          addr(ck_.weight(shN + "attn_q").suh), addr(ck_.weight(shN + "attn_k").suh),
+          addr(ck_.weight(shN + "attn_v").suh), addr(ck_.weight(shN + "attn_gate").suh),
+          S + off_["a_rec0"], S + off_["a_rec1"], S + off_["a_rec2"], S + off_["a_rec3"],
+          H, aStrideB, c.postNormEps, c.eps
+        };
+        gpu_.dispatch(pipe_.at(bodyRes ? "g_panq4_r1" : "g_panq4_r0"), panq, T, 1, 1);
+        gpu_.barrier();
+        pa2FusedIntoNext = true;
+      } else {
+        PostNormAddPush pna{S + off_["x"], S + off_["branch"],
+                            addr(ck_.param_tensor(pm + "post_feedforward_layernorm")),
+                            H, 1u, c.postNormEps};
+        gpu_.dispatch(pipe_.at("g_post_add"), pna, T, 1, 1);
+        gpu_.barrier();
+      }
     }
     if ((captureTaps || tapTailN > 0u) && glimmerTaps_.buffer) {
       static constexpr uint32_t kTapLayers[5] = {1u, 13u, 25u, 37u, 49u};
