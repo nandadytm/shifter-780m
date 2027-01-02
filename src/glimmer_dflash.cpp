@@ -328,7 +328,7 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   const uint64_t layerKvBytes = 2ull * kW * kKV * 2ull;
   kv_ = gpu_.alloc(uint64_t(kLayers) * layerKvBytes, "dflash_kv");
   gpu_.fill_zero(kv_);
-  if (const char *ep = std::getenv("ENGINE_GLIMMER_PP16"); ep && ep[0] == '1') pp16_ = true;
+  if (const char *ep = std::getenv("ENGINE_GLIMMER_PP16"); !ep || ep[0] != '0') pp16_ = true;
 
   constexpr uint32_t kAppChunk = 64u;
   uint64_t cur = 0;

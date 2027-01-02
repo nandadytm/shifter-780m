@@ -892,6 +892,9 @@ void Checkpoint::load_exl3_glimmer(const std::filesystem::path &dir, const void 
       ::close(fd);
       throw Error("EXL3 Glimmer mmap failed for " + p.string());
     }
+#ifdef MADV_HUGEPAGE
+    madvise(m, sz, MADV_HUGEPAGE);
+#endif
     const uint8_t *base = static_cast<const uint8_t *>(m);
     shards_.push_back({fd, base, sz});
     size_ += sz;

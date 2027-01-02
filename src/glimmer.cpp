@@ -241,6 +241,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
       pipe_["g_gemm16_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 1u});
       pipe_["g_gemm16pp_" + std::to_string(b)]  = mk("glimmer_exl3_gemm16_pp", sizeof(Exl3Gemm256Push), {b, 0u});
       pipe_["g_gemm16pp_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm16_pp", sizeof(Exl3Gemm256Push), {b, 1u});
+      pipe_["g_gemm32pp_" + std::to_string(b)]  = mk("glimmer_exl3_gemm32_pp", sizeof(Exl3Gemm256Push), {b, 0u});
+      pipe_["g_gemm32pp_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm32_pp", sizeof(Exl3Gemm256Push), {b, 1u});
       pipe_["g_gemm32_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 32u, 0u});
       pipe_["g_gemm32_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 32u, 1u});
       pipe_["g_gemm64_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 0u});
@@ -514,6 +516,10 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
     gpu_.dispatch(pipe_.at(pfx16 + bs), mp, N / 128u, 1u, 1u);
+  } else if (!useRes && T >= 17u && T <= 32u && pipe_.count((outFp16 ? "g_gemm32pp_h_" : "g_gemm32pp_") + bs)) {
+    Exl3Gemm256Push g2{addr(w.core), recAddr, addr(w.svh), outAddr,
+                       K, N, T, aStrideB, outStride, outColOff};
+    gpu_.dispatch(pipe_.at((outFp16 ? "g_gemm32pp_h_" : "g_gemm32pp_") + bs), g2, N / 128u, 1u, 1u);
   } else if (T >= 17u && T <= 32u && pipe_.count(pfx32 + bs)) {
     Exl3GemmPush mp{addr(w.core), recAddr, addr(w.svh), outAddr,
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
