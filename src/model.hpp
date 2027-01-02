@@ -4,6 +4,7 @@
 #include "checkpoint.hpp"
 #include "dspark.hpp"
 #include "glimmer_dflash.hpp"
+#include "head_proxy.hpp"
 #include "qwen4_dflash.hpp"
 #include "kv_layout.hpp"
 #include "ple.hpp"
@@ -445,6 +446,7 @@ private:
   vk::Buffer glimmerVerifyLogits_;
   vk::Buffer glimmerTaps_;
   std::unique_ptr<GlimmerDFlash> glimmerDflash_;
+  sq::Exl3HeadProxy glimmerHeadProxy_;
   std::unique_ptr<Qwen4DFlash> qwen4Dflash_;
   vk::Buffer qwen4Taps_;
   uint32_t qwen4TapCap_ = 0;

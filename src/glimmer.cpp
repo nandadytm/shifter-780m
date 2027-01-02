@@ -326,6 +326,19 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
         addr(hw.core), addr(hw.suh), addr(hw.svh), hw.exl3Bits, glimmerHeadN_,
         glimmerVerifyLogits_);
   }
+  if (glimmer_env_flag("ENGINE_GLIMMER_HEAD_PROXY", true)) {
+    const auto &hw = ck_.weight("text.output_head");
+    if (hw.exl3Bits >= 4u) {
+      float delta = 6.0f;
+      if (const char *dv = std::getenv("ENGINE_HEAD_PROXY_DELTA"); dv && *dv)
+        delta = std::max(0.5f, std::strtof(dv, nullptr));
+      uint32_t maxBlk = 128u;
+      if (const char *mv = std::getenv("ENGINE_HEAD_PROXY_MAX_BLOCKS"); mv && *mv)
+        maxBlk = std::max(1u, uint32_t(std::strtoul(mv, nullptr, 10)));
+      glimmerHeadProxy_.init(gpu_, spv, addr(hw.core), addr(hw.svh),
+                             H, glimmerHeadN_, hw.exl3Bits, delta, maxBlk);
+    }
+  }
   pos_ = 0;
   lastLogits_.clear();
 
@@ -472,6 +485,11 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
   const uint32_t N = (wname == "text.output_head") ? glimmerHeadN_ : uint32_t(w.n);
   const uint32_t aStrideB = 16u + (useRes ? (2u * K) : K);
   const std::string bs = std::to_string(w.exl3Bits);
+  if (wname == "text.output_head" && glimmerHeadProxy_.ready &&
+      T >= 1u && T <= sq::Exl3HeadProxy::MAX_BATCH_T && useRes && !outFp16 && outColOff == 0u) {
+    glimmerHeadProxy_.record(gpu_, addr(w.core), addr(w.svh), recAddr, outAddr, aStrideB, outStride, T);
+    return;
+  }
   const std::string pfx128 = outFp16 ? "g_gemm128_h_" : "g_gemm128_";
   const std::string pfx64  = outFp16 ? "g_gemm64_h_"  : "g_gemm64_";
   const std::string pfx16  = outFp16 ? "g_gemm16_h_"  : "g_gemm16_";
