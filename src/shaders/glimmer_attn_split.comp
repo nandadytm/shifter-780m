@@ -1,11 +1,17 @@
 #version 460
-// Muse-Glimmer GQA head-grouped split-K online-softmax attention (hd=128, FP16 KV cache, SWA or Global).
-// 8 waves (256 threads) per WG = 8 Q heads sharing ONE KV head; cooperatively loads 8 K/V steps into LDS!
-// Cuts long-context decode KV DRAM traffic by 8x on GQA 16:1 (32Q/2KV)!
-// Grid: (nSplits, nkv * (G / 8), T) when G >= 8 (and nh % 8 == 0), local_size_x = 256.
+// Muse-Glimmer GQA head-grouped split-K online-softmax attention (hd=128, FP16/Q8_0/Q4_0 KV cache, SWA or Global).
+// WAVES = 8  (256 threads):  8 Q heads sharing 1 KV head; cooperatively loads  8 K/V steps into LDS (4 KB).
+// WAVES = 16 (512 threads): 16 Q heads sharing 1 KV head (gBlocks=1 on GQA-16); cooperatively loads 16 K/V steps (8 KB).
+// Grid: (nSplits, nkv * max(1, G / WAVES), T), local_size_x = WAVES * 32.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint KVFMT = 0; // 0 = FP16 (256 B), 1 = Q8_0 (136 B), 2 = Q4_0 (72 B)
+layout(constant_id = 1) const uint WAVES = 8; // 8 or 16
+layout(local_size_x_id = 2) in;               // 256 (WAVES=8) or 512 (WAVES=16)
+
+const uint G_KVQ8_ROW = KVQ8_ROW >> 1u; // 136 B
+const uint G_KVQ4_ROW = KVQ4_ROW >> 1u; //  72 B
+const uint KVROW = (KVFMT == 1u) ? G_KVQ8_ROW : ((KVFMT == 2u) ? G_KVQ4_ROW : 256u);
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kcache, vcache, partOut, partML, treeMaskAddr;
@@ -13,22 +19,42 @@ layout(push_constant, scalar) uniform P {
   float scale;
 } p;
 
-const uint BLK = 8u;
-shared float16_t sK[BLK][128]; // 2 KB
-shared float16_t sV[BLK][128]; // 2 KB
+uvec2 g_kvq8_ld4(uint64_t row, uint i4) {
+  uint w = U32(row + uint64_t(i4) * 4u).v[0];
+  float d = float(F16(row + 128u + uint64_t(i4 >> 3u) * 2u).v[0]);
+  vec4 a = unpackSnorm4x8(w) * d;
+  return uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+}
+
+uvec2 g_kvq4_ld4(uint64_t row, uint i4) {
+  uint w = uint(U16(row + uint64_t(i4) * 2u).v[0]);
+  float d = float(F16(row + 64u + uint64_t(i4 >> 3u) * 2u).v[0]);
+  vec4 a = vec4(kvq4_decode(w, 0u, d), kvq4_decode(w, 1u, d),
+                kvq4_decode(w, 2u, d), kvq4_decode(w, 3u, d));
+  return uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+}
+
+uvec2 g_kv_ld4(uint64_t row, uint i4) {
+  if (KVFMT == 2u) return g_kvq4_ld4(row, i4);
+  if (KVFMT == 1u) return g_kvq8_ld4(row, i4);
+  return V2U(row + uint64_t(i4) * 8u).v[0];
+}
+
+shared float16_t sK[16][128]; // 4 KB (only [0..WAVES-1] used)
+shared float16_t sV[16][128]; // 4 KB (only [0..WAVES-1] used)
 
 void main() {
   uint sp = gl_WorkGroupID.x;
   uint wgY = gl_WorkGroupID.y;
   uint t  = gl_WorkGroupID.z;
   uint tid = gl_LocalInvocationID.x;
-  uint sg = gl_SubgroupID;       // 0..7 -> 8 Q heads
+  uint sg = gl_SubgroupID;       // 0..WAVES-1
   uint lane = gl_SubgroupInvocationID;
 
   uint G = p.nh / p.nkv;
-  uint gBlocks = max(1u, G / 8u);
+  uint gBlocks = max(1u, G / WAVES);
   uint kvh = wgY / gBlocks;
-  uint hBase = kvh * G + (wgY % gBlocks) * 8u;
+  uint hBase = kvh * G + (wgY % gBlocks) * WAVES;
   uint h = hBase + sg;
   bool hActive = (h < (kvh + 1u) * G) && (h < p.nh);
 
@@ -52,20 +78,21 @@ void main() {
   float m = -3.402823466e38;
   float l = 0.0;
 
-  uint64_t kcHead = p.kcache + uint64_t(kvh) * p.kvStride * 256u;
-  uint64_t vcHead = p.vcache + uint64_t(kvh) * p.kvStride * 256u;
+  uint64_t kcHead = p.kcache + uint64_t(kvh) * p.kvStride * uint64_t(KVROW);
+  uint64_t vcHead = p.vcache + uint64_t(kvh) * p.kvStride * uint64_t(KVROW);
 
-  // 256 threads load 8 x 128 FP16 = 1024 halfs = 4 halfs per thread!
-  uint lr = tid >> 5u;         // 0..7
-  uint lc = (tid & 31u) * 4u;  // 0, 4, ..., 124
+  // WAVES*32 threads load WAVES x 128 halfs = 4 halfs per thread!
+  uint lr = tid >> 5u;         // 0..WAVES-1
+  uint i4 = tid & 31u;         // 0..31
+  uint lc = i4 * 4u;           // 0, 4, ..., 124
 
-  for (uint kp0 = s0; kp0 < s1; kp0 += BLK) {
-    uint nStep = min(BLK, s1 - kp0);
+  for (uint kp0 = s0; kp0 < s1; kp0 += WAVES) {
+    uint nStep = min(WAVES, s1 - kp0);
     if (lr < nStep) {
       uint kp = kp0 + lr;
       uint slot = (p.swaWindow > 0u) ? (kp % p.swaWindow) : kp;
-      uvec2 kp4 = V2U(kcHead + uint64_t(slot) * 256u + uint64_t(lc) * 2u).v[0];
-      uvec2 vp4 = V2U(vcHead + uint64_t(slot) * 256u + uint64_t(lc) * 2u).v[0];
+      uvec2 kp4 = g_kv_ld4(kcHead + uint64_t(slot) * uint64_t(KVROW), i4);
+      uvec2 vp4 = g_kv_ld4(vcHead + uint64_t(slot) * uint64_t(KVROW), i4);
       vec2 kh0 = unpackHalf2x16(kp4.x), kh1 = unpackHalf2x16(kp4.y);
       vec2 vh0 = unpackHalf2x16(vp4.x), vh1 = unpackHalf2x16(vp4.y);
       sK[lr][lc+0u] = float16_t(kh0.x); sK[lr][lc+1u] = float16_t(kh0.y);

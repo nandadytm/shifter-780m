@@ -1,14 +1,20 @@
 #version 460
 // Muse-Glimmer attention prep (hd=128):
-//   h in [0, nh)            : Q = rms_norm(qIn, eps) * qkScale -> split-half RoPE (if ropeTheta > 0) -> qOut (FP32)
-//   h in [nh, nh+nkv)       : K = rms_norm(kIn, eps)           -> split-half RoPE (if ropeTheta > 0) -> kcache (FP16)
-//   h in [nh+nkv, nh+2*nkv) : V = vIn -> vcache (FP16)
+//   h in [0, nh)            : Q = rms_norm(qIn, eps) * qkScale -> split-half RoPE (if ropeTheta > 0) -> qOut (FP32 or FP16)
+//   h in [nh, nh+nkv)       : K = rms_norm(kIn, eps)           -> split-half RoPE (if ropeTheta > 0) -> kcache (FP16 / Q8_0 / Q4_0)
+//   h in [nh+nkv, nh+2*nkv) : V = vIn -> vcache (FP16 / Q8_0 / Q4_0)
 // Grid: (nh + 2*nkv, T, 1), local_size_x = 128.
-#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint Q_FP16 = 0;
 layout(constant_id = 1) const uint ABS_POS = 0;
+layout(constant_id = 2) const uint KVFMT = 0; // 0 = FP16 (256 B), 1 = Q8_0 (136 B), 2 = Q4_0 (72 B)
+
+const uint G_KVQ8_ROW = KVQ8_ROW >> 1u; // 136 B = 128 int8 + 4 fp16 scales
+const uint G_KVQ4_ROW = KVQ4_ROW >> 1u; //  72 B =  64 B (128 nibbles) + 4 fp16 scales
+const uint KVROW = (KVFMT == 1u) ? G_KVQ8_ROW : ((KVFMT == 2u) ? G_KVQ4_ROW : 256u);
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kIn, vIn, qOut, kcache, vcache, treeDepths;
@@ -26,6 +32,31 @@ float block_sum(float v) {
   float s = s_red[0] + s_red[1] + s_red[2] + s_red[3];
   barrier();
   return s;
+}
+
+void g_kvq8_store(uint64_t row, uint d, float a) {
+  float16_t mh = float16_t(subgroupClusteredMax(abs(a), 32u));
+  float m = float(mh);
+  int c = m > 0.0 ? int(clamp(round(a / m * 127.0), -127.0, 127.0)) : 0;
+  I8(row + uint64_t(d)).v[0] = int8_t(c);
+  if ((d & 31u) == 0u) F16(row + 128u + uint64_t(d >> 5u) * 2u).v[0] = mh;
+}
+
+void g_kvq4_store(uint64_t row, uint d, float a) {
+  float16_t mh = float16_t(subgroupClusteredMax(abs(a), 32u));
+  float m = float(mh);
+  int c = m > 0.0 ? int(clamp(round(a / m * 7.0), -7.0, 7.0)) : 0;
+  float a1 = subgroupShuffleXor(a, 1u);
+  int c1 = m > 0.0 ? int(clamp(round(a1 / m * 7.0), -7.0, 7.0)) : 0;
+  if ((d & 1u) == 0u)
+    U8(row + uint64_t(d >> 1u)).v[0] = uint8_t((uint(c) & 0xfu) | ((uint(c1) & 0xfu) << 4u));
+  if ((d & 31u) == 0u) F16(row + 64u + uint64_t(d >> 5u) * 2u).v[0] = mh;
+}
+
+void g_kv_store(uint64_t row, uint d, float a) {
+  if (KVFMT == 2u) g_kvq4_store(row, d, a);
+  else if (KVFMT == 1u) g_kvq8_store(row, d, a);
+  else F16(row + uint64_t(d) * 2u).v[0] = float16_t(a);
 }
 
 void main() {
@@ -70,11 +101,11 @@ void main() {
       float x0 = s_vals[pair], x1 = s_vals[pair + 64u];
       v = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
     }
-    F16(p.kcache + (uint64_t(kvh) * p.kvStride + kvSlot) * 256u).v[d] = float16_t(v);
+    g_kv_store(p.kcache + (uint64_t(kvh) * p.kvStride + kvSlot) * uint64_t(KVROW), d, v);
     return;
   }
 
   uint vh = h - p.nh - p.nkv;
   float v = F32(p.vIn + (uint64_t(t) * (p.nkv * 128u) + vh * 128u) * 4u).v[d];
-  F16(p.vcache + (uint64_t(vh) * p.kvStride + kvSlot) * 256u).v[d] = float16_t(v);
+  g_kv_store(p.vcache + (uint64_t(vh) * p.kvStride + kvSlot) * uint64_t(KVROW), d, v);
 }

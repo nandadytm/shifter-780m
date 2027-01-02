@@ -93,12 +93,9 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   pipe_["topk16"]       = mk("glimmer_topk16", sizeof(Topk16Push));
 
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
-    pipe_["gemv_" + std::to_string(b)] = mk("exl3_gemv", sizeof(GemvPush), {b, 0u, 0u, nWaves});
+    pipe_["gemv_" + std::to_string(b)] = mk("exl3_gemv", sizeof(GemvPush), {b, 0u, 0u, 1u});
     pipe_["gemvb8_" + std::to_string(b)]    = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 8u, 0u});
     pipe_["gemvb8_h_" + std::to_string(b)]  = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 8u, 1u});
-    pipe_["gemvb16_" + std::to_string(b)]   = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 16u, 0u});
-    pipe_["gemvb16_h_" + std::to_string(b)] = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 16u, 1u});
     if (gpu_.info().cooperativeMatrix) {
       pipe_["gemm16_" + std::to_string(b)]   = mk("exl3_gemm", sizeof(GemmPush), {b, 16u, 0u});
       pipe_["gemm16_h_" + std::to_string(b)] = mk("exl3_gemm", sizeof(GemmPush), {b, 16u, 1u});
@@ -399,8 +396,7 @@ void GlimmerDFlash::gem_only(const Exl3Mat &m, uint64_t recAddr, uint32_t T, uin
   const std::string bs = std::to_string(m.bits);
   const std::string pfx16 = outFp16 ? "gemm16_h_" : "gemm16_";
   const std::string pfx = outFp16 ? "gemm64_h_" : "gemm64_";
-  const std::string pfxb = (T <= 8u) ? (outFp16 ? "gemvb8_h_" : "gemvb8_")
-                                       : (outFp16 ? "gemvb16_h_" : "gemvb16_");
+  const std::string pfxb = outFp16 ? "gemvb8_h_" : "gemvb8_";
   if (T >= 2u && T <= 3u && pipe_.count(pfxb + bs)) {
     GemvBPush bp{m.core, recAddr, m.svh, outAddr,
                  m.k, m.n, aStrideB, outStride, outColOff, T};

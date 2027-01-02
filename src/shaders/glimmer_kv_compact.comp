@@ -1,10 +1,16 @@
 #version 460
 // In-place KV cache & hidden-tap compaction for accepted PASTree path (path[i] >= i guaranteed!).
-// Mode 0: compact KV layers. Grid: (nLayers, 1, 1), local_size_x = 128 (hd=128).
-// Mode 1: compact 5 hidden taps. Grid: (5, 1, 1), local_size_x = 256.
+// Mode 0: compact KV layers (FP16 / Q8_0 / Q4_0). Grid: (nLayers, 1, 1), local_size_x = 128.
+// Mode 1: compact 5 hidden taps. Grid: (5, 1, 1), local_size_x = 128.
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint KVFMT = 0; // 0 = FP16 (256 B), 1 = Q8_0 (136 B), 2 = Q4_0 (72 B)
+
+const uint G_KVQ8_ROW = KVQ8_ROW >> 1u; // 136 B (34 uint32)
+const uint G_KVQ4_ROW = KVQ4_ROW >> 1u; //  72 B (18 uint32)
+const uint KVROW = (KVFMT == 1u) ? G_KVQ8_ROW : ((KVFMT == 2u) ? G_KVQ4_ROW : 256u);
+const uint KVROW_U32 = KVROW >> 2u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t base, layerStrideBytes, pathPacked;
@@ -18,7 +24,7 @@ void main() {
   if (MODE == 0u) {
     // Compact layer g's K and V caches for i = 1..keep-1 (i=0 is always root path[0]=0)
     uint64_t lBase = p.base + uint64_t(g) * p.layerStrideBytes;
-    uint64_t vOff = uint64_t(p.nkv) * uint64_t(p.kvStride) * 256u;
+    uint64_t vOff = uint64_t(p.nkv) * uint64_t(p.kvStride) * uint64_t(KVROW);
     for (uint i = 1u; i < p.keep; ++i) {
       uint srcIdx = uint(U8(p.pathPacked).v[i]);
       if (srcIdx == i) continue;
@@ -27,10 +33,14 @@ void main() {
       uint srcSlot = (p.swaWindow > 0u) ? (srcPos % p.swaWindow) : srcPos;
       uint dstSlot = (p.swaWindow > 0u) ? (dstPos % p.swaWindow) : dstPos;
       for (uint h = 0u; h < p.nkv; ++h) {
-        uint64_t kh = lBase + uint64_t(h) * uint64_t(p.kvStride) * 256u;
-        F16(kh + uint64_t(dstSlot) * 256u).v[tid] = F16(kh + uint64_t(srcSlot) * 256u).v[tid];
-        uint64_t vh = kh + vOff;
-        F16(vh + uint64_t(dstSlot) * 256u).v[tid] = F16(vh + uint64_t(srcSlot) * 256u).v[tid];
+        uint64_t kh = lBase + uint64_t(h) * uint64_t(p.kvStride) * uint64_t(KVROW);
+        if (tid < KVROW_U32) {
+          U32(kh + uint64_t(dstSlot) * uint64_t(KVROW)).v[tid] =
+              U32(kh + uint64_t(srcSlot) * uint64_t(KVROW)).v[tid];
+          uint64_t vh = kh + vOff;
+          U32(vh + uint64_t(dstSlot) * uint64_t(KVROW)).v[tid] =
+              U32(vh + uint64_t(srcSlot) * uint64_t(KVROW)).v[tid];
+        }
       }
       barrier();
     }

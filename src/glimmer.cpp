@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 
 namespace {
@@ -79,10 +80,14 @@ struct AttnMergePush {
   uint32_t nh, nSplits;
 };
 struct AttnFaPush {
-  uint64_t qh, kcache, vcache, gate, out_;
+  uint64_t qh, kcache, vcache, gate, out_, treeMaskAddr;
   uint32_t nh, nkv, pos0, kvStride, T, swaWindow;
   float scale;
 };
+static_assert(sizeof(AttnFaPush) == 80, "AttnFaPush size mismatch");
+static_assert(offsetof(AttnFaPush, treeMaskAddr) == 40, "AttnFaPush treeMaskAddr offset");
+static_assert(offsetof(AttnFaPush, nh) == 48, "AttnFaPush nh offset");
+static_assert(offsetof(AttnFaPush, scale) == 72, "AttnFaPush scale offset");
 struct KvCompactPush {
   uint64_t base, layerStrideBytes, pathPacked;
   uint32_t pos0, keep, nkv, kvStride, swaWindow, treeSize, hidden;
@@ -110,6 +115,53 @@ static uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
 static bool glimmer_body_res() {
   const char *e = std::getenv("ENGINE_EXL3_RES");
   return e && std::atoi(e) != 0;
+}
+
+static bool glimmer_env_flag(const char *name, bool defVal) {
+  const char *e = std::getenv(name);
+  if (!e || !*e) return defVal;
+  return e[0] != '0';
+}
+
+static bool glimmer_use_w16() {
+  static const bool v = glimmer_env_flag("ENGINE_GLIMMER_W16", true);
+  return v;
+}
+
+static bool glimmer_use_b16() {
+  static const bool v = glimmer_env_flag("ENGINE_GLIMMER_B16", true);
+  return v;
+}
+
+static bool glimmer_tree_fa() {
+  static const bool v = glimmer_env_flag("ENGINE_GLIMMER_TREE_FA", true);
+  return v;
+}
+
+static bool glimmer_split16() {
+  static const bool v = glimmer_env_flag("ENGINE_GLIMMER_SPLIT16", true);
+  return v;
+}
+
+// Global KV format (13 global layers only; 39 SWA rings stay FP16):
+//   0 = FP16 (256 B/row, default), 1 = Q8_0 (136 B/row), 2 = Q4_0 (72 B/row).
+static uint32_t glimmer_global_kv_fmt() {
+  static const uint32_t fmt = []() -> uint32_t {
+    const char *q4 = std::getenv("ENGINE_GLIMMER_KV_Q4");
+    if (q4 && std::atoi(q4) != 0) return 2u;
+    const char *q8 = std::getenv("ENGINE_GLIMMER_KV_Q8");
+    if (q8 && std::atoi(q8) != 0) return 1u;
+    return 0u;
+  }();
+  return fmt;
+}
+
+static uint64_t glimmer_kv_row_bytes(uint32_t fmt) {
+  return (fmt == 2u) ? 72ull : ((fmt == 1u) ? 136ull : 256ull);
+}
+
+static const char *glimmer_kv_sfx(uint32_t fmt) {
+  return (fmt == 2u) ? "_q4" : ((fmt == 1u) ? "_q8" : "");
 }
 
 } // namespace
@@ -141,30 +193,47 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   pipe_["g_nq2_r1"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {2u, 1u});
   pipe_["g_nq4_r0"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {4u, 0u});
   pipe_["g_nq4_r1"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {4u, 1u});
-  pipe_["g_attn_prep"]      = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {0u});
-  pipe_["g_attn_prep_f16"]      = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {1u, 0u});
-  pipe_["g_attn_prep_abs"]      = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {0u, 1u});
-  pipe_["g_attn_prep_abs_f16"]  = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {1u, 1u});
-  pipe_["g_lazy_score"]         = mk("glimmer_lazy_score", sizeof(LazyScorePush));
+  const uint32_t gKvFmt = glimmer_global_kv_fmt();
+  if (gKvFmt != 0u && c.headDim != 128u)
+    throw sq::Error("Glimmer quantized global KV requires headDim=128");
+  auto add_kv_pipes = [&](uint32_t fmt) {
+    const std::string sfx = glimmer_kv_sfx(fmt);
+    pipe_["g_attn_prep" + sfx]         = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {0u, 0u, fmt});
+    pipe_["g_attn_prep_f16" + sfx]     = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {1u, 0u, fmt});
+    pipe_["g_attn_prep_abs" + sfx]     = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {0u, 1u, fmt});
+    pipe_["g_attn_prep_abs_f16" + sfx] = mk("glimmer_attn_prep", sizeof(AttnPrepPush), {1u, 1u, fmt});
+    pipe_["g_lazy_score" + sfx]        = mk("glimmer_lazy_score", sizeof(LazyScorePush), {fmt});
+    pipe_["g_attn_split" + sfx]        = mk("glimmer_attn_split", sizeof(AttnSplitPush), {fmt, 8u, 256u});
+    pipe_["g_attn_split16" + sfx]      = mk("glimmer_attn_split", sizeof(AttnSplitPush), {fmt, 16u, 512u});
+    pipe_["g_kv_compact_kv" + sfx]     = mk("glimmer_kv_compact", sizeof(KvCompactPush), {0u, fmt});
+  };
+  add_kv_pipes(0u);
+  if (gKvFmt != 0u) add_kv_pipes(gKvFmt);
   pipe_["g_gather_rows"]        = mk("glimmer_gather_rows", sizeof(GatherRowsPush));
-  pipe_["g_attn_split"]     = mk("glimmer_attn_split", sizeof(AttnSplitPush));
-  pipe_["g_attn_merge"]     = mk("glimmer_attn_merge", sizeof(AttnMergePush));
-  pipe_["g_logit_cap"]      = mk("glimmer_logit_cap", sizeof(LogitCapPush));
-  pipe_["g_argmax"]         = mk("glimmer_argmax", sizeof(ArgmaxPush));
-  pipe_["g_kv_compact_kv"]   = mk("glimmer_kv_compact", sizeof(KvCompactPush), {0u});
-  pipe_["g_kv_compact_taps"] = mk("glimmer_kv_compact", sizeof(KvCompactPush), {1u});
+  pipe_["g_attn_merge"]         = mk("glimmer_attn_merge", sizeof(AttnMergePush));
+  pipe_["g_logit_cap"]          = mk("glimmer_logit_cap", sizeof(LogitCapPush));
+  pipe_["g_argmax"]             = mk("glimmer_argmax", sizeof(ArgmaxPush));
+  pipe_["g_kv_compact_taps"]    = mk("glimmer_kv_compact", sizeof(KvCompactPush), {1u, 0u});
 
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
-    pipe_["g_gemv_r0_" + std::to_string(b)] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, nWaves});
-    pipe_["g_gemv_r1_" + std::to_string(b)] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, nWaves});
-    pipe_["g_gemvb8_" + std::to_string(b)]    = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 8u, 0u});
-    pipe_["g_gemvb8_h_" + std::to_string(b)]  = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 8u, 1u});
-    pipe_["g_gemvb16_" + std::to_string(b)]   = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 16u, 0u});
-    pipe_["g_gemvb16_h_" + std::to_string(b)] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 16u, 1u});
+    const std::string bs = std::to_string(b);
+    pipe_["g_gemv_r0_" + bs]        = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
+    pipe_["g_gemv_r1_" + bs]        = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
+    pipe_["g_gemvw_r0_" + bs]       = mk("exl3_gemv_w16", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u, 1u});
+    pipe_["g_gemvw_r1_" + bs]       = mk("exl3_gemv_w16", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u, 1u});
+    pipe_["g_gemvb8_" + bs]         = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 8u, 0u});
+    pipe_["g_gemvb8_h_" + bs]       = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 8u, 1u});
+    pipe_["g_gemvb16_t2_r0_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, 2u});
+    pipe_["g_gemvb16_t2_r1_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 2u, 0u, 1u, 1u, 2u});
+    pipe_["g_gemvb16_t3_r0_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 3u, 0u, 0u, 1u, 2u});
+    pipe_["g_gemvb16_t3_r1_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 3u, 0u, 1u, 1u, 2u});
+    pipe_["g_gemvb16_t4_r0_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 4u, 0u, 0u, 1u, 2u});
+    pipe_["g_gemvb16_t4_r1_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 4u, 0u, 1u, 1u, 2u});
   }
   if (gpu_.info().cooperativeMatrix) {
-    pipe_["g_attn_fa"] = mk("glimmer_attn_fa", sizeof(AttnFaPush));
+    pipe_["g_attn_fa"] = mk("glimmer_attn_fa", sizeof(AttnFaPush), {0u});
+    if (gKvFmt != 0u)
+      pipe_[std::string("g_attn_fa") + glimmer_kv_sfx(gKvFmt)] = mk("glimmer_attn_fa", sizeof(AttnFaPush), {gKvFmt});
     pipe_["g_prefill_i8"]   = mk("glimmer_prefill_i8gemm", sizeof(PrefillI8GemmPush), {0u});
     pipe_["g_prefill_i8_h"] = mk("glimmer_prefill_i8gemm", sizeof(PrefillI8GemmPush), {1u});
     for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
@@ -196,7 +265,7 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   }
 
   const uint64_t swaLayerBytes = uint64_t(2u) * c.kvHeads * c.swaWindow * c.headDim * 2ull;
-  const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * c.headDim * 2ull;
+  const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * glimmer_kv_row_bytes(gKvFmt);
   if (glimmerSwaLayers_ > 0) {
     kv_ = gpu_.alloc(uint64_t(glimmerSwaLayers_) * swaLayerBytes, "glimmer_kv_swa");
     gpu_.fill_zero(kv_);
@@ -261,10 +330,13 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   lastLogits_.clear();
 
   double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const char *fullKvName = (gKvFmt == 2u) ? "q4" : ((gKvFmt == 1u) ? "q8" : "fp16");
   std::fprintf(stderr,
-               "glimmer: ready (%u layers = %u SWA[%u] + %u Global[%u], hidden=%u, ff=%u, headN=%u, res=%d, GPU=%.2f GiB) in %.2f s\n",
-               c.layers, glimmerSwaLayers_, c.swaWindow, glimmerFullLayers_, opt_.capacity, H, F, glimmerHeadN_,
-               glimmer_body_res() ? 1 : 0, double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0), sec);
+               "glimmer: ready (%u layers = %u SWA[%u] + %u Global[%u,%s], hidden=%u, ff=%u, headN=%u, res=%d, w16=%d, b16=%d, treeFa=%d, split16=%d, GPU=%.2f GiB) in %.2f s\n",
+               c.layers, glimmerSwaLayers_, c.swaWindow, glimmerFullLayers_, opt_.capacity, fullKvName, H, F, glimmerHeadN_,
+               glimmer_body_res() ? 1 : 0, glimmer_use_w16() ? 1 : 0, glimmer_use_b16() ? 1 : 0,
+               glimmer_tree_fa() ? 1 : 0, glimmer_split16() ? 1 : 0,
+               double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0), sec);
 }
 
 void Model::glimmer_upload_weights() {
@@ -404,9 +476,13 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
   const std::string pfx64  = outFp16 ? "g_gemm64_h_"  : "g_gemm64_";
   const std::string pfx16  = outFp16 ? "g_gemm16_h_"  : "g_gemm16_";
   const std::string pfx32  = outFp16 ? "g_gemm32_h_"  : "g_gemm32_";
-  const std::string pfxb = (T <= 8u) ? (outFp16 ? "g_gemvb8_h_" : "g_gemvb8_")
-                                       : (outFp16 ? "g_gemvb16_h_" : "g_gemvb16_");
-  if (!useRes && T >= 2u && T <= 3u && pipe_.count(pfxb + bs)) {
+  const std::string pfxb = outFp16 ? "g_gemvb8_h_" : "g_gemvb8_";
+  if (T >= 2u && T <= 3u && glimmer_use_b16() && !outFp16) {
+    const std::string kB16 = (T == 2u ? "g_gemvb16_t2_" : "g_gemvb16_t3_") + std::string(useRes ? "r1_" : "r0_") + bs;
+    Exl3GemvBPush bp{addr(w.core), recAddr, addr(w.svh), outAddr,
+                     K, N, aStrideB, outStride, outColOff, T};
+    gpu_.dispatch(pipe_.at(kB16), bp, N / 128u, 1u, 1u);
+  } else if (!useRes && T >= 2u && T <= 3u && pipe_.count(pfxb + bs)) {
     Exl3GemvBPush bp{addr(w.core), recAddr, addr(w.svh), outAddr,
                      K, N, aStrideB, outStride, outColOff, T};
     gpu_.dispatch(pipe_.at(pfxb + bs), bp, N / 128u, 1u, 1u);
@@ -450,10 +526,18 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
                     scratch_.address + off_["gemm_cnt"], scratch_.address + off_["gemm_off"], 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
     gpu_.dispatch(pipe_.at(pfx64 + bs), mp, N / 128u, (T + 63u) / 64u, 1u);
+  } else if (T == 4u && glimmer_use_b16() && !outFp16) {
+    const std::string kB16 = std::string("g_gemvb16_t4_") + (useRes ? "r1_" : "r0_") + bs;
+    Exl3GemvBPush bp{addr(w.core), recAddr, addr(w.svh), outAddr,
+                     K, N, aStrideB, outStride, outColOff, T};
+    gpu_.dispatch(pipe_.at(kB16), bp, N / 128u, 1u, 1u);
   } else {
+    const bool useW16 = (T == 1u) && glimmer_use_w16() && ((w.exl3Bits != 5u && w.exl3Bits != 6u) || N <= 1536u);
+    const char *pfx = useW16 ? (useRes ? "g_gemvw_r1_" : "g_gemvw_r0_")
+                             : (useRes ? "g_gemv_r1_"  : "g_gemv_r0_");
     Exl3GemvPush vp{addr(w.core), recAddr, addr(w.svh), outAddr, 0ull,
                     K, N, 0u, aStrideB, outStride, outColOff};
-    gpu_.dispatch(pipe_.at((useRes ? "g_gemv_r1_" : "g_gemv_r0_") + bs), vp, N / 128u, T, 1u);
+    gpu_.dispatch(pipe_.at(std::string(pfx) + bs), vp, N / 128u, T, 1u);
   }
 }
 
@@ -486,10 +570,12 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   const uint32_t F = c.sharedFf;
   const uint32_t pos0 = pos_;
   const uint64_t S = scratch_.address;
+  const uint32_t gKvFmt = glimmer_global_kv_fmt();
+  const uint64_t fullRowBytes = glimmer_kv_row_bytes(gKvFmt);
   const uint64_t swaLayerBytes = uint64_t(2u) * c.kvHeads * c.swaWindow * c.headDim * 2ull;
-  const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * c.headDim * 2ull;
+  const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * fullRowBytes;
   const bool bodyRes = (T < 8u) && glimmer_body_res();
-  const bool useFa = (treeMasks == nullptr) && (T >= 16u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
+  const bool useFa = ((treeMasks == nullptr) || glimmer_tree_fa()) && (T >= 16u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
 
   const uint32_t LEnd = (layerEnd == 0u || layerEnd > c.layers) ? c.layers : layerEnd;
   if (extInBuf == nullptr) {
@@ -548,10 +634,13 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     const uint32_t kvIdx = glimmerKvIdx_[L];
     const uint32_t kvStride = isFull ? opt_.capacity : c.swaWindow;
     const uint32_t swaW = isFull ? 0u : c.swaWindow;
+    const uint32_t kvFmt = isFull ? gKvFmt : 0u;
+    const char *kvSfx = glimmer_kv_sfx(kvFmt);
+    const uint64_t rowBytes = isFull ? fullRowBytes : (uint64_t(c.headDim) * 2ull);
     const uint64_t kvLayerBase = isFull ? (kvExtra_[0].address + uint64_t(kvIdx) * fullLayerBytes)
                                         : (kv_.address + uint64_t(kvIdx) * swaLayerBytes);
     const uint64_t kCacheAddr = kvLayerBase;
-    const uint64_t vCacheAddr = kvLayerBase + uint64_t(c.kvHeads) * kvStride * c.headDim * 2ull;
+    const uint64_t vCacheAddr = kvLayerBase + uint64_t(c.kvHeads) * kvStride * rowBytes;
 
     // 1+2. Fused Pre-attention RMSNorm (1 + w) + 4-way EXL3 Quant (0 global xn traffic!)
     {
@@ -580,8 +669,8 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       AttnPrepPush pp{S + off_["q"], S + off_["k"], S + off_["v"], S + off_["q_rot"],
                       kCacheAddr, vCacheAddr, depthArg, c.heads, c.kvHeads, lPos0, kvStride, swaW,
                       c.eps, c.qkScaleFactor, c.layerRopeTheta[L]};
-      const char *prepPipe = useAbsPos ? (useFa ? "g_attn_prep_abs_f16" : "g_attn_prep_abs")
-                                       : (useFa ? "g_attn_prep_f16" : "g_attn_prep");
+      const std::string prepPipe = std::string(useAbsPos ? (useFa ? "g_attn_prep_abs_f16" : "g_attn_prep_abs")
+                                                         : (useFa ? "g_attn_prep_f16" : "g_attn_prep")) + kvSfx;
       gpu_.dispatch(pipe_.at(prepPipe), pp, c.heads + 2u * c.kvHeads, T, 1);
       gpu_.barrier();
       if (lazyScoreOut != 0ull && L == LEnd - 1u && lazyScoreN > 0u && lazyScoreTail > 0u) {
@@ -589,7 +678,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
         uint64_t qTailAddr = S + off_["q_rot"] + uint64_t(T - nTail) * uint64_t(Q) * (useFa ? 2ull : 4ull);
         LazyScorePush lp{qTailAddr, kCacheAddr, lazyScoreOut,
                          lazyScoreN, nTail, c.heads, c.kvHeads, kvStride, useFa ? 1u : 0u};
-        gpu_.dispatch(pipe_.at("g_lazy_score"), lp, (lazyScoreN + 3u) / 4u, 1u, 1u);
+        gpu_.dispatch(pipe_.at(std::string("g_lazy_score") + kvSfx), lp, (lazyScoreN + 3u) / 4u, 1u, 1u);
         gpu_.barrier();
       }
     }
@@ -597,9 +686,10 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
     // 4. Attention + fused sigmoid(attn_gate)
     if (useFa) {
       AttnFaPush fp{S + off_["q_rot"], kCacheAddr, vCacheAddr, S + off_["agate"], S + off_["aout"],
+                    treeMasks ? (S + off_["tree_mask"]) : 0ull,
                     c.heads, c.kvHeads, lPos0, kvStride, T, swaW, 1.0f / std::sqrt(float(c.headDim))};
       uint32_t gGroups = (c.heads / c.kvHeads) / 4u;
-      gpu_.dispatch(pipe_.at("g_attn_fa"), fp, (T + 31u) / 32u, c.kvHeads * gGroups, 1u);
+      gpu_.dispatch(pipe_.at(std::string("g_attn_fa") + kvSfx), fp, (T + 31u) / 32u, c.kvHeads * gGroups, 1u);
       gpu_.barrier();
     } else {
       uint32_t nSplits = 1u;
@@ -618,8 +708,11 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
                        treeMasks ? (S + off_["tree_mask"]) : 0ull,
                        c.heads, c.kvHeads, lPos0, kvStride, swaW, nSplits,
                        1.0f / std::sqrt(float(c.headDim))};
-      uint32_t gBlocks = std::max(1u, (c.heads / c.kvHeads) / 8u);
-      gpu_.dispatch(pipe_.at("g_attn_split"), sp, nSplits, c.kvHeads * gBlocks, T);
+      const uint32_t G = c.heads / c.kvHeads;
+      const bool useSplit16 = (T == 1u) && glimmer_split16() && (G >= 16u) && ((G % 16u) == 0u);
+      const uint32_t gBlocks = useSplit16 ? std::max(1u, G / 16u) : std::max(1u, G / 8u);
+      const std::string splitPipe = std::string(useSplit16 ? "g_attn_split16" : "g_attn_split") + kvSfx;
+      gpu_.dispatch(pipe_.at(splitPipe), sp, nSplits, c.kvHeads * gBlocks, T);
       gpu_.barrier();
       AttnMergePush mp{S + off_["part_out"], S + off_["part_ml"],
                        S + off_["agate"], S + off_["aout"], c.heads, nSplits};
@@ -822,8 +915,10 @@ void Model::glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32
   }
   if (needCompact) {
     const auto &c = ck_.config();
+    const uint32_t gKvFmt = glimmer_global_kv_fmt();
+    const char *fullKvSfx = glimmer_kv_sfx(gKvFmt);
     const uint64_t swaLayerBytes  = 2ull * c.kvHeads * c.swaWindow * c.headDim * 2ull;
-    const uint64_t fullLayerBytes = 2ull * c.kvHeads * opt_.capacity * c.headDim * 2ull;
+    const uint64_t fullLayerBytes = 2ull * c.kvHeads * opt_.capacity * glimmer_kv_row_bytes(gKvFmt);
     gpu_.upload(scratch_, off_["tree_path"], pathU8, keep);
     if (glimmerDflash_) glimmerDflash_->prepare_append_taps(keep);
     const uint64_t pathAddr = scratch_.address + off_["tree_path"];
@@ -848,7 +943,7 @@ void Model::glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32
       if (glimmerFullLayers_ > 0u) {
         KvCompactPush kp{kvExtra_[0].address, fullLayerBytes, pathAddr,
                          fullLen, keep, c.kvHeads, opt_.capacity, 0u, treeSize, c.hidden};
-        gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, glimmerFullLayers_, 1u, 1u);
+        gpu_.dispatch(pipe_.at(std::string("g_kv_compact_kv") + fullKvSfx), kp, glimmerFullLayers_, 1u, 1u);
       }
     } else {
       for (uint32_t L = 0; L < c.layers; ++L) {
@@ -860,7 +955,7 @@ void Model::glimmer_verify_commit_tree(const std::vector<uint32_t> &path, uint32
                          glimmerLayerKvLen_[L], keep, c.kvHeads,
                          isFull ? opt_.capacity : c.swaWindow, isFull ? 0u : c.swaWindow,
                          treeSize, c.hidden};
-        gpu_.dispatch(pipe_.at("g_kv_compact_kv"), kp, 1u, 1u, 1u);
+        gpu_.dispatch(pipe_.at(isFull ? (std::string("g_kv_compact_kv") + fullKvSfx) : std::string("g_kv_compact_kv")), kp, 1u, 1u, 1u);
       }
     }
     if (glimmerDflash_ && glimmerTaps_.buffer) {

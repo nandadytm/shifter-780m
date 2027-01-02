@@ -1,8 +1,9 @@
 #version 460
-// 8-wave (256 threads) Transposed RDNA3 WMMA Prefill FlashAttention for Muse-Glimmer (hd=128, BN=32).
+// 8-wave (256 threads) Transposed RDNA3 WMMA Prefill / Tree-Verify FlashAttention for Muse-Glimmer (hd=128, BN=32).
 // 4 GQA heads x 2 Q-blocks of 16 tokens = 32 query tokens x 4 heads share every BN=32 K/V tile in LDS!
 // Grid: (ceil(T / 32), nkv * (G / 4), 1), local_size_x = 256.
-// Handles both SWA (swaWindow > 0, ring buffer) and Global (swaWindow == 0, linear KV cache).
+// Handles SWA (swaWindow > 0, ring buffer) and Global (swaWindow == 0, linear KV cache in FP16, Q8_0, or Q4_0).
+// Supports optional PASTree bitmask (treeMaskAddr != 0) for keys kp >= pos0 with zero overhead when treeMaskAddr == 0.
 // Fuses sigmoid(attnGate) multiply at epilogue.
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
@@ -10,12 +11,40 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint KVFMT = 0; // 0 = FP16 (256 B), 1 = Q8_0 (136 B), 2 = Q4_0 (72 B)
+
+const uint G_KVQ8_ROW = KVQ8_ROW >> 1u; // 136 B
+const uint G_KVQ4_ROW = KVQ4_ROW >> 1u; //  72 B
+const uint KVROW = (KVFMT == 1u) ? G_KVQ8_ROW : ((KVFMT == 2u) ? G_KVQ4_ROW : 256u);
 
 layout(push_constant, scalar) uniform P {
-  uint64_t qh, kcache, vcache, gate, out_;
+  uint64_t qh, kcache, vcache, gate, out_, treeMaskAddr;
   uint nh, nkv, pos0, kvStride, T, swaWindow;
   float scale; // 1 / sqrt(128) = 0.08838834764831845
 } p;
+
+uvec4 g_kvq8_ld8(uint64_t row, uint i8) {
+  uvec2 w = V2U(row + uint64_t(i8) * 8u).v[0];
+  float d = float(F16(row + 128u + uint64_t(i8 >> 2u) * 2u).v[0]);
+  vec4 a = unpackSnorm4x8(w.x) * d, b = unpackSnorm4x8(w.y) * d;
+  return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+
+uvec4 g_kvq4_ld8(uint64_t row, uint i8) {
+  uint w = U32(row + uint64_t(i8) * 4u).v[0];
+  float d = float(F16(row + 64u + uint64_t(i8 >> 2u) * 2u).v[0]);
+  vec4 a = vec4(kvq4_decode(w, 0u, d), kvq4_decode(w, 1u, d),
+                kvq4_decode(w, 2u, d), kvq4_decode(w, 3u, d));
+  vec4 b = vec4(kvq4_decode(w, 4u, d), kvq4_decode(w, 5u, d),
+                kvq4_decode(w, 6u, d), kvq4_decode(w, 7u, d));
+  return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+
+uvec4 g_kv_ld8(uint64_t row, uint i8) {
+  if (KVFMT == 2u) return g_kvq4_ld8(row, i8);
+  if (KVFMT == 1u) return g_kvq8_ld8(row, i8);
+  return V4(row + uint64_t(i8) * 16u).v[0];
+}
 
 const uint RS = 17u;
 shared uvec4 KV[32u * RS];  // 8,704 B (also reused for epilogue coopMatStore: 8 * 64 = 512 <= 544!)
@@ -50,8 +79,8 @@ void main() {
   uint qStride4 = (p.nh * 128u) >> 3u;
   uint qBase4 = (safeTok0 * p.nh * 128u + gh * 128u) >> 3u;
   V4 Q4 = V4(p.qh);
-  V4 K = V4(p.kcache + uint64_t(kvh) * p.kvStride * 256u);
-  V4 V = V4(p.vcache + uint64_t(kvh) * p.kvStride * 256u);
+  uint64_t kHead = p.kcache + uint64_t(kvh) * p.kvStride * uint64_t(KVROW);
+  uint64_t vHead = p.vcache + uint64_t(kvh) * p.kvStride * uint64_t(KVROW);
 
   uint q_local = lane & 15u;
   uint halfId = lane >> 4u;
@@ -59,6 +88,8 @@ void main() {
   uint qtok = min(safeTok0 + q_local, p.T - 1u);
   uint qpos = p.pos0 + qtok;
   uint qPStart = (p.swaWindow > 0u && qpos + 1u > p.swaWindow) ? (qpos + 1u - p.swaWindow) : 0u;
+  bool hasTreeMask = (p.treeMaskAddr != uint64_t(0));
+  uint tMask = (hasTreeMask && qr_ok) ? U32(p.treeMaskAddr).v[qtok] : 0xFFFFFFFFu;
 
   uint p_col_v4 = q_local >> 3u;
   bool is_p_writer = (q_local & 7u) == 0u;
@@ -82,8 +113,8 @@ void main() {
     uint p1 = min(kbBase + r1_, wgLastPos);
     uint s0_idx = (p.swaWindow > 0u) ? (p0 % p.swaWindow) : p0;
     uint s1_idx = (p.swaWindow > 0u) ? (p1 % p.swaWindow) : p1;
-    KV[r0_ * RS + c0_] = K.v[s0_idx * 16u + c0_];
-    KV[r1_ * RS + c1_] = K.v[s1_idx * 16u + c1_];
+    KV[r0_ * RS + c0_] = g_kv_ld8(kHead + uint64_t(s0_idx) * uint64_t(KVROW), c0_);
+    KV[r1_ * RS + c1_] = g_kv_ld8(kHead + uint64_t(s1_idx) * uint64_t(KVROW), c1_);
     barrier();
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
@@ -101,10 +132,11 @@ void main() {
     }
 
     barrier();
-    KV[r0_ * RS + c0_] = V.v[s0_idx * 16u + c0_];
-    KV[r1_ * RS + c1_] = V.v[s1_idx * 16u + c1_];
+    KV[r0_ * RS + c0_] = g_kv_ld8(vHead + uint64_t(s0_idx) * uint64_t(KVROW), c0_);
+    KV[r1_ * RS + c1_] = g_kv_ld8(vHead + uint64_t(s1_idx) * uint64_t(KVROW), c1_);
 
-    bool fullCausal = waveActive && (rows == 16u) && (kbBase >= waveMaxQPStart) && (kbBase + 31u <= firstPos);
+    bool fullCausal = waveActive && (rows == 16u) && (kbBase >= waveMaxQPStart) &&
+                      (hasTreeMask ? (kbBase + 31u < p.pos0) : (kbBase + 31u <= firstPos));
     float mx = -1e30;
     if (fullCausal) {
       [[unroll]] for (uint r = 0u; r < 8u; ++r) {
@@ -116,8 +148,15 @@ void main() {
     } else {
       [[unroll]] for (uint r = 0u; r < 8u; ++r) {
         uint k0 = kbBase + 2u * r + halfId;
-        float v0 = (qr_ok && k0 >= qPStart && k0 <= qpos) ? (s0[r] * scale2) : -1e30;
-        float v1 = (qr_ok && (k0 + 16u) >= qPStart && (k0 + 16u) <= qpos) ? (s1[r] * scale2) : -1e30;
+        uint k1 = k0 + 16u;
+        bool ok0 = qr_ok && (k0 >= qPStart) && (k0 <= qpos);
+        bool ok1 = qr_ok && (k1 >= qPStart) && (k1 <= qpos);
+        if (hasTreeMask) {
+          if (ok0 && k0 >= p.pos0) ok0 = (((tMask >> (k0 - p.pos0)) & 1u) != 0u);
+          if (ok1 && k1 >= p.pos0) ok1 = (((tMask >> (k1 - p.pos0)) & 1u) != 0u);
+        }
+        float v0 = ok0 ? (s0[r] * scale2) : -1e30;
+        float v1 = ok1 ? (s1[r] * scale2) : -1e30;
         s0[r] = v0; s1[r] = v1;
         mx = max(mx, max(v0, v1));
       }

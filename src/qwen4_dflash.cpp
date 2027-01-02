@@ -101,8 +101,7 @@ Qwen4DFlash::Qwen4DFlash(vk::Gpu &gpu,
   pipe_["swa"]          = mk("glimmer_dflash_swa", sizeof(SwaPush));
   pipe_["topk16"]       = mk("glimmer_topk16", sizeof(Topk16Push));
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    uint32_t nWaves = (b == 5u || b == 6u) ? 2u : 1u;
-    pipe_["gemv_" + std::to_string(b)]     = mk("exl3_gemv", sizeof(GemvPush), {b, 0u, 0u, nWaves});
+    pipe_["gemv_" + std::to_string(b)]     = mk("exl3_gemv", sizeof(GemvPush), {b, 0u, 0u, 1u});
     pipe_["gemvb8_" + std::to_string(b)]   = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 8u, 0u});
     pipe_["gemvb8_h_" + std::to_string(b)] = mk("glimmer_exl3_gemv_b", sizeof(GemvBPush), {b, 8u, 1u});
     if (gpu_.info().cooperativeMatrix) {

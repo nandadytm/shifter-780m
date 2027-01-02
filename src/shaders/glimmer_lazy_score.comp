@@ -6,11 +6,33 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint KVFMT = 0; // 0 = FP16 (256 B), 1 = Q8_0 (136 B), 2 = Q4_0 (72 B)
+
+const uint G_KVQ8_ROW = KVQ8_ROW >> 1u; // 136 B
+const uint G_KVQ4_ROW = KVQ4_ROW >> 1u; //  72 B
+const uint KVROW = (KVFMT == 1u) ? G_KVQ8_ROW : ((KVFMT == 2u) ? G_KVQ4_ROW : 256u);
 
 layout(push_constant, scalar) uniform P {
   uint64_t qTail, kcache, outImp;
   uint N, nTail, nh, nkv, kvStride, qFp16;
 } p;
+
+vec4 g_kv_ld4_f32(uint64_t row, uint i4) {
+  if (KVFMT == 2u) {
+    uint w = uint(U16(row + uint64_t(i4) * 2u).v[0]);
+    float d = float(F16(row + 64u + uint64_t(i4 >> 3u) * 2u).v[0]);
+    return vec4(kvq4_decode(w, 0u, d), kvq4_decode(w, 1u, d),
+                kvq4_decode(w, 2u, d), kvq4_decode(w, 3u, d));
+  }
+  if (KVFMT == 1u) {
+    uint w = U32(row + uint64_t(i4) * 4u).v[0];
+    float d = float(F16(row + 128u + uint64_t(i4 >> 3u) * 2u).v[0]);
+    return unpackSnorm4x8(w) * d;
+  }
+  uvec2 kp = V2U(row + uint64_t(i4) * 8u).v[0];
+  vec2 ka = unpackHalf2x16(kp.x), kb = unpackHalf2x16(kp.y);
+  return vec4(ka.x, ka.y, kb.x, kb.y);
+}
 
 void main() {
   uint sg = gl_SubgroupID;             // 0..3
@@ -19,14 +41,10 @@ void main() {
   if (k >= p.N) return;
 
   uint c = lane * 4u;
-  uvec2 k0p = V2U(p.kcache + uint64_t(k) * 256u + uint64_t(c) * 2u).v[0];
-  vec2 k0a = unpackHalf2x16(k0p.x), k0b = unpackHalf2x16(k0p.y);
-  vec4 k0 = vec4(k0a.x, k0a.y, k0b.x, k0b.y);
+  vec4 k0 = g_kv_ld4_f32(p.kcache + uint64_t(k) * uint64_t(KVROW), lane);
   vec4 k1 = k0;
   if (p.nkv > 1u) {
-    uvec2 k1p = V2U(p.kcache + (uint64_t(p.kvStride) + uint64_t(k)) * 256u + uint64_t(c) * 2u).v[0];
-    vec2 k1a = unpackHalf2x16(k1p.x), k1b = unpackHalf2x16(k1p.y);
-    k1 = vec4(k1a.x, k1a.y, k1b.x, k1b.y);
+    k1 = g_kv_ld4_f32(p.kcache + (uint64_t(p.kvStride) + uint64_t(k)) * uint64_t(KVROW), lane);
   }
   uint G = p.nh / p.nkv;
   uint qRowElems = p.nh * 128u;
