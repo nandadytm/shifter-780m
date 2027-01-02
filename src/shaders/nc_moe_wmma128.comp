@@ -17,7 +17,7 @@ layout(constant_id = 0) const uint BITS = 2;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t desc, tiles, a_rec, y;
+  uint64_t desc, tiles, a_rec, y, pairDst;
   uint K, N, aStrideB, yStride, tileOff, pad_;
 } p;
 
@@ -233,7 +233,8 @@ void main() {
         v = v * tokSc[tokInTile] + vec4(tokBias[tokInTile]);
         had128_wave(v, lane);
         v *= sv;
-        uint64_t outPtr = p.y + (uint64_t(pairStart + tokInTile) * uint64_t(p.yStride) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2ul : 4ul);
+        uint outRow = (p.pairDst != 0ul) ? U32(p.pairDst).v[pairStart + tokInTile] : (pairStart + tokInTile);
+        uint64_t outPtr = p.y + (uint64_t(outRow) * uint64_t(p.yStride) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2ul : 4ul);
         if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
         else F4(outPtr).v[lane] = v;
       }

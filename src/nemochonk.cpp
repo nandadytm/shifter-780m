@@ -201,7 +201,7 @@ struct alignas(16) NcMoeTile {
   uint32_t expert, pairStart, count, pad_;
 };
 struct MoeWmmaPush {
-  uint64_t desc, tiles, a_rec, y;
+  uint64_t desc, tiles, a_rec, y, pairDst;
   uint32_t K, N, aStrideB, yStride, tileOff, pad_;
 };
 struct MoeIndQuantGPush {
@@ -2222,7 +2222,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
             if (!segCnt[k]) continue;
             MoeWmmaPush m1p{lb.moeDescW1.address,
                             pf.tilesW1.address + (tileOff + segStart[k]) * uint64_t(sizeof(NcMoeTile)),
-                            pf.moeARec.address, pf.moeExpH.address,
+                            pf.moeARec.address, pf.moeExpH.address, 0ull,
                             c.expertLatent, c.expertFf, aStrW1, c.expertFf, 0u, 0u};
             g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16))
                            .at(bitsList[k]),
@@ -2240,20 +2240,16 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
             if (!segCnt[k]) continue;
             MoeWmmaPush m2p{lb.moeDescW2.address,
                             pf.tilesW2.address + (tileOff + segStart[k]) * uint64_t(sizeof(NcMoeTile)),
-                            pf.moeARec.address, pf.moeExpOut.address,
+                            pf.moeARec.address, pf.moeSlotOut.address,
+                            pf.pairDst.address + pairOff * 4ull,
                             c.expertFf, c.expertLatent, aStrW2, c.expertLatent, 0u, 0u};
-            g.dispatch((useW128 ? st.pMoeWmma128 : (useW64 ? st.pMoeWmma64 : st.pMoeWmma))
+            g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16))
                            .at(bitsList[k]),
                        m2p, c.expertLatent / 128u, segCnt[k], 1u);
           }
-          g.barrier();
-          if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
-          MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address + pairOff * 4ull,
-                             pf.moeSlotOut.address, c.expertLatent, 0u};
-          g.dispatch(st.pMoeScatterF16, scp, nPairs, 1u, 1u);
           if (prof) {
             g.submit_wait();
-            tMoeSc += ms(t0, now()); t0 = now();
+            tMoeW2 += ms(t0, now()); t0 = now();
             g.begin();
           } else if (b + 1u < nBatches) {
             g.barrier();
@@ -2343,7 +2339,7 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
           if (prof) { g.submit_wait(); tMoeQ1 += ms(t0, now()); t0 = now(); g.begin(); }
           for (uint32_t i = 0; i < 3; ++i) {
             if (!cnt1[i]) continue;
-            MoeWmmaPush m1p{lb.moeDescW1.address, pf.tilesW1.address, pf.moeARec.address, pf.moeExpH.address,
+            MoeWmmaPush m1p{lb.moeDescW1.address, pf.tilesW1.address, pf.moeARec.address, pf.moeExpH.address, 0ull,
                             c.expertLatent, c.expertFf, aStrW1, c.expertFf, off1[i], 0u};
             g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16)).at(bitsList[i]), m1p, c.expertFf / 128u, cnt1[i], 1u);
           }
@@ -2356,14 +2352,10 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
           if (prof) { g.submit_wait(); tMoeQ2 += ms(t0, now()); t0 = now(); g.begin(); }
           for (uint32_t i = 0; i < 3; ++i) {
             if (!cnt2[i]) continue;
-            MoeWmmaPush m2p{lb.moeDescW2.address, pf.tilesW2.address, pf.moeARec.address, pf.moeExpOut.address,
-                            c.expertFf, c.expertLatent, aStrW2, c.expertLatent, off2[i], 0u};
-            g.dispatch((useW128 ? st.pMoeWmma128 : (useW64 ? st.pMoeWmma64 : st.pMoeWmma)).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
+            MoeWmmaPush m2p{lb.moeDescW2.address, pf.tilesW2.address, pf.moeARec.address, pf.moeSlotOut.address,
+                            pf.pairDst.address, c.expertFf, c.expertLatent, aStrW2, c.expertLatent, off2[i], 0u};
+            g.dispatch((useW128 ? st.pMoeWmma128F16 : (useW64 ? st.pMoeWmma64F16 : st.pMoeWmmaF16)).at(bitsList[i]), m2p, c.expertLatent / 128u, cnt2[i], 1u);
           }
-          g.barrier();
-          if (prof) { g.submit_wait(); tMoeW2 += ms(t0, now()); t0 = now(); g.begin(); }
-          MoeScatterPush scp{pf.moeExpOut.address, pf.pairDst.address, pf.moeSlotOut.address, c.expertLatent, 0u};
-          g.dispatch(st.pMoeScatterF16, scp, nPairs, 1u, 1u);
           g.submit_wait();
           if (prof) { tMoeSc += ms(t0, now()); t0 = now(); }
         }

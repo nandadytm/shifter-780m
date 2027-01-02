@@ -25,7 +25,7 @@ const uint TILES_W = 8u / N_WAVES;
 const uint TILE_U32 = (BITS == 25u) ? 20u : ((BITS == 35u) ? 28u : (8u * BITS));
 
 // Used only for BITS == 5 (4 tiles/group = 160 words/wave -> 2560 B LDS)
-shared uint s_tile[16][192]; // 4 tiles x 48 words (BITS=6) = 192 words/wave -> 3072 B LDS
+shared uint s_tile[16][256]; // 4 tiles x 48 words (BITS=6) = 192 words/wave -> 3072 B LDS
 shared float s_red[16][128];
 shared int s_redI[16][2][128];
 
@@ -171,12 +171,26 @@ void main() {
     uint64_t rowTileBase = tBase + uint64_t((kt * NT + nbWave) * TILE_U32) * 4u;
 
     if (BITS == 4u) {
-      U32 T = U32(rowTileBase);
-      uint tb[TILES_W];
-      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tb[ni] = T.v[ni * 32u + lane];
+      V4 TV = V4(rowTileBase);
+      uint totV4 = TILES_W * 8u;
+      uvec4 q0 = TV.v[lane];
+      s_tile[sg][lane * 4u + 0u] = q0.x;
+      s_tile[sg][lane * 4u + 1u] = q0.y;
+      s_tile[sg][lane * 4u + 2u] = q0.z;
+      s_tile[sg][lane * 4u + 3u] = q0.w;
+      if (lane + 32u < totV4) {
+        uvec4 q1 = TV.v[lane + 32u];
+        uint d1 = (lane + 32u) * 4u;
+        s_tile[sg][d1 + 0u] = q1.x;
+        s_tile[sg][d1 + 1u] = q1.y;
+        s_tile[sg][d1 + 2u] = q1.z;
+        s_tile[sg][d1 + 3u] = q1.w;
+      }
+      subgroupMemoryBarrierShared();
       [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-        uint b = tb[ni];
-        uint a = subgroupShuffle(b, shuf4);
+        uint baseW = ni * 32u;
+        uint b = s_tile[sg][baseW + lane];
+        uint a = s_tile[sg][baseW + shuf4];
         uint s = (b >> 20u) | (a << 12u);
         acc_tile_dp4a(
           (s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, b >> 16u,
@@ -184,12 +198,26 @@ void main() {
           s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
       }
     } else if (BITS == 3u) {
-      U32 T = U32(rowTileBase);
-      uint tw[TILES_W];
-      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = T.v[ni * 24u + clampL24];
+      V4 TV = V4(rowTileBase);
+      uint totV4 = TILES_W * 6u;
+      uvec4 q0 = TV.v[lane];
+      s_tile[sg][lane * 4u + 0u] = q0.x;
+      s_tile[sg][lane * 4u + 1u] = q0.y;
+      s_tile[sg][lane * 4u + 2u] = q0.z;
+      s_tile[sg][lane * 4u + 3u] = q0.w;
+      if (lane + 32u < totV4) {
+        uvec4 q1 = TV.v[lane + 32u];
+        uint d1 = (lane + 32u) * 4u;
+        s_tile[sg][d1 + 0u] = q1.x;
+        s_tile[sg][d1 + 1u] = q1.y;
+        s_tile[sg][d1 + 2u] = q1.z;
+        s_tile[sg][d1 + 3u] = q1.w;
+      }
+      subgroupMemoryBarrierShared();
       [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-        uint a = subgroupShuffle(tw[ni], k3_i0);
-        uint b = subgroupShuffle(tw[ni], k3_i2);
+        uint baseW = ni * 24u;
+        uint a = s_tile[sg][baseW + k3_i0];
+        uint b = s_tile[sg][baseW + k3_i2];
         uint64_t m64 = (uint64_t(a) << 32ul) | uint64_t(b);
         uint t7 = uint(m64 >> k3_s2);
         uint t3 = uint(m64 >> (k3_s2 + 12u));
@@ -199,16 +227,29 @@ void main() {
           s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
       }
     } else if (BITS == 25u || BITS == 35u) {
-      U32 T = U32(rowTileBase);
-      uint tw[TILES_W];
-      uint clampH = min(lane, TILE_U32 - 1u);
-      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = T.v[ni * TILE_U32 + clampH];
+      uint totV4 = (TILES_W * TILE_U32) >> 2u;
+      V4 TV = V4(rowTileBase);
+      uvec4 q0 = TV.v[lane];
+      s_tile[sg][lane * 4u + 0u] = q0.x;
+      s_tile[sg][lane * 4u + 1u] = q0.y;
+      s_tile[sg][lane * 4u + 2u] = q0.z;
+      s_tile[sg][lane * 4u + 3u] = q0.w;
+      if (lane + 32u < totV4) {
+        uvec4 q1 = TV.v[lane + 32u];
+        uint d1 = (lane + 32u) * 4u;
+        s_tile[sg][d1 + 0u] = q1.x;
+        s_tile[sg][d1 + 1u] = q1.y;
+        s_tile[sg][d1 + 2u] = q1.z;
+        s_tile[sg][d1 + 3u] = q1.w;
+      }
+      subgroupMemoryBarrierShared();
       [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-        uint a7 = subgroupShuffle(tw[ni], kh_lo7);
-        uint b7 = subgroupShuffle(tw[ni], kh_hi7);
+        uint baseW = ni * TILE_U32;
+        uint a7 = s_tile[sg][baseW + kh_lo7];
+        uint b7 = s_tile[sg][baseW + kh_hi7];
         uint t7 = uint(((uint64_t(a7) << 32ul) | uint64_t(b7)) >> kh_s7);
-        uint a3 = subgroupShuffle(tw[ni], kh_lo3);
-        uint b3 = subgroupShuffle(tw[ni], kh_hi3);
+        uint a3 = s_tile[sg][baseW + kh_lo3];
+        uint b3 = s_tile[sg][baseW + kh_hi3];
         uint t3 = uint(((uint64_t(a3) << 32ul) | uint64_t(b3)) >> kh_s3);
         if (BITS == 25u) {
           acc_tile_dp4a(
@@ -223,13 +264,19 @@ void main() {
         }
       }
     } else if (BITS == 2u) {
-      U32 T = U32(rowTileBase);
-      uint tw[TILES_W];
-      uint l16 = lane & 15u;
-      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = T.v[ni * 16u + l16];
+      V4 TV = V4(rowTileBase);
+      if (lane < (TILES_W * 4u)) {
+        uvec4 q0 = TV.v[lane];
+        s_tile[sg][lane * 4u + 0u] = q0.x;
+        s_tile[sg][lane * 4u + 1u] = q0.y;
+        s_tile[sg][lane * 4u + 2u] = q0.z;
+        s_tile[sg][lane * 4u + 3u] = q0.w;
+      }
+      subgroupMemoryBarrierShared();
       [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-        uint u0 = subgroupShuffle(tw[ni], k2_i0);
-        uint u1 = subgroupShuffle(tw[ni], k2_i1);
+        uint baseW = ni * 16u;
+        uint u0 = s_tile[sg][baseW + k2_i0];
+        uint u1 = s_tile[sg][baseW + k2_i1];
         uint lo = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> k2_sh);
         acc_tile_dp4a(
           (lo >> 14u) & 0xFFFFu, (lo >> 12u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 8u) & 0xFFFFu,
