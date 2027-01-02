@@ -161,6 +161,7 @@ public:
     uint32_t pos0 = 0;
     std::vector<uint32_t> tokens;
     bool wantLogits = false;
+    bool argmaxOnly = false;
   };
   struct MultiSlotSeg {
     uint32_t slot = 0;
@@ -181,7 +182,8 @@ public:
   void multi_slot_trim(uint32_t slot, uint32_t newPos);
   void multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
   void multi_slot_step(const std::vector<MultiSlotReq> &reqs,
-                       std::vector<std::vector<float>> &outLogits);
+                       std::vector<std::vector<float>> &outLogits,
+                       std::vector<uint32_t> *outArgmax = nullptr);
   std::vector<uint32_t> multi_slot_draft(uint32_t slot, uint32_t anchorTok,
                                          uint32_t K, bool *outMtpHasFirst = nullptr);
   void multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,
@@ -380,7 +382,8 @@ private:
   void nemochonk_multi_slot_trim(uint32_t slot, uint32_t newPos);
   void nemochonk_multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids);
   void nemochonk_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
-                                 std::vector<std::vector<float>> &outLogits);
+                                 std::vector<std::vector<float>> &outLogits,
+                                 std::vector<uint32_t> *outArgmax = nullptr);
   std::vector<uint32_t> nemochonk_multi_slot_draft(uint32_t slot, uint32_t anchorTok,
                                                    uint32_t K, bool *outMtpHasFirst);
   void nemochonk_multi_slot_verify_forward(const std::vector<MultiSlotReq> &reqs,

@@ -295,12 +295,20 @@ int serve_stdio(Model &m) {
         json res = json::array();
         if (totalTok == specs.size()) {
           // No drafts on any slot: keep the batched single-token decode fast path.
+          for (size_t si = 0; si < specs.size(); ++si) {
+            const auto &ss = slotSamps[specs[si].slot];
+            if (ss.sp.temperature <= 0.0f && ss.sp.presence == 0.0f && ss.sp.repetition == 1.0f)
+              vreqs[si].argmaxOnly = true;
+          }
           std::vector<std::vector<float>> outLg;
-          m.multi_slot_step(vreqs, outLg);
+          std::vector<uint32_t> outArg;
+          m.multi_slot_step(vreqs, outLg, &outArg);
           for (size_t si = 0; si < specs.size(); ++si) {
             const auto &sc = specs[si];
             auto &ss = slotSamps[sc.slot];
-            uint32_t tok = sample(outLg[si], ss.sp, ss.rng, ss.seen, nullptr);
+            uint32_t tok = (si < outArg.size() && outArg[si] != UINT32_MAX)
+                               ? outArg[si]
+                               : sample(outLg[si], ss.sp, ss.rng, ss.seen, nullptr);
             ss.seen.insert(tok);
             if (lookupOn && sc.slot < slotHists.size()) slotHists[sc.slot].append(sc.batch[0]);
             res.push_back({{"slot", sc.slot}, {"toks", json::array({tok})},

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 
@@ -34,7 +35,7 @@ struct HeadScreenSelectPush {
 };
 
 struct HeadScreenStage2Push {
-  uint64_t trellis, a_rec, svh, out_, survBlocks, survCount;
+  uint64_t trellis, a_rec, svh, out_, survBlocks, survCount, blkBest;
   uint32_t K, N, aStrideB, outStride, maxBlocks, pad_;
 };
 
@@ -47,7 +48,7 @@ struct Exl3HeadProxy {
   float delta = 6.0f;
 
   vk::Buffer wq, sc;
-  vk::Buffer tileMax, survBlocks, survCount;
+  vk::Buffer tileMax, survBlocks, survCount, blkBest;
   vk::Pipeline pBuild, pStage1T1, pStage1T4, pSelect, pStage2;
 
   void free_all(vk::Gpu &g) {
@@ -56,6 +57,7 @@ struct Exl3HeadProxy {
     g.free(tileMax);
     g.free(survBlocks);
     g.free(survCount);
+    g.free(blkBest);
     ready = false;
   }
 
@@ -96,7 +98,8 @@ struct Exl3HeadProxy {
     sc = g.alloc(scBytes, "head_proxy_sc");
     tileMax = g.alloc(uint64_t(MAX_BATCH_T) * nTiles * 4ull, "head_proxy_tmax");
     survBlocks = g.alloc(uint64_t(MAX_BATCH_T) * maxBlocks * 4ull, "head_proxy_sblk");
-    survCount = g.alloc(uint64_t(MAX_BATCH_T) * 4ull, "head_proxy_scnt");
+    survCount = g.alloc_host(uint64_t(MAX_BATCH_T) * 4ull, "head_proxy_scnt");
+    blkBest = g.alloc_host(uint64_t(MAX_BATCH_T) * maxBlocks * 8ull, "head_proxy_bbest");
 
     // Chunked streaming GPU build: 256 blocks (32,768 rows) per submit_wait (< 5 ms/chunk, 0 temp GTT)
     auto t0 = std::chrono::steady_clock::now();
@@ -132,10 +135,29 @@ struct Exl3HeadProxy {
     g.barrier();
 
     HeadScreenStage2Push s2{trellisAddr, aRecAddr, svhAddr, outLogitsAddr,
-                            survBlocks.address, survCount.address,
+                            survBlocks.address, survCount.address, blkBest.address,
                             K, N, aStrideB, outStride, maxBlocks, 0u};
     g.dispatch(pStage2, s2, maxBlocks, T, 1u);
     g.barrier();
+  }
+
+  // Host-side O(nSurv <= 128) exact argmax from mapped blkBest (< 0.5 us, zero 1 MiB D2H copy!)
+  uint32_t read_argmax(uint32_t slot, uint32_t vocab) const {
+    const uint32_t nSurv = std::min(static_cast<const uint32_t *>(survCount.map)[slot], maxBlocks);
+    const uint32_t *bb = static_cast<const uint32_t *>(blkBest.map) + size_t(slot) * maxBlocks * 2u;
+    float bestV = -1e30f;
+    uint32_t bestT = 0u;
+    for (uint32_t i = 0u; i < nSurv; ++i) {
+      float v;
+      uint32_t fbits = bb[i * 2u + 0u];
+      uint32_t tok  = bb[i * 2u + 1u];
+      std::memcpy(&v, &fbits, 4);
+      if (tok < vocab && (v > bestV || (v == bestV && tok < bestT))) {
+        bestV = v;
+        bestT = tok;
+      }
+    }
+    return bestT;
   }
 };
 

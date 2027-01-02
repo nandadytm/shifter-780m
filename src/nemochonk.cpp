@@ -1440,7 +1440,9 @@ void run_nc_batch_slots(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st,
                         const std::vector<uint32_t> &tokens,
                         const std::vector<NcSlotTok> &tokInfo,
                         const std::vector<uint32_t> &logitRow,
-                        std::vector<std::vector<float>> *outLogits) {
+                        std::vector<std::vector<float>> *outLogits,
+                        const std::vector<uint8_t> *argmaxOnly = nullptr,
+                        std::vector<uint32_t> *outArgmax = nullptr) {
   const auto &c = ck.config();
   const uint32_t T = uint32_t(tokens.size());
   const uint32_t H = c.hidden, S = c.wideStreams;
@@ -1835,11 +1837,19 @@ void run_nc_batch_slots(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st,
   }
   g.submit_wait();
 
+  if (outArgmax) outArgmax->assign(logitRow.size(), UINT32_MAX);
   if (anyLg) {
     outLogits->resize(logitRow.size());
+    const bool canFast = st.lmHeadProxy.ready && !st.lmHead.isSq4 &&
+                         T >= 1u && T <= sq::Exl3HeadProxy::MAX_BATCH_T;
     for (size_t i = 0; i < logitRow.size(); ++i) {
       uint32_t row = logitRow[i];
       if (row == UINT32_MAX) { (*outLogits)[i].clear(); continue; }
+      if (canFast && outArgmax && argmaxOnly && i < argmaxOnly->size() && (*argmaxOnly)[i]) {
+        (*outArgmax)[i] = st.lmHeadProxy.read_argmax(row, c.vocab);
+        (*outLogits)[i].clear();
+        continue;
+      }
       (*outLogits)[i].resize(c.vocab);
       g.download(st.bLogits, uint64_t(row) * c.vocab * 4ull, (*outLogits)[i].data(), uint64_t(c.vocab) * 4ull);
     }
@@ -3331,7 +3341,7 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
 
 
   std::vector<float> logits;
-  if (stopAfter != -2) {
+  if (stopAfter != -2 && stopAfter != -3) {
     logits.resize(c.vocab);
     gpu_.download(st.logits, 0, logits.data(), uint64_t(c.vocab) * 4ull);
     lastLogits_ = logits;
@@ -3681,7 +3691,8 @@ void Model::nemochonk_multi_slot_prefill(uint32_t slot, const std::vector<uint32
 }
 
 void Model::nemochonk_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
-                                      std::vector<std::vector<float>> &outLogits) {
+                                      std::vector<std::vector<float>> &outLogits,
+                                      std::vector<uint32_t> *outArgmax) {
   if (opt_.numSlots <= 1) throw sq::Error("multi_slot_step requires --num-slots >= 2");
   if (reqs.empty() || reqs.size() > MaxMultiSlots)
     throw sq::Error("multi_slot_step: bad req count");
@@ -3706,10 +3717,14 @@ void Model::nemochonk_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
   // Single request, single token: keep the untouched single-slot fast path.
   if (reqs.size() == 1 && reqs[0].tokens.size() == 1) {
     const auto &r = reqs[0];
+    const bool fastArg = (outArgmax != nullptr) && r.wantLogits && r.argmaxOnly &&
+                         st.lmHeadProxy.ready && !st.lmHead.isSq4;
+    if (outArgmax) outArgmax->assign(1, UINT32_MAX);
     std::vector<float> lg;
     {
       NcSlotSwap sw(pos_, lastLogits_, st, r.slot);
-      lg = nemochonk_step(r.tokens[0], r.wantLogits ? -1 : -2);
+      lg = nemochonk_step(r.tokens[0], fastArg ? -3 : (r.wantLogits ? -1 : -2));
+      if (fastArg) (*outArgmax)[0] = st.lmHeadProxy.read_argmax(0u, ck_.config().vocab);
     }
     nemochonk_update_pages();
     if (r.wantLogits) outLogits[0] = std::move(lg);
@@ -3753,8 +3768,10 @@ void Model::nemochonk_multi_slot_step(const std::vector<MultiSlotReq> &reqs,
     }
     if (r.wantLogits) { logitRow[i] = uint32_t(tokens.size()) - 1u; anyWant = true; }
   }
+  std::vector<uint8_t> argOnly(reqs.size(), 0u);
+  for (size_t i = 0; i < reqs.size(); ++i) argOnly[i] = reqs[i].argmaxOnly ? 1u : 0u;
   std::vector<std::vector<float>> outs;
-  run_nc_batch_slots(gpu_, ck_, st, tokens, tokInfo, logitRow, anyWant ? &outs : nullptr);
+  run_nc_batch_slots(gpu_, ck_, st, tokens, tokInfo, logitRow, anyWant ? &outs : nullptr, &argOnly, outArgmax);
   for (size_t i = 0; i < reqs.size(); ++i) {
     const auto &r = reqs[i];
     const uint32_t newPos = r.pos0 + uint32_t(r.tokens.size());

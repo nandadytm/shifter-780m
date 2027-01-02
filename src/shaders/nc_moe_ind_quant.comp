@@ -26,10 +26,8 @@ vec4 load_row(uint64_t xBase, uint64_t suhAddr, uint qidx) {
   if (CLAMP_RELU2 != 0u) {
     float c = p.clampScale;
     float invC = 1.0 / c;
-    v.x = (v.x > 0.0) ? pow(c * tanh(clamp(v.x * invC, -18.0, 18.0)), 2.0) : 0.0;
-    v.y = (v.y > 0.0) ? pow(c * tanh(clamp(v.y * invC, -18.0, 18.0)), 2.0) : 0.0;
-    v.z = (v.z > 0.0) ? pow(c * tanh(clamp(v.z * invC, -18.0, 18.0)), 2.0) : 0.0;
-    v.w = (v.w > 0.0) ? pow(c * tanh(clamp(v.w * invC, -18.0, 18.0)), 2.0) : 0.0;
+    vec4 t = c * tanh(clamp(max(v, vec4(0.0)) * invC, vec4(0.0), vec4(18.0)));
+    v = t * t;
   }
   if (suhAddr != uint64_t(0)) {
     uvec2 sp = V2U(suhAddr).v[qidx];

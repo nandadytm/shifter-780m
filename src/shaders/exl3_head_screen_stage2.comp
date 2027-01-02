@@ -11,7 +11,7 @@ layout(constant_id = 0) const uint BITS = 6;     // 4, 5, or 6
 layout(constant_id = 1) const uint RESIDUAL = 1; // 1 = 2-pass residual activation record
 
 layout(push_constant, scalar) uniform P {
-  uint64_t trellis, a_rec, svh, out_, survBlocks, survCount;
+  uint64_t trellis, a_rec, svh, out_, survBlocks, survCount, blkBest;
   uint K, N, aStrideB, outStride, maxBlocks, pad_;
 } p;
 
@@ -204,7 +204,24 @@ void main() {
     had128_wave(v, lane);
     uvec2 svp = V2U(p.svh + uint64_t(nb0 * 16u) * 2ul).v[lane];
     v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
-    uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(nb0 * 16u)) * 4ul;
-    F4(outPtr).v[lane] = v;
+    if (p.out_ != 0ul) {
+      uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(nb0 * 16u)) * 4ul;
+      F4(outPtr).v[lane] = v;
+    }
+    if (p.blkBest != 0ul) {
+      uint tokBase = nb0 * 16u + base4;
+      float bv = v.x; uint bt = tokBase + 0u;
+      if (v.y > bv) { bv = v.y; bt = tokBase + 1u; }
+      if (v.z > bv) { bv = v.z; bt = tokBase + 2u; }
+      if (v.w > bv) { bv = v.w; bt = tokBase + 3u; }
+      float wmax = subgroupMax(bv);
+      uint winLane = subgroupMin((bv == wmax) ? lane : 32u);
+      uint winTok = subgroupBroadcast(bt, winLane);
+      if (lane == 0u) {
+        uint64_t bPtr = p.blkBest + (uint64_t(slot) * uint64_t(p.maxBlocks) + uint64_t(gl_WorkGroupID.x)) * 8ul;
+        U32(bPtr).v[0] = floatBitsToUint(wmax);
+        U32(bPtr).v[1] = winTok;
+      }
+    }
   }
 }

@@ -2005,8 +2005,9 @@ void Model::multi_slot_prefill(uint32_t slot, const std::vector<uint32_t> &ids) 
 }
 
 void Model::multi_slot_step(const std::vector<MultiSlotReq> &reqs,
-                            std::vector<std::vector<float>> &outLogits) {
-  if (isNemochonk_) { nemochonk_multi_slot_step(reqs, outLogits); return; }
+                            std::vector<std::vector<float>> &outLogits,
+                            std::vector<uint32_t> *outArgmax) {
+  if (isNemochonk_) { nemochonk_multi_slot_step(reqs, outLogits, outArgmax); return; }
   if (!isQwen4_ || opt_.numSlots <= 1) throw sq::Error("multi_slot_step requires Qwen4 --slots >= 2");
   qwen4_multi_slot_step(reqs, outLogits);
 }
