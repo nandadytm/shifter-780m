@@ -2443,8 +2443,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pGemvB4Head[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u, 1u});
   }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    st.pGemvB2[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, resBody});
-    st.pGemvB2Head[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 1u});
+    st.pGemvB2[b] = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 2u, 0u, resBody, 1u, 2u});
+    st.pGemvB2Head[b] = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 2u, 0u, 1u, 1u, 2u});
   }
   st.pQuantPf0 = mk("glimmer_exl3_quant", sizeof(NcQuantPush), {0u, 0u, 0u});
   st.pQuantPfRelu2 = mk("nc_exl3_quant_relu2", sizeof(QuantRelu2Push), {0u});

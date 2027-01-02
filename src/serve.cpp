@@ -147,12 +147,15 @@ int serve_stdio(Model &m) {
   };
   std::vector<SlotSamp> slotSamps(std::max<uint32_t>(1u, m.num_slots()));
   for (uint32_t si = 0; si < slotSamps.size(); ++si) slotSamps[si].rng.seed(0x5eed + si * 1009u);
+  // Per-slot prompt-lookup histories mirror each slot's KV positions (slot_feed/step/spec).
+  std::vector<PromptLookup> slotHists(std::max<uint32_t>(1u, m.num_slots()), hist);
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"num_slots", m.num_slots()}, {"kv_pages_total", m.kv_pages_total()},
          {"kv_pages_free", m.kv_pages_free()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"multi_slot", m.num_slots() > 1}}}});
+         {"prompt_lookup", lookupOn},
+         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"multi_slot", m.num_slots() > 1}, {"prompt_lookup", lookupOn}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -164,8 +167,8 @@ int serve_stdio(Model &m) {
                {"num_slots", m.num_slots()}, {"kv_pages_total", m.kv_pages_total()},
                {"kv_pages_free", m.kv_pages_free()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()},
-               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"multi_slot", m.num_slots() > 1}}}});
+               {"vision", m.vision_enabled()}, {"prompt_lookup", lookupOn},
+               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"multi_slot", m.num_slots() > 1}, {"prompt_lookup", lookupOn}}}});
       } else if (op == "slot_status") {
         json arr = json::array();
         for (uint32_t si = 0; si < m.num_slots(); ++si)
@@ -176,12 +179,14 @@ int serve_stdio(Model &m) {
         uint32_t sl = r.value("slot", 0u);
         m.multi_slot_reset(sl);
         if (sl < slotSamps.size()) slotSamps[sl].seen.clear();
+        if (sl < slotHists.size()) slotHists[sl].clear();
         reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
                {"pages_total", m.kv_pages_total()}, {"pages_free", m.kv_pages_free()}});
       } else if (op == "slot_trim") {
         uint32_t sl = r.value("slot", 0u);
         uint32_t np = r.value("pos", 0u);
         m.multi_slot_trim(sl, np);
+        if (lookupOn && sl < slotHists.size()) slotHists[sl].resize(np);
         reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
                {"pages_total", m.kv_pages_total()}, {"pages_free", m.kv_pages_free()}});
       } else if (op == "slot_begin") {
@@ -204,6 +209,7 @@ int serve_stdio(Model &m) {
         auto ids = r["ids"].get<std::vector<uint32_t>>();
         auto t0 = std::chrono::steady_clock::now();
         m.multi_slot_prefill(sl, ids);
+        if (lookupOn && sl < slotHists.size()) slotHists[sl].append(ids);
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         reply({{"ok", true}, {"slot", sl}, {"pos", m.slot_pos(sl)},
                {"pages", m.slot_pages_used(sl)}, {"pages_free", m.kv_pages_free()},
@@ -234,6 +240,8 @@ int serve_stdio(Model &m) {
             ss.seen.insert(tok);
             item["tok"] = tok;
           }
+          if (lookupOn && sl < slotHists.size())
+            for (uint32_t t : reqs[i].tokens) slotHists[sl].append(t);
           res.push_back(std::move(item));
         }
         reply({{"ok", true}, {"results", res}, {"ms", ms},
@@ -247,6 +255,7 @@ int serve_stdio(Model &m) {
           uint32_t anchor = 0;
           uint32_t maxDraft = 0;
           bool mtpHasFirst = false;
+          bool lookedUp = false;
           std::vector<uint32_t> batch;
           uint32_t tokOff = 0;
         };
@@ -254,15 +263,23 @@ int serve_stdio(Model &m) {
         specs.reserve(jreqs.size());
         uint32_t totalTok = 0;
         const uint32_t budgetPerSlot = std::max<uint32_t>(1u, Model::MaxVerify / std::max<size_t>(1u, jreqs.size()));
+        const uint32_t kCap = (budgetPerSlot > 1u) ? (budgetPerSlot - 1u) : 0u;
         for (const auto &jr : jreqs) {
           SpecSlot sc;
           sc.slot = jr.value("slot", 0u);
           sc.anchor = jr.at("tok").get<uint32_t>();
           uint32_t reqK = jr.value("max", m.spec_k());
-          uint32_t kCap = (budgetPerSlot > 1u) ? (budgetPerSlot - 1u) : 0u;
           sc.maxDraft = std::min(reqK, std::min(m.spec_k(), kCap));
           sc.batch.push_back(sc.anchor);
-          if (m.mtp_enabled() && sc.maxDraft > 0 && m.slot_pos(sc.slot) > 0) {
+          const uint32_t pos = m.slot_pos(sc.slot);
+          if (lookupOn && sc.slot < slotHists.size() && pos > 0 && kCap > 0 &&
+              slotHists[sc.slot].size() == pos) {
+            uint32_t lookK = std::min<uint32_t>(kCap, std::max<uint32_t>(1u, reqK));
+            auto props = slotHists[sc.slot].propose(sc.anchor, lookK);
+            for (uint32_t dt : props) sc.batch.push_back(dt);
+            sc.lookedUp = sc.batch.size() > 1u;
+          }
+          if (!sc.lookedUp && m.mtp_enabled() && sc.maxDraft > 0 && pos > 0) {
             auto d = m.multi_slot_draft(sc.slot, sc.anchor, sc.maxDraft, &sc.mtpHasFirst);
             for (uint32_t dt : d) sc.batch.push_back(dt);
           }
@@ -276,7 +293,21 @@ int serve_stdio(Model &m) {
           vreqs.push_back({sc.slot, m.slot_pos(sc.slot), sc.batch, true});
         }
         json res = json::array();
-        if (totalTok == 1) {
+        if (totalTok == specs.size()) {
+          // No drafts on any slot: keep the batched single-token decode fast path.
+          std::vector<std::vector<float>> outLg;
+          m.multi_slot_step(vreqs, outLg);
+          for (size_t si = 0; si < specs.size(); ++si) {
+            const auto &sc = specs[si];
+            auto &ss = slotSamps[sc.slot];
+            uint32_t tok = sample(outLg[si], ss.sp, ss.rng, ss.seen, nullptr);
+            ss.seen.insert(tok);
+            if (lookupOn && sc.slot < slotHists.size()) slotHists[sc.slot].append(sc.batch[0]);
+            res.push_back({{"slot", sc.slot}, {"toks", json::array({tok})},
+                           {"pos", m.slot_pos(sc.slot)}, {"drafted", 0}, {"accepted", 0},
+                           {"lookup", 0}});
+          }
+        } else if (totalTok == 1) {
           // Single slot with no drafts (e.g. pos == 0)
           std::vector<std::vector<float>> outLg;
           m.multi_slot_step(vreqs, outLg);
@@ -284,6 +315,7 @@ int serve_stdio(Model &m) {
           auto &ss = slotSamps[sc.slot];
           uint32_t tok = sample(outLg[0], ss.sp, ss.rng, ss.seen, nullptr);
           ss.seen.insert(tok);
+          if (lookupOn && sc.slot < slotHists.size()) slotHists[sc.slot].append(sc.batch[0]);
           res.push_back({{"slot", sc.slot}, {"toks", json::array({tok})},
                          {"pos", m.slot_pos(sc.slot)}, {"drafted", 0}, {"accepted", 0}});
         } else {
@@ -341,9 +373,14 @@ int serve_stdio(Model &m) {
               }
             }
             m.multi_slot_verify_commit(sc.slot, sc.tokOff, sc.batch, keep, sc.mtpHasFirst);
+            if (lookupOn && sc.slot < slotHists.size()) {
+              for (uint32_t k = 0; k < keep; ++k) slotHists[sc.slot].append(sc.batch[k]);
+              if (sc.lookedUp) slotHists[sc.slot].feedback(accepted);
+            }
             res.push_back({{"slot", sc.slot}, {"toks", emitted},
                            {"pos", m.slot_pos(sc.slot)},
-                           {"drafted", drafted}, {"accepted", accepted}});
+                           {"drafted", drafted}, {"accepted", accepted},
+                           {"lookup", sc.lookedUp ? 1 : 0}});
           }
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -915,9 +952,11 @@ int serve_stdio(Model &m) {
           }
         }
         gst = stAfter[keep - 1];   // the committed tokens: tok0 and the accepted drafts
-        if (lookupOn)
+        if (lookupOn) {
           for (uint32_t i = 0; i < keep; ++i)
             hist.append(batch[i]);
+          if (lookedUp) hist.feedback(accepted);
+        }
         reply({{"toks", outToks}, {"consumed", outConsumed},
                {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted},
                {"lookup", lookedUp ? 1 : 0}});

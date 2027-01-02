@@ -280,15 +280,20 @@ class MultiSlotScheduler:
             if not active_decode:
                 continue
 
-            use_spec = int(getattr(self.engine, "spec_k", 0) or 0) > 0
+            spec_k = int(getattr(self.engine, "spec_k", 0) or 0)
+            caps = getattr(self.engine, "caps", {}) or {}
+            use_lookup = bool(caps.get("prompt_lookup"))
+            use_spec = spec_k > 0 or use_lookup
             reqs = []
             for s in active_decode:
                 j = self._slots[s]
                 if j.t_decode_start is None:
                     j.t_decode_start = time.monotonic()
                 if use_spec:
-                    rem = (j.max_tokens - j.generated) if j.max_tokens > 0 else int(self.engine.spec_k) + 1
-                    k_req = max(0, min(int(self.engine.spec_k), rem - 1))
+                    # Lookup drafting uses "max" as its draft cap even when spec_k == 0 (MTP off).
+                    base_k = max(spec_k, 4) if use_lookup else spec_k
+                    rem = (j.max_tokens - j.generated) if j.max_tokens > 0 else base_k + 1
+                    k_req = max(0, min(base_k, rem - 1))
                     reqs.append({"slot": s, "tok": j.pending_tok, "max": k_req})
                 else:
                     reqs.append({"slot": s, "tokens": [j.pending_tok], "want_logits": True})
