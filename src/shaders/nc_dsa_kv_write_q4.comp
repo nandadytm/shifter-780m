@@ -2,11 +2,14 @@
 // NemoChonk Q4_0 DSA KV writer matching common.glsl kvq4_decode layout:
 //   For headDim D (multiple of 32): rowBytes = D / 2 + (D / 32) * 2  (144 B for D=256, 72 B for D=128).
 //   Codes are symmetric signed 4-bit [-7..7], low nibble first; scales are FP16 block amax.
-//   Also writes indexer K row as FP16 (2 * idxD bytes).
+//   Indexer K row:
+//     IDX_Q8 == 0: FP16 (2 * idxD bytes = 256 B for idxD=128).
+//     IDX_Q8 != 0: Q8_0 (idxD int8 codes + (idxD/32) FP16 block amax = 136 B for idxD=128).
 // Grid: (1, 1, 1), local_size_x = 64.
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint IDX_Q8 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t kIn, vIn, idxKIn, kCache, vCache, idxKCache;
@@ -32,6 +35,27 @@ void quant_block_q4(uint64_t srcRow, uint64_t dstRow, uint blk, uint headDim) {
   }
 }
 
+void quant_block_q8(uint64_t srcRow, uint64_t dstRow, uint blk, uint dim) {
+  uint base = blk * 32u;
+  float amax = 0.0;
+  for (uint i = 0u; i < 32u; ++i) {
+    amax = max(amax, abs(F32(srcRow).v[base + i]));
+  }
+  float16_t hScale = float16_t(amax);
+  float s = float(hScale);
+  float invS = (s > 0.0) ? (127.0 / s) : 0.0;
+  F16(dstRow + uint64_t(dim)).v[blk] = hScale;
+  for (uint i = 0u; i < 8u; ++i) {
+    int c0 = int(clamp(round(F32(srcRow).v[base + i * 4u + 0u] * invS), -127.0, 127.0));
+    int c1 = int(clamp(round(F32(srcRow).v[base + i * 4u + 1u] * invS), -127.0, 127.0));
+    int c2 = int(clamp(round(F32(srcRow).v[base + i * 4u + 2u] * invS), -127.0, 127.0));
+    int c3 = int(clamp(round(F32(srcRow).v[base + i * 4u + 3u] * invS), -127.0, 127.0));
+    uint w = (uint(c0) & 0xFFu) | ((uint(c1) & 0xFFu) << 8u)
+           | ((uint(c2) & 0xFFu) << 16u) | ((uint(c3) & 0xFFu) << 24u);
+    U32(dstRow).v[blk * 8u + i] = w;
+  }
+}
+
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint nBlk = p.headDim >> 5u;
@@ -43,8 +67,16 @@ void main() {
     quant_block_q4(p.vIn, p.vCache + uint64_t(p.pos) * uint64_t(rowBytes), tid - 32u, p.headDim);
   }
 
-  uint64_t idxDst = p.idxKCache + uint64_t(p.pos) * uint64_t(p.idxDim) * 2ul;
-  for (uint d = tid; d < p.idxDim; d += 64u) {
-    F16(idxDst).v[d] = float16_t(F32(p.idxKIn).v[d]);
+  if (IDX_Q8 != 0u) {
+    uint nIdxBlk = p.idxDim >> 5u;
+    uint idxRowBytes = p.idxDim + nIdxBlk * 2u;
+    if (tid >= 16u && (tid - 16u) < nIdxBlk) {
+      quant_block_q8(p.idxKIn, p.idxKCache + uint64_t(p.pos) * uint64_t(idxRowBytes), tid - 16u, p.idxDim);
+    }
+  } else {
+    uint64_t idxDst = p.idxKCache + uint64_t(p.pos) * uint64_t(p.idxDim) * 2ul;
+    for (uint d = tid; d < p.idxDim; d += 64u) {
+      F16(idxDst).v[d] = float16_t(F32(p.idxKIn).v[d]);
+    }
   }
 }

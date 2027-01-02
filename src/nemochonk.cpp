@@ -3,6 +3,7 @@
 //          fused ClampedReLU2+EXL3 quantizer, GDP snapshot/rollback verify_forward/commit,
 //          and optional s125 MTP speculative draft head (mtp-s125-bf16-overlay.safetensors).
 #include "model.hpp"
+#include "head_proxy.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -295,7 +296,11 @@ struct NcSlotBufs {
 
 struct NcState {
   bool kvQ4 = true;
+  bool idxQ8 = false;
+  bool mqaDecode = false;
+  bool headProxy = false;
   bool bodyRes = true;
+  sq::Exl3HeadProxy lmHeadProxy;
   bool hasSnap = false;
   bool hasMidSnap = false;
   uint32_t snapPos = 0;
@@ -381,7 +386,7 @@ struct NcState {
   void free_exl(vk::Gpu &g, NcExl3Buf &e) { g.free(e.trellis); g.free(e.suh); g.free(e.svh); }
   void free_all(vk::Gpu &g) {
     if (!ready) return;
-    g.free(wrReadout); g.free(finalNorm); free_exl(g, lmHead);
+    g.free(wrReadout); g.free(finalNorm); free_exl(g, lmHead); lmHeadProxy.free_all(g);
     for (auto &L : layers) {
       g.free(L.attnWrRead); g.free(L.attnWrWrite); g.free(L.attnWrRet); g.free(L.attnNorm);
       g.free(L.ffnWrRead); g.free(L.ffnWrWrite); g.free(L.ffnWrRet); g.free(L.ffnNorm);
@@ -645,10 +650,23 @@ void rec_exl3_gemv_slot(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t ou
   g.dispatch(*pipe, gp, w.N / 128u, 1u, 1u);
 }
 
+inline void dispatch_dsa_attn(vk::Gpu &g, const NcState &st, const sq::Config &c,
+                              const DsaAttnPush &ap, uint32_t T) {
+  if (st.mqaDecode && st.kvQ4 && c.headDim == 256u && c.heads <= 16u)
+    g.dispatch(st.pDsaAttnMqa, ap, T, 1u, 1u);
+  else
+    g.dispatch(st.pDsaAttn, ap, T, c.heads, 1u);
+}
+
 void rec_exl3_gemv(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr, uint64_t outAddr,
                    uint32_t outColOff = 0u, bool isHead = false) {
   rec_exl3_quant_slot(g, st, w, inAddr, 0u, isHead);
   g.barrier();
+  if (isHead && st.lmHeadProxy.ready && !w.isSq4 && outColOff == 0u) {
+    st.lmHeadProxy.record(g, w.trellis.address, w.svh.address, st.aRec.address, outAddr,
+                          rec_stride_b(w.K, true), w.N, 1u);
+    return;
+  }
   rec_exl3_gemv_slot(g, st, w, outAddr, 0u, outColOff, isHead);
   g.barrier();
 }
@@ -780,6 +798,12 @@ void rec_batch_lin(vk::Gpu &g, NcState &st, const NcExl3Buf &w, uint64_t inAddr,
                    uint64_t outAddr, uint32_t outStride, uint32_t outColOff, uint32_t T, bool isHead = false) {
   rec_batch_quant(g, st, w, inAddr, T, isHead);
   g.barrier();
+  if (isHead && st.lmHeadProxy.ready && !w.isSq4 && outColOff == 0u &&
+      T >= 1u && T <= sq::Exl3HeadProxy::MAX_BATCH_T) {
+    st.lmHeadProxy.record(g, w.trellis.address, w.svh.address, st.bARec.address, outAddr,
+                          rec_stride_b(w.K, true), outStride, T);
+    return;
+  }
   rec_batch_gemv(g, st, w, outAddr, outStride, outColOff, T, isHead);
   g.barrier();
 }
@@ -1139,7 +1163,7 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
         DsaAttnPush ap{st.bDsaQ.address, lb.dsaKCache.address, lb.dsaVCache.address, st.dsaSel.address,
                        st.bDsaO.address, c.heads, c.headDim, pos, c.dsaTopK, 0u,
                        1.0f / std::sqrt(float(c.headDim)), 0u};
-        g.dispatch(st.pDsaAttn, ap, T, c.heads, 1u);
+        dispatch_dsa_attn(g, st, c, ap, T);
         g.barrier();
         rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
       } else if (shareD) {
@@ -1155,51 +1179,83 @@ void run_nc_batch(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uint32_t &p
         rec_batch_lin(g, st, lb.dsaVExl, st.bX.address, st.bDsaV.address, dsaKv, 0u, T);
       }
       if (!denseBatchDsa) {
+      // Batched MTP DSA across T tokens: eliminates T-1 serial barrier chains and reads dsaIdxKCache ONCE!
       for (uint32_t t = 0; t < T; ++t) {
-        const uint32_t tp = pos + t;
         const uint64_t xT = st.bX.address + uint64_t(t) * H * 4ull;
-        const uint64_t qT = st.bDsaQ.address + uint64_t(t) * dsaQ * 4ull;
-        const uint64_t kT = st.bDsaK.address + uint64_t(t) * dsaKv * 4ull;
-        const uint64_t vT = st.bDsaV.address + uint64_t(t) * dsaKv * 4ull;
-        const uint64_t oT = st.bDsaO.address + uint64_t(t) * dsaQ * 4ull;
-        rec_f16_mv(g, st, lb.dsaIdxWk, xT, st.dsaIdxK.address, H, c.dsaDim);
+        rec_f16_mv(g, st, lb.dsaIdxWk, xT, st.bDsaIdxK.address + uint64_t(t) * c.dsaDim * 4ull, H, c.dsaDim);
+        rec_f16_mv(g, st, lb.dsaIdxWp, xT, st.bDsaIdxW.address + uint64_t(t) * c.dsaHeads * 4ull, H, c.dsaHeads);
+      }
+      {
+        DsaLnPush qnp{st.bX.address, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, st.bDsaIdxX.address, H, c.dsaEps};
+        g.dispatch(st.pDsaLn, qnp, T, 1u, 1u);
+      }
+      g.barrier();
+      for (uint32_t t = 0; t < T; ++t) {
+        rec_f16_mv(g, st, lb.dsaIdxWq, st.bDsaIdxX.address + uint64_t(t) * H * 4ull,
+                   st.bDsaIdxQ.address + uint64_t(t) * c.dsaHeads * c.dsaDim * 4ull, H, c.dsaHeads * c.dsaDim);
+      }
+      if (st.kvQ4) {
+        DsaLnPush knp{st.bDsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                      st.bDsaIdxK.address, c.dsaDim, c.dsaEps};
+        g.dispatch(st.pDsaLn, knp, T, 1u, 1u);
         g.barrier();
-        if (st.kvQ4) {
-          DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address, st.dsaIdxK.address, c.dsaDim, c.dsaEps};
-          g.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
-          g.barrier();
-          DsaKvWrQ4Push kwp{kT, vT, st.dsaIdxK.address, lb.dsaKCache.address, lb.dsaVCache.address, lb.dsaIdxKCache.address,
-                            tp, c.headDim, c.dsaDim, 0u};
-          g.dispatch(st.pDsaKvWrQ4, kwp, 1u, 1u, 1u);
-          g.barrier();
-        } else {
+        DsaKvWrQ4Push kwp{st.bDsaK.address, st.bDsaV.address, st.bDsaIdxK.address,
+                          lb.dsaKCache.address, lb.dsaVCache.address, lb.dsaIdxKCache.address,
+                          pos, c.headDim, c.dsaDim, 0u};
+        g.dispatch(st.pDsaKvWrQ4B, kwp, T, 1u, 1u);
+        g.barrier();
+      } else {
+        for (uint32_t t = 0; t < T; ++t) {
+          const uint32_t tp = pos + t;
           g.copy(st.bDsaK, uint64_t(t) * dsaKv * 4ull, lb.dsaKCache, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
           g.copy(st.bDsaV, uint64_t(t) * dsaKv * 4ull, lb.dsaVCache, uint64_t(tp) * dsaKv * 4ull, uint64_t(dsaKv) * 4ull);
-          DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
-                        lb.dsaIdxKCache.address + uint64_t(tp) * c.dsaDim * 4ull, c.dsaDim, c.dsaEps};
-          g.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
-          g.barrier();
         }
-        const uint32_t kvLen = tp + 1u;
-        const uint32_t useSparse = (kvLen > c.dsaTopK) ? 1u : 0u;
-        if (useSparse) {
-          DsaLnPush qnp{xT, lb.dsaIdxQNormW.address, lb.dsaIdxQNormB.address, st.dsaIdxX.address, H, c.dsaEps};
-          g.dispatch(st.pDsaLn, qnp, 1u, 1u, 1u);
-          g.barrier();
-          rec_f16_mv(g, st, lb.dsaIdxWq, st.dsaIdxX.address, st.dsaIdxQ.address, H, c.dsaHeads * c.dsaDim);
-          rec_f16_mv(g, st, lb.dsaIdxWp, xT, st.dsaIdxW.address, H, c.dsaHeads);
-          g.barrier();
-          DsaScorePush sp{st.dsaIdxQ.address, lb.dsaIdxKCache.address, st.dsaIdxW.address, st.dsaScores.address,
-                          tp, kvLen, c.dsaHeads, c.dsaDim, kvLen, 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim))};
-          g.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
-          g.barrier();
-          DsaTopkPush tp2{st.dsaScores.address, st.dsaSel.address, tp, c.dsaTopK, kvLen, 0u};
-          g.dispatch(st.pDsaTopk, tp2, 1u, 1u, 1u);
-          g.barrier();
+        DsaLnPush knp{st.bDsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address,
+                      lb.dsaIdxKCache.address + uint64_t(pos) * c.dsaDim * 4ull, c.dsaDim, c.dsaEps};
+        g.dispatch(st.pDsaLn, knp, T, 1u, 1u);
+        g.barrier();
+      }
+      const uint32_t kvLen = pos + T;
+      const float wScale = 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim));
+      const float aScale = 1.0f / std::sqrt(float(c.headDim));
+      if (T >= 2u) {
+        DsaScoreBPush sp{st.bDsaIdxQ.address, lb.dsaIdxKCache.address, st.bDsaIdxW.address, st.bDsaScores.address,
+                         pos, T, kvLen, c.dsaHeads, c.dsaDim, kvLen, wScale, 0u};
+        g.dispatch(st.pDsaScoreB, sp, (kvLen + 3u) / 4u, (T + 7u) / 8u, 1u);
+      } else {
+        DsaScorePush sp{st.bDsaIdxQ.address, lb.dsaIdxKCache.address, st.bDsaIdxW.address, st.bDsaScores.address,
+                        pos, kvLen, c.dsaHeads, c.dsaDim, kvLen, wScale};
+        g.dispatch(st.pDsaScore, sp, (kvLen + 31u) / 32u, 1u, 1u);
+      }
+      g.barrier();
+      if (pos + 1u > c.dsaTopK) {
+        // All T tokens are in sparse regime
+        DsaTopkPush tkp{st.bDsaScores.address, st.bDsaSel.address, pos, c.dsaTopK, kvLen, 0u};
+        g.dispatch(st.pDsaTopk, tkp, T, 1u, 1u);
+        g.barrier();
+        DsaAttnPush ap{st.bDsaQ.address, lb.dsaKCache.address, lb.dsaVCache.address, st.bDsaSel.address,
+                       st.bDsaO.address, c.heads, c.headDim, pos, c.dsaTopK, 1u, aScale, 0u};
+        dispatch_dsa_attn(g, st, c, ap, T);
+        g.barrier();
+      } else {
+        // Rare boundary step crossing pos == c.dsaTopK
+        for (uint32_t t = 0; t < T; ++t) {
+          if (pos + t + 1u <= c.dsaTopK) continue;
+          DsaTopkPush tkp{st.bDsaScores.address + uint64_t(t) * kvLen * 4ull,
+                          st.bDsaSel.address + uint64_t(t) * c.dsaTopK * 4ull,
+                          pos + t, c.dsaTopK, kvLen, 0u};
+          g.dispatch(st.pDsaTopk, tkp, 1u, 1u, 1u);
         }
-        DsaAttnPush ap{qT, lb.dsaKCache.address, lb.dsaVCache.address, st.dsaSel.address,
-                       oT, c.heads, c.headDim, tp, c.dsaTopK, useSparse, 1.0f / std::sqrt(float(c.headDim)), 0u};
-        g.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+        g.barrier();
+        for (uint32_t t = 0; t < T; ++t) {
+          const uint32_t useSp = (pos + t + 1u > c.dsaTopK) ? 1u : 0u;
+          DsaAttnPush ap{st.bDsaQ.address + uint64_t(t) * dsaQ * 4ull,
+                         lb.dsaKCache.address, lb.dsaVCache.address,
+                         st.bDsaSel.address + uint64_t(t) * c.dsaTopK * 4ull,
+                         st.bDsaO.address + uint64_t(t) * dsaQ * 4ull,
+                         c.heads, c.headDim, pos + t, c.dsaTopK, useSp, aScale, 0u};
+          dispatch_dsa_attn(g, st, c, ap, 1u);
+        }
         g.barrier();
       }
       rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
@@ -1604,7 +1660,7 @@ void run_nc_batch_slots(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st,
           const uint64_t scT = st.bDsaScores.address + uint64_t(t) * st.slotCap * 4ull;
           DsaScorePush sp{iqT, idxC.address, iwT, scT,
                           tp, kvLen, c.dsaHeads, c.dsaDim, kvLen, 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim))};
-          g.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
+          g.dispatch(st.pDsaScore, sp, (kvLen + 31u) / 32u, 1u, 1u);
         }
         g.barrier();
         for (uint32_t t = 0; t < T; ++t) {
@@ -1629,7 +1685,7 @@ void run_nc_batch_slots(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st,
         DsaAttnPush ap{qT, kC.address, vC.address, selT,
                        oT, c.heads, c.headDim, tp, c.dsaTopK, sparse[t] ? 1u : 0u,
                        1.0f / std::sqrt(float(c.headDim)), 0u};
-        g.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+        dispatch_dsa_attn(g, st, c, ap, 1u);
       }
       g.barrier();
       rec_batch_lin(g, st, lb.dsaOExl, st.bDsaO.address, st.bU.address, H, 0u, T);
@@ -2375,9 +2431,13 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   auto stPtr = std::make_unique<NcState>();
   NcState &st = *stPtr;
   st.kvQ4 = env_flag("ENGINE_KV_Q4", true);
+  st.idxQ8 = st.kvQ4 && env_flag("ENGINE_NC_IDX_Q8", true);
+  st.mqaDecode = st.kvQ4 && env_flag("ENGINE_NC_MQA_DECODE", false);
+  st.headProxy = env_flag("ENGINE_HEAD_PROXY", false);
   st.bodyRes = env_flag("ENGINE_EXL3_RES", true);
   const uint32_t resBody = st.bodyRes ? 1u : 0u;
-  const uint32_t idxFp16 = st.kvQ4 ? 1u : 0u;
+  const uint32_t idxQ8Spec = st.idxQ8 ? 1u : 0u;
+  const uint32_t idxFmt = st.idxQ8 ? 2u : (st.kvQ4 ? 1u : 0u);
 
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
@@ -2392,8 +2452,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pGdpRec = mk("nc_gdp_rec", sizeof(GdpRecPush));
   st.pGdpGn = mk("nc_gdp_gate_norm", sizeof(GdpGnPush));
   st.pDsaLn = mk("nc_dsa_layernorm", sizeof(DsaLnPush));
-  st.pDsaKvWrQ4 = mk("nc_dsa_kv_write_q4", sizeof(DsaKvWrQ4Push));
-  st.pDsaScore = mk("nc_dsa_score", sizeof(DsaScorePush), {idxFp16});
+  st.pDsaKvWrQ4 = mk("nc_dsa_kv_write_q4", sizeof(DsaKvWrQ4Push), {idxQ8Spec});
+  st.pDsaScore = mk("nc_dsa_score", sizeof(DsaScorePush), {idxFmt});
   st.pDsaTopk = mk("nc_dsa_topk", sizeof(DsaTopkPush));
   st.pDsaSortIdx = mk("nc_dsa_sort_idx", sizeof(DsaSortIdxPush));
   st.pDsaAttn = mk(st.kvQ4 ? "nc_dsa_attn_q4" : "nc_dsa_attn", sizeof(DsaAttnPush));
@@ -2416,8 +2476,9 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pGemvReduce[sk] = mk("nc_gemv_reduce_h128", sizeof(GemvReducePush), {sk, resBody, 0u, 0u});
     st.pGemvReduceB[sk] = mk("nc_gemv_reduce_h128", sizeof(GemvReducePush), {sk, resBody, 0u, 1u});
   }
+  const bool splitkNw2 = env_flag("ENGINE_NC_SPLITK_NW2", false);
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    uint32_t nW = (b == 5u || b == 6u) ? 2u : 1u;
+    uint32_t nW = (splitkNw2 && (b == 5u || b == 6u)) ? 2u : 1u;
     for (uint32_t sk : {2u, 4u}) {
       st.pGemvSplit[(uint64_t(b) << 8) | sk] = mk("exl3_gemv", sizeof(NcExl3GemvPush), {b, resBody, 0u, nW, sk});
       st.pGemvBSplit[(uint64_t(b) << 8) | sk] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u, resBody, sk});
@@ -2439,8 +2500,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.pGemvBHead[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, NcState::BMAX, 0u, 1u});
   }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
-    st.pGemvB4[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u, resBody});
-    st.pGemvB4Head[b] = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 4u, 0u, 1u});
+    st.pGemvB4[b] = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 4u, 0u, resBody, 1u, 2u});
+    st.pGemvB4Head[b] = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 4u, 0u, 1u, 1u, 2u});
   }
   for (uint32_t b : {2u, 25u, 3u, 35u, 4u, 5u, 6u}) {
     st.pGemvB2[b] = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 2u, 0u, resBody, 1u, 2u});
@@ -2451,9 +2512,9 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   st.pWrReadDual = mk("nc_wr_read_dual", sizeof(WrReadDualPush));
   st.pEmbRep = mk("nc_emb_replicate", sizeof(EmbRepPush));
   st.pF16Gemm = mk("nc_f16_gemm", sizeof(F16GemmPush));
-  st.pDsaKvWrQ4B = mk("nc_dsa_kv_write_q4_b", sizeof(DsaKvWrQ4Push));
-  st.pDsaScoreB = mk("nc_dsa_score_b", sizeof(DsaScoreBPush), {idxFp16});
-  st.pDsaScoreWmma = mk("nc_dsa_score_wmma", sizeof(DsaScoreBPush));
+  st.pDsaKvWrQ4B = mk("nc_dsa_kv_write_q4_b", sizeof(DsaKvWrQ4Push), {idxQ8Spec});
+  st.pDsaScoreB = mk("nc_dsa_score_b", sizeof(DsaScoreBPush), {idxFmt});
+  st.pDsaScoreWmma = mk("nc_dsa_score_wmma", sizeof(DsaScoreBPush), {idxQ8Spec});
   st.pGdpRecWy = mk("nc_gdp_rec_wy", sizeof(GdpRecPush));
   st.pDsaAttnMqa = mk("nc_dsa_attn_q4_mqa_wmma", sizeof(DsaAttnPush));
   st.pMoeIndQ0G = mk("nc_moe_ind_quant_g", sizeof(MoeIndQuantGPush), {0u, 0u});
@@ -2501,7 +2562,8 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
   }
   const uint32_t cap = st.slotCap;
   const uint64_t kvRowBytes = st.kvQ4 ? uint64_t((c.headDim >> 1u) + (c.headDim >> 5u) * 2u) : uint64_t(dsaKv) * 4ull;
-  const uint64_t idxRowBytes = st.kvQ4 ? uint64_t(c.dsaDim) * 2ull : uint64_t(c.dsaDim) * 4ull;
+  const uint64_t idxRowBytes = st.idxQ8 ? uint64_t(c.dsaDim + (c.dsaDim >> 5u) * 2u)
+                                        : (st.kvQ4 ? uint64_t(c.dsaDim) * 2ull : uint64_t(c.dsaDim) * 4ull);
 
   st.layers.resize(c.layers);
   for (uint32_t L = 0; L < c.layers; ++L) {
@@ -2841,11 +2903,24 @@ void Model::nemochonk_init(const std::filesystem::path &spv) {
     st.bDsaSel = gpu_.alloc(B * std::max(c.dsaTopK, 1u) * 4ull, "nc_b_dsasel");
   }
 
+  if (st.headProxy && !st.lmHead.isSq4) {
+    float delta = 6.0f;
+    if (const char *dv = std::getenv("ENGINE_HEAD_PROXY_DELTA"); dv && *dv)
+      delta = std::max(0.5f, std::strtof(dv, nullptr));
+    uint32_t maxBlk = 128u;
+    if (const char *mv = std::getenv("ENGINE_HEAD_PROXY_MAX_BLOCKS"); mv && *mv)
+      maxBlk = std::max(1u, uint32_t(std::strtoul(mv, nullptr, 10)));
+    st.lmHeadProxy.init(gpu_, spv, st.lmHead.trellis.address, st.lmHead.svh.address,
+                        st.lmHead.K, st.lmHead.N, st.lmHead.bits, delta, maxBlk);
+  }
+
   st.ready = true;
   g_ncStates[this] = std::move(stPtr);
   pos_ = 0;
-  std::fprintf(stderr, "nemochonk: initialized %u layers (cap=%u/slot, slots=%u, total=%u, kv=%s, body_res=%d, mtp=%d, gtt=%.2f GiB, embed=file-backed, zero-sync MoE)\n",
-               c.layers, cap, opt_.numSlots, opt_.capacity, st.kvQ4 ? "q4_0" : "fp32", int(st.bodyRes), int(st.mtp.loaded),
+  std::fprintf(stderr, "nemochonk: initialized %u layers (cap=%u/slot, slots=%u, total=%u, kv=%s, idx=%s, mqa_dec=%d, head_proxy=%d, body_res=%d, mtp=%d, gtt=%.2f GiB, embed=file-backed, zero-sync MoE)\n",
+               c.layers, cap, opt_.numSlots, opt_.capacity, st.kvQ4 ? "q4_0" : "fp32",
+               st.idxQ8 ? "q8_0" : (st.kvQ4 ? "fp16" : "fp32"), int(st.mqaDecode), int(st.lmHeadProxy.ready),
+               int(st.bodyRes), int(st.mtp.loaded),
                double(gpu_.allocated()) / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -2866,7 +2941,8 @@ NcSnapDims nc_snap_dims(const sq::Checkpoint &ck, const NcState &st) {
   d.recBytes = uint64_t(c.gdpHeads) * c.gdpVDim * c.gdpQkDim * 4ull;
   const uint64_t dsaKv = uint64_t(c.kvHeads) * c.headDim;
   d.kvRowBytes = st.kvQ4 ? uint64_t((c.headDim >> 1u) + (c.headDim >> 5u) * 2u) : dsaKv * 4ull;
-  d.idxRowBytes = st.kvQ4 ? uint64_t(c.dsaDim) * 2ull : uint64_t(c.dsaDim) * 4ull;
+  d.idxRowBytes = st.idxQ8 ? uint64_t(c.dsaDim + (c.dsaDim >> 5u) * 2u)
+                           : (st.kvQ4 ? uint64_t(c.dsaDim) * 2ull : uint64_t(c.dsaDim) * 4ull);
   for (const auto &lb : st.layers) {
     if (lb.gdpRecState.buffer) ++d.gdpLayers;
     if (lb.dsaKCache.buffer) ++d.dsaLayers;
@@ -3137,7 +3213,7 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
         const float wScale = 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim));
         DsaScorePush sp{st.dsaIdxQ.address, lb.dsaIdxKCache.address, st.dsaIdxW.address, st.dsaScores.address,
                         pos_, kvLen, c.dsaHeads, c.dsaDim, kvLen, wScale};
-        gpu_.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
+        gpu_.dispatch(st.pDsaScore, sp, (kvLen + 31u) / 32u, 1u, 1u);
         pBar(4);
         DsaTopkPush tp{st.dsaScores.address, st.dsaSel.address, pos_, c.dsaTopK, kvLen, 0u};
         gpu_.dispatch(st.pDsaTopk, tp, 1u, 1u, 1u);
@@ -3146,7 +3222,7 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       const float aScale = 1.0f / std::sqrt(float(c.headDim));
       DsaAttnPush ap{st.dsaQ.address, lb.dsaKCache.address, lb.dsaVCache.address, st.dsaSel.address,
                      st.dsaO.address, c.heads, c.headDim, pos_, c.dsaTopK, useSparse, aScale, 0u};
-      gpu_.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+      dispatch_dsa_attn(gpu_, st, c, ap, 1u);
       pBar(4);
       rec_exl3_gemv(gpu_, st, lb.dsaOExl, st.dsaO.address, st.u.address, 0u);
     }
@@ -3443,7 +3519,7 @@ std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos, b
     const float wScale = 1.0f / std::sqrt(float(c.dsaHeads * c.dsaDim));
     DsaScorePush sp{st.dsaIdxQ.address, m.idxKCache.address, st.dsaIdxW.address, st.dsaScores.address,
                     mtpPos, kvLen, c.dsaHeads, c.dsaDim, kvLen, wScale};
-    gpu_.dispatch(st.pDsaScore, sp, (kvLen + 3u) / 4u, 1u, 1u);
+    gpu_.dispatch(st.pDsaScore, sp, (kvLen + 31u) / 32u, 1u, 1u);
     gpu_.barrier();
     DsaTopkPush tp{st.dsaScores.address, st.dsaSel.address, mtpPos, c.dsaTopK, kvLen, 0u};
     gpu_.dispatch(st.pDsaTopk, tp, 1u, 1u, 1u);
@@ -3451,7 +3527,7 @@ std::vector<float> Model::nemochonk_mtp_draft(uint32_t token, uint32_t mtpPos, b
   }
   DsaAttnPush ap{st.dsaQ.address, m.kCache.address, m.vCache.address, st.dsaSel.address, st.dsaO.address,
                  c.heads, c.headDim, mtpPos, c.dsaTopK, useSparse, 1.0f / std::sqrt(float(c.headDim)), 0u};
-  gpu_.dispatch(st.pDsaAttn, ap, 1u, c.heads, 1u);
+  dispatch_dsa_attn(gpu_, st, c, ap, 1u);
   gpu_.barrier();
   rec_bf16_mv(gpu_, st, m.o, st.dsaO.address, st.u.address, c.heads * c.headDim, H);
   gpu_.barrier();

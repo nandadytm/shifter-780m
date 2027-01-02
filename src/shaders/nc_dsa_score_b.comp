@@ -1,12 +1,13 @@
 #version 460
 // Tiled batched NemoChonk DSA Lightning Indexer scorer (loads kIdx[s] ONCE per 8 queries!).
-// 8x less DRAM/L2 traffic than nc_dsa_score at 4K/16K prefill.
+// 8x less DRAM/L2 traffic than nc_dsa_score at 4K/16K prefill and MTP verify (T=2..8).
+// IDX_FMT: 0 = FP32, 1 = FP16, 2 = Q8_0 (136 B/key for idxD=128).
 // Grid: ((kvLen + 3) / 4, (T + 7) / 8, 1), local_size_x = 128 (4 subgroups = 4 key positions/WG).
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 128) in;
-layout(constant_id = 0) const uint IDX_FP16 = 1;
+layout(constant_id = 0) const uint IDX_FMT = 1;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qIdx, kIdx, wRaw, scores;
@@ -14,6 +15,16 @@ layout(push_constant, scalar) uniform P {
   float weightScale;
   uint pad_;
 } p;
+
+float load_k_elem(uint64_t kBase, uint d) {
+  if (d >= p.idxD) return 0.0;
+  if (IDX_FMT == 2u) {
+    float sc = float(F16(kBase + uint64_t(p.idxD)).v[d >> 5u]) * (1.0 / 127.0);
+    return float(I8(kBase).v[d]) * sc;
+  }
+  if (IDX_FMT == 1u) return float(F16(kBase).v[d]);
+  return F32(kBase).v[d];
+}
 
 void main() {
   uint sg = gl_SubgroupID;
@@ -23,11 +34,13 @@ void main() {
   if (s >= p.kvLen) return;
   uint nt = min(8u, p.T - t0);
 
-  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(p.idxD) * (IDX_FP16 != 0u ? 2ul : 4ul);
-  float k0 = (lane +  0u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane +  0u]) : F32(kBase).v[lane +  0u]) : 0.0;
-  float k1 = (lane + 32u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane + 32u]) : F32(kBase).v[lane + 32u]) : 0.0;
-  float k2 = (lane + 64u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane + 64u]) : F32(kBase).v[lane + 64u]) : 0.0;
-  float k3 = (lane + 96u < p.idxD) ? ((IDX_FP16 != 0u) ? float(F16(kBase).v[lane + 96u]) : F32(kBase).v[lane + 96u]) : 0.0;
+  uint rowBytes = (IDX_FMT == 2u) ? (p.idxD + (p.idxD >> 5u) * 2u)
+                : ((IDX_FMT == 1u) ? (p.idxD * 2u) : (p.idxD * 4u));
+  uint64_t kBase = p.kIdx + uint64_t(s) * uint64_t(rowBytes);
+  float k0 = load_k_elem(kBase, lane +  0u);
+  float k1 = load_k_elem(kBase, lane + 32u);
+  float k2 = load_k_elem(kBase, lane + 64u);
+  float k3 = load_k_elem(kBase, lane + 96u);
 
   for (uint j = 0u; j < nt; ++j) {
     uint t = t0 + j;
