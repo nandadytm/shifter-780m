@@ -2180,7 +2180,8 @@ void run_nc_prefill_chunk(vk::Gpu &g, const sq::Checkpoint &ck, NcState &st, uin
                              lb.moeExpBits.buffer != VK_NULL_HANDLE &&
                              pf.ctrl.buffer != VK_NULL_HANDLE && c.experts <= 512u;
       if (gpuBucket) {
-        const bool useW128 = (T >= 4096u);
+        static const uint32_t w128T = [](){ const char *e = std::getenv("ENGINE_NC_W128_T"); return (e && *e) ? uint32_t(std::strtoul(e, nullptr, 10)) : 2048u; }();
+        const bool useW128 = (T >= w128T);
         const bool useW64 = !useW128 && (T >= 1024u);
         const uint32_t tileM = useW128 ? 128u : (useW64 ? 64u : 32u);
         const uint32_t bitsList[3] = {2u, 25u, 3u};
@@ -3183,11 +3184,12 @@ std::vector<float> Model::nemochonk_step(uint32_t token, int stopAfter) {
       rec_exl3_gemv_slot(gpu_, st, lb.dsaQExl, st.dsaQ.address, 0u, 0u);
       rec_exl3_gemv_slot(gpu_, st, lb.dsaKExl, st.dsaK.address, shareDsa ? 0u : 1u, 0u);
       rec_exl3_gemv_slot(gpu_, st, lb.dsaVExl, st.dsaV.address, shareDsa ? 0u : 2u, 0u);
-      pBar(4);
       if (st.kvQ4) {
         DsaLnPush knp{st.dsaIdxK.address, lb.dsaIdxKNormW.address, lb.dsaIdxKNormB.address, st.dsaIdxK.address, c.dsaDim, c.dsaEps};
         gpu_.dispatch(st.pDsaLn, knp, 1u, 1u, 1u);
-        pBar(4);
+      }
+      pBar(4);
+      if (st.kvQ4) {
         DsaKvWrQ4Push kwp{st.dsaK.address, st.dsaV.address, st.dsaIdxK.address,
                           lb.dsaKCache.address, lb.dsaVCache.address, lb.dsaIdxKCache.address,
                           pos_, c.headDim, c.dsaDim, 0u};

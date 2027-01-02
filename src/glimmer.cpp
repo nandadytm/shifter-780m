@@ -593,7 +593,7 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
   const uint64_t swaLayerBytes = uint64_t(2u) * c.kvHeads * c.swaWindow * c.headDim * 2ull;
   const uint64_t fullLayerBytes = uint64_t(2u) * c.kvHeads * opt_.capacity * fullRowBytes;
   const bool bodyRes = (T < 8u) && glimmer_body_res();
-  const bool useFa = ((treeMasks == nullptr) || glimmer_tree_fa()) && (T >= 16u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
+  const bool useFa = ((treeMasks == nullptr) || glimmer_tree_fa()) && (T >= 8u) && pipe_.count("g_attn_fa") && ((c.heads / c.kvHeads) % 4u == 0u);
 
   const uint32_t LEnd = (layerEnd == 0u || layerEnd > c.layers) ? c.layers : layerEnd;
   if (extInBuf == nullptr) {
