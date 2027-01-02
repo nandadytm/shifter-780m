@@ -15,9 +15,9 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
 | **Qwen4-35B-A3B (`EXL3 3.65bpw` ablit, 2-slot)** | `512K` dynamic paged `Q4`, `SQ5`, `MTP K=2` | — | **41.4 tok/s** *(+56% vs `K=0` `26.5`)* | **43.2 agg tok/s** *(`26.9 + 23.9`)* | `23.17 GiB` | Live tool call `40.4 tok/s` (`82.6%` accept); 4K needle `39.6 tok/s` (`ok`); LCB v6 `31/50 (62.0%)` |
 | **Qwen4-35B-A3B (`EXL3 3.65bpw` ablit, 1-slot)** | `128K` `Q8`, `SQ5`, `MTP K=3` | — | — | **41.6–51.5 tok/s** | `19.73 GiB` | Single-slot baseline (`K=3` MTP) |
 | **Qwen4-35B-A3B (`SHI4`, 1-slot)** | `128K` `Q8`, `MTP K=3` | **852–868 tok/s** *(4K chunk)* / **780–793** *(7K–9K)* | — | **36.3–39.5 tok/s** *(1K)* / **29.6–31.9** *(7K–9K)* | `24.3–24.6 GiB` | `~62.9%` avg MTP accept |
-| **Muse-Glimmer 1.5 30B (`EXL3 2.5bpw`)** | `DFlash-2` EXL3 + `LazyLLM` | **450–550 tok/s** *(`LazyLLM`, prefill-only, near-lossless)* / **157** *(4K base)* | **5.60 tok/s** *(no draft)* | **20.4–26+ tok/s** *(`T=0.0` greedy/code, 8.4–12.5 tok/rnd; 39.3 code edit)* · **17.4** *tool calls* · **12.1 tok/s** **(`T=1.0` prose, ~4.3 tok/rnd)** · **6.5–13.8 tok/s live @ 4K** | — | `DFlash-2` + 16-node `PASTree` + `ENGINE_PROMPT_LOOKUP=6/4` (`TM=16` WMMA conv + `CandidateSelector`); round ~345 ms (draft 55, verify 286, commit 4); DFlash is opt-in/off by default in `start-glimmer-exl3.sh` (`--spec-k 15`); LazyLLM skips short/system-heavy prompts |
+| **Muse-Glimmer 1.5 30B (`EXL3 2.5bpw`)** | `DFlash-2` EXL3 + `LazyLLM` + `Q8_0`/`Q4_0` global KV | **450–550 tok/s** *(`LazyLLM`)* / **173.8** *(2K base)* | **6.2 tok/s** *(`161.4 ms/tok`, `+10.9%`)* | **21.3–26+ tok/s** *(`T=0.0` greedy/code; `-36 ms/rnd` `treeFa` @ 4K, `-35.6 ms/rnd` `DFlash pp16`)* · **12.1+ tok/s** *(`T=1.0` adaptive `treeN=12` + `useFa T>=8`)* | `9.47 GiB` *(8K)* / `-0.76–1.17 GiB` w/ `Q8`/`Q4` | 16-wave `V4` `global_load_b128` (`2–4bpw`), `400.9 MiB` 2-bit LM head proxy (`-8.9 ms/tok`, exact), tree-masked WMMA FA (`T>=8`), `DFlash pp16` default-on, `gemm32_pp`, 16-wave decode split, `MADV_HUGEPAGE` |
 | **NemoChonk-Nano-95B-A7B (`EXL3 2.18bpw`)** | `64K` `Q4_0` DSA KV, `s125` MTP | **420.4–426.2 tok/s** *(4K)* / **421.3–421.9** *(16K)* | **18.0 tok/s** *(`~55 ms/tok`, `58+ GB/s` = 88% of 66.1 GB/s read ceiling)* | **15.6–15.7 tok/s** *(4K ctx)* · MTP `K=1` **18.6 tok/s** *(`5.4 ms` 65K SQ4 draft, `81.2 ms` verify, `1.0 ms` replay-free commit; 63% accept)* | `24.95 GiB` *(`25.86` w/ MTP, `25.96` 65K SQ4 dl)* | `CHUNK=4096` WMMA prefill (`TM=128` grouped MoE `T>=4096`, zero-sync GPU MoE bucketing, reg-only `5b/6b` unpack), `MAX_T=2` verify, wide router, WY GDP, zero `BO_VA` |
-| **NemoChonk-Nano-95B-A7B 2-slot (`EXL3 2.18bpw`, Round 7)** | `2 × 256K` `Q4_0` DSA KV (`2.39 GiB` KV), `--spec-k 0` | **438.4 tok/s** *(`9.34 s` 4K)* · live lone **420–459 tok/s** *(3–4K prompt)* | **18.0 tok/s** *(`53.3 ms/tok` profile)* | **22.4–23.2 agg tok/s** *(`86.2–89.3 ms/step` batched T=2)* | `27.14 GiB` *(`27.27` GTT used)* | `16`-wave `exl3_gemv_w16` + `nc_moe_ind_gemv_w16`, merged `nc_gdp_quant4`, batched DSA stages, adaptive lone-prefill chunking (`--max-prefill-chunk 2048`), stage-aliased prefill arena + `nc_emb_replicate`, parallel-softmax `nc_dsa_attn_q4_mqa_wmma`, split-K opt-in |
+| **NemoChonk-Nano-95B-A7B 2-slot (`EXL3 2.18bpw`, Round 8)** | `2 × 256K` `Q4_0` DSA KV + `Q8_0` indexer, `--spec-k 0` | **486.4 tok/s** *(4K, `+10.9%`)* · **473.0 tok/s** *(2K `W128`)* | **20.3 tok/s** *(`49.2 ms/tok`, `+9.7%`, `32/32` exact)* | **24.8–25.7 agg tok/s** *(`78.0–80.7 ms/step` batched T=2, `+7.5%`)* | **26.52 GiB** *live GTT (`-371 MiB`, `1.48 GiB` free)* | `Q8_0` `dsaIdxKCache` (`-480 MiB` 2-slot) + `QSAQUAD` 4-lane scoring, `240 MiB` 2-bit LM head proxy (`-4.8 ms/tok`, exact), `MQA_DECODE=1`, 16-wave `b16` + `V4` `global_load_b128`, `W128_T=2048`, `pDsaLn` barrier overlap |
 
 *(Qwen4 `3.65bpw` 2-slot tuning: `K=1` hit `33.4` single / `44.0` agg tok/s; `K=3` hit `34.6` single / `43.6` agg tok/s; `K=2` gave the best balance. Qwen4 `DFlash-2` EXL3 was also ported and profiled — `T=8` MoE expert-union blowup made it slower than native `MTP`, so it stays opt-in via `ENGINE_QWEN4_DFLASH=1`.)*
 
@@ -59,6 +59,14 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
 
 ---
 
+### 5. Round 8 — 780M Hardware-Limit Optimizations (Glimmer & NemoChonk)
+- **Two-Stage 2-Bit LM Head Screening (`src/head_proxy.hpp`, `exl3_head_screen_*.comp`):** Chunked load-time 2-bit symmetric proxy + per-32 FP16 scale with exact 128-row EXL3 Stage-2 rescore (`240 MiB` NemoChonk, `400.9 MiB` Glimmer). Cuts `lm_head` traffic `~2.5×` with exact greedy token equivalence (`32/32` NC, `24/24` Glimmer): NemoChonk 1-slot `18.5 → 20.3 tok/s` (`+9.7%`), 2-slot `23.8 → 25.7 agg tok/s` (`+7.5%`), Glimmer `T=1` `-8.9 ms/tok`.
+- **NemoChonk `Q8_0` DSA Indexer + `QSAQUAD` + MQA Decode + `W128_T=2048`:** Quantizing `dsaIdxKCache` FP16 → `Q8_0` saves `480 MiB` GTT across 2 slots (net `-371 MiB` live GTT even with the `240 MiB` head proxy!) and halves 256K indexer bandwidth; `QSAQUAD` 4-lane-per-key scoring cuts warp shuffles `5 → 2`; `ENGINE_NC_MQA_DECODE=1` shares KV loads across 16 Q heads; `W128_T=2048` + `pDsaLn` barrier overlap push prefill to **`486.4 tok/s`** @ 4K and **`473.0 tok/s`** @ 2K.
+- **Glimmer P0 + RDNA3 `V4` Loads + `DFlash pp16`:** Tree-masked `glimmer_attn_fa.comp` (`T >= 8`) eliminates `32×` `PASTree` KV amplification (`-36.1 ms/rnd` @ 4K, `~185 ms/rnd` @ 32K); `ENGINE_GLIMMER_KV_Q8` / `Q4` quantize the 13 global KV layers (`-0.76 to -1.17 GiB` @ 131K, `64/96` exact prefix) while keeping 39 SWA rings FP16; `exl3_gemv_w16` 128-bit `V4` (`global_load_b128`) for `2–4 bpw` pushes Glimmer `T=1` to **`6.2 tok/s`** (`161.4 ms/tok`); enabling `DFlash pp16` by default saves **`-35.6 ms/rnd`** (`+9.5%`); adaptive `DDTree` (`12` @ `T>0`, `16` @ greedy) + `glimmer_exl3_gemm32_pp` + `MADV_HUGEPAGE` on `embed_tokens`.
+- **Prompt-Lookup Cooldown & Vote (`src/prompt_lookup.hpp`):** Per-slot cooldown (`ENGINE_PROMPT_LOOKUP_COOLDOWN=3`) and optional multi-match voting (`ENGINE_PROMPT_LOOKUP_VOTE=1`) wired into both single-slot and 2-slot serving.
+
+---
+
 ## Build & Run
 
 Prerequisites: Linux with Mesa RADV (`libvulkan`), `g++` (C++20), `glslc` (`shaderc`), Python 3.10+, and [`uv`](https://docs.astral.sh/uv/).
@@ -86,7 +94,7 @@ ENGINE_DENSE_SQ=5 ENGINE_KV_Q4=1 RADV_PERFTEST=cswave32 \
 
 ### NemoChonk-Nano-95B-A7B EXL3 — 2-Slot `2 × 256K` Continuous Batching
 ```sh
-ENGINE_KV_Q4=1 ENGINE_EXL3_RES=0 RADV_PERFTEST=cswave32 \
+ENGINE_KV_Q4=1 ENGINE_EXL3_RES=0 ENGINE_HEAD_PROXY=1 ENGINE_NC_MQA_DECODE=1 RADV_PERFTEST=cswave32 \
   .venv/bin/python serve.py \
   --model /opt/models/nemochonk-exl3-2.18bpw \
   --engine build-nc/engine \
@@ -105,6 +113,11 @@ ENGINE_KV_Q4=1 ENGINE_EXL3_RES=0 RADV_PERFTEST=cswave32 \
 - `ENGINE_NC_PF_CHUNK=2048` — engine-internal prefill chunk cap for `--prefill` (default 4096)
 - `ENGINE_QWEN4_DFLASH=1` — enable opt-in Qwen4 `DFlash-2` EXL3 drafter
 - `ENGINE_DFLASH_FRSPEC=1` / `ENGINE_DFLASH_TREE_N=16` — Glimmer `DFlash-2` shortlist & `PASTree` budget
+- `ENGINE_HEAD_PROXY=1` / `ENGINE_GLIMMER_HEAD_PROXY=1` — two-stage 2-bit LM head proxy with exact EXL3 Stage-2 rescore (default on for Glimmer)
+- `ENGINE_NC_IDX_Q8=1` / `ENGINE_NC_MQA_DECODE=1` / `ENGINE_NC_W128_T=2048` — NemoChonk `Q8_0` DSA indexer (default on with `KV_Q4`), Shared-KV MQA decode, and `TM=128` MoE prefill threshold
+- `ENGINE_GLIMMER_KV_Q8=1` / `ENGINE_GLIMMER_KV_Q4=1` — quantize Glimmer's 13 global KV layers (keeping 39 SWA rings FP16)
+- `ENGINE_GLIMMER_TREE_FA=1` / `ENGINE_GLIMMER_PP16=1` — Glimmer tree-masked WMMA FlashAttention and `DFlash-2` ping-pong `gemm16_pp` (both default on)
+- `ENGINE_PROMPT_LOOKUP_COOLDOWN=3` / `ENGINE_PROMPT_LOOKUP_VOTE=1` — prompt-lookup miss cooldown and multi-match voting
 
 ---
 
