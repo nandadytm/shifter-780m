@@ -1,0 +1,111 @@
+#version 460
+// 2-Bit Symmetric Proxy WMMA GEMM for DFlash-2 lm_head (321.5 MiB vs 643 MiB Q4!).
+// TN=64, KS=128, 4 waves (128 threads), sOut aliased onto sW -> 10.6 KiB LDS (12 waves/SIMD!).
+// Writes approximate draft_logits[M, N] AND per-row per-64-row-block max blkMax[M, N/64].
+// Grid: (N / 64, 1, 1), local_size_x = 128.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t a_rec, wq2, wScale, y, blkMax;
+  uint M, N, K, yStride, nBlocks, pad0;
+} p;
+
+const uint KS = 128u;     // 128 int8 = 32 u32 = 8 packed q2 u32 = 2 uvec4 per row
+const uint KP_U32 = 34u;  // 136 B/row (bank-conflict-free)
+shared uint sX[16u * KP_U32]; //  2,176 B (reused for 64-uint blkMax reduce)
+shared uint sW[64u * KP_U32]; //  8,704 B (reused for 4x256=1024-int sOut)
+
+uint up2(uint w, uint sh) {
+  return ((((w >> sh) & 0x03030303u) << 1u) + 0x7D7D7D7Du) ^ 0x80808080u;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;     // 0..3 (each owns 16 rows of this 64-row block)
+  uint lane = gl_SubgroupInvocationID;
+  uint blkId = gl_WorkGroupID.x;
+  uint n0 = blkId * 64u;
+  if (n0 >= p.N) return;
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  uint xr = tid >> 3u;   // 0..15
+  uint xq4 = tid & 7u;   // 0..7
+  bool okX = (xr < p.M);
+  uint64_t xRowPtr = p.a_rec + uint64_t(xr) * uint64_t(16u + p.K) + 16u;
+
+  uint wr = tid >> 1u;   // 0..63
+  uint wq = tid & 1u;    // 0 or 1
+  uint gn = n0 + wr;
+  uint K16 = p.K >> 4u;
+  uint64_t wRowBase = p.wq2 + uint64_t(gn) * uint64_t(K16) * 4ul;
+
+  uvec4 xv = okX ? V4(xRowPtr + uint64_t(xq4 * 16u)).v[0] : uvec4(0u);
+  uvec4 wv = (gn < p.N) ? V4(wRowBase + uint64_t(wq * 16u)).v[0] : uvec4(0u);
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    if (k0 > 0u) barrier();
+    uint dx = xr * KP_U32 + xq4 * 4u;
+    sX[dx + 0u] = xv.x; sX[dx + 1u] = xv.y; sX[dx + 2u] = xv.z; sX[dx + 3u] = xv.w;
+
+    uint dw = wr * KP_U32 + wq * 16u;
+    sW[dw +  0u] = up2(wv.x, 0u); sW[dw +  1u] = up2(wv.x, 2u);
+    sW[dw +  2u] = up2(wv.x, 4u); sW[dw +  3u] = up2(wv.x, 6u);
+    sW[dw +  4u] = up2(wv.y, 0u); sW[dw +  5u] = up2(wv.y, 2u);
+    sW[dw +  6u] = up2(wv.y, 4u); sW[dw +  7u] = up2(wv.y, 6u);
+    sW[dw +  8u] = up2(wv.z, 0u); sW[dw +  9u] = up2(wv.z, 2u);
+    sW[dw + 10u] = up2(wv.z, 4u); sW[dw + 11u] = up2(wv.z, 6u);
+    sW[dw + 12u] = up2(wv.w, 0u); sW[dw + 13u] = up2(wv.w, 2u);
+    sW[dw + 14u] = up2(wv.w, 4u); sW[dw + 15u] = up2(wv.w, 6u);
+    barrier();
+
+    if (k0 + KS < p.K) {
+      uint kn = k0 + KS;
+      xv = okX ? V4(xRowPtr + uint64_t(kn + xq4 * 16u)).v[0] : uvec4(0u);
+      wv = (gn < p.N) ? V4(wRowBase + uint64_t(((kn >> 4u) + wq * 4u) * 4u)).v[0] : uvec4(0u);
+    }
+
+    [[unroll]] for (uint kk = 0u; kk < 8u; ++kk) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, sX, kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, sW, (sg * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+  }
+
+  // Reuse sW (8,704 B) as sOut (4,096 B) after all K-loop loads complete.
+  barrier();
+  coopMatStore(acc, sW, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
+  uint nBase = n0 + sg * 16u;
+  uint col = lane & 15u;
+  float ws = (nBase + col < p.N) ? F32(p.wScale).v[nBase + col] : 0.0;
+  for (uint r = 0u; r < p.M; ++r) {
+    float xs = F32(p.a_rec + uint64_t(r) * uint64_t(16u + p.K)).v[0];
+    float val = -3.4e38;
+    if (nBase + col < p.N) {
+      val = float(int(sW[sg * 256u + r * 16u + col])) * xs * ws;
+      F32(p.y + (uint64_t(r) * p.yStride + nBase + col) * 4ul).v[0] = val;
+    }
+    if (p.blkMax != 0ul && blkId < p.nBlocks) {
+      float wm = subgroupMax(val);
+      if (lane == 0u) sX[sg * 16u + r] = floatBitsToUint(wm);
+    }
+  }
+  if (p.blkMax != 0ul) {
+    barrier();
+    if (sg == 0u && lane < p.M && blkId < p.nBlocks) {
+      float m0 = max(uintBitsToFloat(sX[0u * 16u + lane]), uintBitsToFloat(sX[1u * 16u + lane]));
+      float m1 = max(uintBitsToFloat(sX[2u * 16u + lane]), uintBitsToFloat(sX[3u * 16u + lane]));
+      F32(p.blkMax).v[lane * p.nBlocks + blkId] = max(m0, m1);
+    }
+  }
+}

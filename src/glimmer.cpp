@@ -45,6 +45,18 @@ struct Exl3GemvPush {
   uint64_t trellis, a_rec, svh, out_, sel;
   uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff;
 };
+struct Exl3GemvW16GuPush {
+  uint64_t trellisG, a_recG, svhG;
+  uint64_t trellisU, a_recU, svhU;
+  uint64_t out_;
+  uint32_t K, N, aStrideB, outStride;
+};
+struct Exl3Gemm16PpGuPush {
+  uint64_t trellisG, a_recG, svhG;
+  uint64_t trellisU, a_recU, svhU;
+  uint64_t y;
+  uint32_t K, N, T, aStrideB, yStride, pad0;
+};
 struct Exl3GemvBPush {
   uint64_t trellis, a_rec, svh, out_;
   uint32_t K, N, aStrideB, outStride, outColOff, T;
@@ -142,6 +154,14 @@ static bool glimmer_split16() {
   static const bool v = glimmer_env_flag("ENGINE_GLIMMER_SPLIT16", true);
   return v;
 }
+static bool glimmer_pp16() {
+  static const bool v = glimmer_env_flag("ENGINE_GLIMMER_PP16", false);
+  return v;
+}
+static bool glimmer_fused_gu() {
+  static const bool v = glimmer_env_flag("ENGINE_GLIMMER_FUSED_GU", true);
+  return v;
+}
 
 // Global KV format (13 global layers only; 39 SWA rings stay FP16):
 //   0 = FP16 (256 B/row, default), 1 = Q8_0 (136 B/row), 2 = Q4_0 (72 B/row).
@@ -187,6 +207,7 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
   pipe_["g_quant_swig_r0"]  = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 0u, 0u});
   pipe_["g_quant_swig_r1"]  = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 0u, 1u});
   pipe_["g_quant_swig_h_r0"] = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {1u, 1u, 0u});
+  pipe_["g_quant_h_r0"]      = mk("glimmer_exl3_quant", sizeof(GlimmerQuantPush), {0u, 1u, 0u});
   pipe_["g_nq1_r0"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {1u, 0u});
   pipe_["g_nq1_r1"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {1u, 1u});
   pipe_["g_nq2_r0"] = mk("glimmer_norm_quant", sizeof(NormQuantPush), {2u, 0u});
@@ -221,6 +242,10 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
     pipe_["g_gemv_r1_" + bs]        = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
     pipe_["g_gemvw_r0_" + bs]       = mk("exl3_gemv_w16", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u, 1u});
     pipe_["g_gemvw_r1_" + bs]       = mk("exl3_gemv_w16", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u, 1u});
+    if (b == 2u || b == 3u) {
+      pipe_["g_gemvw_gu_r0_" + bs]    = mk("exl3_gemv_w16_gu", sizeof(Exl3GemvW16GuPush), {b, 0u});
+      pipe_["g_gemvw_gu_r1_" + bs]    = mk("exl3_gemv_w16_gu", sizeof(Exl3GemvW16GuPush), {b, 1u});
+    }
     pipe_["g_gemvb8_" + bs]         = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 8u, 0u});
     pipe_["g_gemvb8_h_" + bs]       = mk("glimmer_exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 8u, 1u});
     pipe_["g_gemvb16_t2_r0_" + bs]  = mk("glimmer_exl3_gemv_b16", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, 2u});
@@ -241,6 +266,8 @@ void Model::glimmer_init(const std::filesystem::path &spv) {
       pipe_["g_gemm16_h_" + std::to_string(b)]  = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 16u, 1u});
       pipe_["g_gemm16pp_" + std::to_string(b)]  = mk("glimmer_exl3_gemm16_pp", sizeof(Exl3Gemm256Push), {b, 0u});
       pipe_["g_gemm16pp_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm16_pp", sizeof(Exl3Gemm256Push), {b, 1u});
+      if (b == 2u || b == 3u)
+        pipe_["g_gemm16pp_gu_" + std::to_string(b)] = mk("glimmer_exl3_gemm16_pp_gu", sizeof(Exl3Gemm16PpGuPush), {b});
       pipe_["g_gemm32pp_" + std::to_string(b)]  = mk("glimmer_exl3_gemm32_pp", sizeof(Exl3Gemm256Push), {b, 0u});
       pipe_["g_gemm32pp_h_" + std::to_string(b)] = mk("glimmer_exl3_gemm32_pp", sizeof(Exl3Gemm256Push), {b, 1u});
       pipe_["g_gemm32_" + std::to_string(b)]    = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 32u, 0u});
@@ -473,9 +500,9 @@ void Model::glimmer_quant_only(const std::string &wname, uint64_t inAddr, uint32
   const uint32_t K = uint32_t(w.k);
   const uint32_t xStride = inStride ? inStride : (swiglu ? (2u * K) : K);
   const uint32_t aStrideB = 16u + (useRes ? (2u * K) : K);
-  const char *qPipe = (swiglu && inFp16) ? "g_quant_swig_h_r0"
-                      : (swiglu ? (useRes ? "g_quant_swig_r1" : "g_quant_swig_r0")
-                                : (useRes ? "g_quant_r1" : "g_quant_r0"));
+  const char *qPipe = inFp16 ? (swiglu ? "g_quant_swig_h_r0" : "g_quant_h_r0")
+                             : (swiglu ? (useRes ? "g_quant_swig_r1" : "g_quant_swig_r0")
+                                       : (useRes ? "g_quant_r1" : "g_quant_r0"));
   GlimmerQuantPush qp{inAddr, addr(w.suh), recAddr, K, xStride, aStrideB, 0u};
   gpu_.dispatch(pipe_.at(qPipe), qp, T, 1, 1);
 }
@@ -507,7 +534,7 @@ void Model::glimmer_gem_only(const std::string &wname, uint64_t recAddr, uint32_
                      K, N, aStrideB, outStride, outColOff, T};
     gpu_.dispatch(pipe_.at(pfxb + bs), bp, N / 128u, 1u, 1u);
   } else if (!useRes && T >= 4u && T <= 16u && pipe_.count((outFp16 ? "g_gemm16pp_h_" : "g_gemm16pp_") + bs) &&
-             (std::getenv("ENGINE_GLIMMER_PP16") && std::getenv("ENGINE_GLIMMER_PP16")[0] == '1')) {
+             glimmer_pp16()) {
     Exl3Gemm256Push gp{addr(w.core), recAddr, addr(w.svh), outAddr,
                        K, N, T, aStrideB, outStride, outColOff};
     gpu_.dispatch(pipe_.at((outFp16 ? "g_gemm16pp_h_" : "g_gemm16pp_") + bs), gp, N / 128u, 1u, 1u);
@@ -768,10 +795,36 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
       gpu_.barrier();
     }
     const bool mlpFp16 = (T >= 4u) && gpu_.info().cooperativeMatrix;
-    glimmer_gem_only(sh + "mlp_gate", S + off_["a_rec0"], T, S + off_["mlp_gu"], 2u * F, 0u, bodyRes, mlpFp16);
-    glimmer_gem_only(sh + "mlp_up",   S + off_["a_rec1"], T, S + off_["mlp_gu"], 2u * F, F,  bodyRes, mlpFp16);
-    gpu_.barrier();
-    glimmer_quant_only(sh + "mlp_down", S + off_["mlp_gu"], T, S + off_["a_rec0"], bodyRes, true, 2u * F, mlpFp16);
+    const sq::Weight &wg = ck_.weight(sh + "mlp_gate");
+    const sq::Weight &wu = ck_.weight(sh + "mlp_up");
+    const uint32_t gBits = wg.exl3Bits;
+    const bool canFusedGuT1 = glimmer_fused_gu() && (T == 1u) && (gBits == wu.exl3Bits) && (gBits == 2u || gBits == 3u);
+    const bool canFusedGu16 = glimmer_env_flag("ENGINE_GLIMMER_FUSED_GU16", false) && !bodyRes && mlpFp16 && (T >= 4u && T <= 16u) &&
+                              glimmer_pp16() && (gBits == wu.exl3Bits) && (gBits == 2u || gBits == 3u) &&
+                              pipe_.count("g_gemm16pp_gu_" + std::to_string(gBits));
+    if (canFusedGuT1) {
+      const uint32_t aStrideB = 16u + (bodyRes ? (2u * H) : H);
+      Exl3GemvW16GuPush gp{addr(wg.core), S + off_["a_rec0"], addr(wg.svh),
+                           addr(wu.core), S + off_["a_rec1"], addr(wu.svh),
+                           S + off_["mlp_gu"], H, F, aStrideB, F};
+      gpu_.dispatch(pipe_.at(std::string(bodyRes ? "g_gemvw_gu_r1_" : "g_gemvw_gu_r0_") + std::to_string(gBits)),
+                    gp, F / 128u, 1u, 1u);
+      gpu_.barrier();
+      glimmer_quant_only(sh + "mlp_down", S + off_["mlp_gu"], T, S + off_["a_rec0"], bodyRes, false, F, false);
+    } else if (canFusedGu16) {
+      const uint32_t aStrideB = 16u + H;
+      Exl3Gemm16PpGuPush gp{addr(wg.core), S + off_["a_rec0"], addr(wg.svh),
+                            addr(wu.core), S + off_["a_rec1"], addr(wu.svh),
+                            S + off_["mlp_gu"], H, F, T, aStrideB, F, 0u};
+      gpu_.dispatch(pipe_.at("g_gemm16pp_gu_" + std::to_string(gBits)), gp, F / 128u, 1u, 1u);
+      gpu_.barrier();
+      glimmer_quant_only(sh + "mlp_down", S + off_["mlp_gu"], T, S + off_["a_rec0"], bodyRes, false, F, true);
+    } else {
+      glimmer_gem_only(sh + "mlp_gate", S + off_["a_rec0"], T, S + off_["mlp_gu"], 2u * F, 0u, bodyRes, mlpFp16);
+      glimmer_gem_only(sh + "mlp_up",   S + off_["a_rec1"], T, S + off_["mlp_gu"], 2u * F, F,  bodyRes, mlpFp16);
+      gpu_.barrier();
+      glimmer_quant_only(sh + "mlp_down", S + off_["mlp_gu"], T, S + off_["a_rec0"], bodyRes, true, 2u * F, mlpFp16);
+    }
     gpu_.barrier();
     glimmer_gem_only(sh + "mlp_down", S + off_["a_rec0"], T, S + off_["branch"], H, 0u, bodyRes, false);
     gpu_.barrier();
@@ -864,8 +917,8 @@ void Model::glimmer_forward_chunk(const uint32_t *tokens, uint32_t T, bool compu
 void Model::glimmer_verify_forward(const std::vector<uint32_t> &tokens,
                                    std::vector<std::vector<float>> &outLogits) {
   const uint32_t T = uint32_t(tokens.size());
-  if (T < 2u || T > 16u)
-    throw sq::Error("glimmer_verify_forward: T=" + std::to_string(T) + " must be in [2, 16]");
+  if (T < 2u || T > 32u)
+    throw sq::Error("glimmer_verify_forward: T=" + std::to_string(T) + " must be in [2, 32]");
   glimmer_forward_chunk(tokens.data(), T, false, /*allLogits=*/true, /*advancePos=*/false, /*captureTaps=*/true);
   const uint32_t V = ck_.config().vocab;
   outLogits.resize(T);

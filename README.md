@@ -65,6 +65,11 @@ Forked from [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-78
 - **Glimmer P0 + RDNA3 `V4` Loads + `DFlash pp16`:** Tree-masked `glimmer_attn_fa.comp` (`T >= 8`) eliminates `32×` `PASTree` KV amplification (`-36.1 ms/rnd` @ 4K, `~185 ms/rnd` @ 32K); `ENGINE_GLIMMER_KV_Q8` / `Q4` quantize the 13 global KV layers (`-0.76 to -1.17 GiB` @ 131K, `64/96` exact prefix) while keeping 39 SWA rings FP16; `exl3_gemv_w16` 128-bit `V4` (`global_load_b128`) for `2–4 bpw` pushes Glimmer `T=1` to **`6.2 tok/s`** (`161.4 ms/tok`); enabling `DFlash pp16` by default saves **`-35.6 ms/rnd`** (`+9.5%`); adaptive `DDTree` (`12` @ `T>0`, `16` @ greedy) + `glimmer_exl3_gemm32_pp` + `MADV_HUGEPAGE` on `embed_tokens`.
 - **Prompt-Lookup Cooldown & Vote (`src/prompt_lookup.hpp`):** Per-slot cooldown (`ENGINE_PROMPT_LOOKUP_COOLDOWN=3`) and optional multi-match voting (`ENGINE_PROMPT_LOOKUP_VOTE=1`) wired into both single-slot and 2-slot serving.
 
+### 6. Round 9 — Glimmer DFlash 2-Bit Head Proxy, Fused GU & `CompactSam` Wide Suffix
+- **DFlash-2 2-Bit Head Proxy + Stage-2 Exact `Q4` Rescore (`glimmer_dflash_q4_to_q2`, `q2gemm`, `q2_select`, `q4_rescore`):** Halves the drafter `full_head_q4.bin` scan (`643 → 321.5 MiB`, built in `~33 ms`). `glimmer_dflash_q2gemm` (`TN=64, KS=128`, `sOut` aliased onto `sW`) hits `80 VGPRs`, `11,264 B` LDS, **`12 waves/SIMD`**, `0` spills. With Stage-2 exact `Q4` rescore (`delta=10.0, maxBlks=384` default): **4K real code `24.85 tok/s` (`351.3 ms/rnd`) vs `Q4` `24.67 / 24.59 tok/s` (`353.8 / 354.9 ms/rnd`)** and **2K real code `17.30 tok/s` (`346.8 ms/rnd`) vs `Q4` `16.51 tok/s` (`363.3 ms/rnd`)**, both **`96/96` exact match**.
+- **Fused `mlp_gate + mlp_up + SwiGLU` (`exl3_gemv_w16_gu`, `glimmer_exl3_gemm16_pp_gu`):** `T=1` fused GU (`64 VGPRs`, `16 waves/SIMD`, default on) keeps `24/24` exact (`5.9 tok/s` @ 4K ctx, `6.2 tok/s` short); `T≤16` `gemm16_pp_gu` (`80 VGPRs`, `12 waves/SIMD`, `96/96` exact on 4K real code) stays opt-in (`ENGINE_GLIMMER_FUSED_GU16=1`) as it was neutral vs unfused (`354.1/353.9` vs `353.8/357.2 ms/rnd`). Target `ENGINE_GLIMMER_PP16` returned to default `0` (`DFlash pp16` stays default on).
+- **`CompactSam` Wide Suffix Matcher (`src/prompt_lookup.hpp`) + `max_verify=32` (`gemm32_pp`):** `O(1)`-amortized suffix automaton (`32K` append in `27.6 ms`) supporting `W=24..31` copy bursts while DFlash tree stays capped at `12/16`. On a 1K-code + 18-token copy-burst prompt (`96/96` exact): **`33.52` (DFlash-only) → `47.41` (`max=15`) → `62.02 tok/s` (`max=31`, `100%` acc, `1.85×`)**.
+
 ---
 
 ## Build & Run
@@ -116,8 +121,10 @@ ENGINE_KV_Q4=1 ENGINE_EXL3_RES=0 ENGINE_HEAD_PROXY=1 ENGINE_NC_MQA_DECODE=1 RADV
 - `ENGINE_HEAD_PROXY=1` / `ENGINE_GLIMMER_HEAD_PROXY=1` — two-stage 2-bit LM head proxy with exact EXL3 Stage-2 rescore (default on for Glimmer)
 - `ENGINE_NC_IDX_Q8=1` / `ENGINE_NC_MQA_DECODE=1` / `ENGINE_NC_W128_T=2048` — NemoChonk `Q8_0` DSA indexer (default on with `KV_Q4`), Shared-KV MQA decode, and `TM=128` MoE prefill threshold
 - `ENGINE_GLIMMER_KV_Q8=1` / `ENGINE_GLIMMER_KV_Q4=1` — quantize Glimmer's 13 global KV layers (keeping 39 SWA rings FP16)
-- `ENGINE_GLIMMER_TREE_FA=1` / `ENGINE_GLIMMER_PP16=1` — Glimmer tree-masked WMMA FlashAttention and `DFlash-2` ping-pong `gemm16_pp` (both default on)
-- `ENGINE_PROMPT_LOOKUP_COOLDOWN=3` / `ENGINE_PROMPT_LOOKUP_VOTE=1` — prompt-lookup miss cooldown and multi-match voting
+- `ENGINE_GLIMMER_TREE_FA=1` / `ENGINE_GLIMMER_PP16=0` — Glimmer tree-masked WMMA FlashAttention (default on) and opt-in target ping-pong `gemm16_pp` (`DFlash pp16` stays default on)
+- `ENGINE_DFLASH_Q2HEAD=1` / `ENGINE_DFLASH_Q2_RESCORE=1` / `ENGINE_DFLASH_Q2_MAXBLKS=384` / `ENGINE_DFLASH_Q2_DELTA=10.0` — DFlash-2 `321.5 MiB` 2-bit head proxy with exact Stage-2 `Q4` rescore (default on)
+- `ENGINE_GLIMMER_FUSED_GU=1` / `ENGINE_GLIMMER_FUSED_GU16=0` — fused `gate+up+SwiGLU` for `T=1` (default on) and opt-in `T≤16` (`gemm16_pp_gu`)
+- `ENGINE_PROMPT_LOOKUP_COOLDOWN=3` / `ENGINE_PROMPT_LOOKUP_VOTE=1` — `CompactSam` prompt-lookup miss cooldown and multi-match voting
 
 ---
 

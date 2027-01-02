@@ -1,0 +1,113 @@
+#version 460
+// Converts DFlash full_head_q4.bin (row-major biased INT4 + per-row FP32 scale)
+// into a 2-bit symmetric proxy ({-3,-1,+1,+3}, 16 weights/u32 + per-row FP32 scale).
+// Grid: (N, 1, 1), local_size_x = 64 (2 waves, 1 output row per WG).
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t wq4, ws4, wq2, ws2;
+  uint N, K, pad0, pad1;
+} p;
+
+shared float sSum[2];
+shared float sDen[2];
+
+float blk_sum(float v, uint sg, uint lane, bool isDen) {
+  float ws = subgroupAdd(v);
+  if (lane == 0u) {
+    if (isDen) sDen[sg] = ws;
+    else       sSum[sg] = ws;
+  }
+  barrier();
+  return isDen ? (sDen[0] + sDen[1]) : (sSum[0] + sSum[1]);
+}
+
+void pack_iter(uint w, float thresh, inout uint outByte, uint sh) {
+  // w contains 4 signed-int8 bytes in [-8, 7]
+  int b0 = bitfieldExtract(int(w),  0, 8);
+  int b1 = bitfieldExtract(int(w),  8, 8);
+  int b2 = bitfieldExtract(int(w), 16, 8);
+  int b3 = bitfieldExtract(int(w), 24, 8);
+  uint l0 = (b0 >= 0) ? ((float(b0) >= thresh) ? 3u : 2u) : ((float(-b0) >= thresh) ? 0u : 1u);
+  uint l1 = (b1 >= 0) ? ((float(b1) >= thresh) ? 3u : 2u) : ((float(-b1) >= thresh) ? 0u : 1u);
+  uint l2 = (b2 >= 0) ? ((float(b2) >= thresh) ? 3u : 2u) : ((float(-b2) >= thresh) ? 0u : 1u);
+  uint l3 = (b3 >= 0) ? ((float(b3) >= thresh) ? 3u : 2u) : ((float(-b3) >= thresh) ? 0u : 1u);
+  uint q = l0 | (l1 << 8u) | (l2 << 16u) | (l3 << 24u);
+  outByte |= (q << sh);
+}
+
+void acc_lloyd(uint w, float thresh, inout float num, inout float den) {
+  int b0 = abs(bitfieldExtract(int(w),  0, 8));
+  int b1 = abs(bitfieldExtract(int(w),  8, 8));
+  int b2 = abs(bitfieldExtract(int(w), 16, 8));
+  int b3 = abs(bitfieldExtract(int(w), 24, 8));
+  float q0 = (float(b0) >= thresh) ? 3.0 : 1.0;
+  float q1 = (float(b1) >= thresh) ? 3.0 : 1.0;
+  float q2 = (float(b2) >= thresh) ? 3.0 : 1.0;
+  float q3 = (float(b3) >= thresh) ? 3.0 : 1.0;
+  num += float(b0) * q0 + float(b1) * q1 + float(b2) * q2 + float(b3) * q3;
+  den += q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+}
+
+uint unpack_lo(uint w) { return ((w & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u; }
+uint unpack_hi(uint w) { return (((w >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u; }
+
+float abs_sum4(uint w) {
+  return float(abs(bitfieldExtract(int(w), 0, 8)) + abs(bitfieldExtract(int(w), 8, 8)) +
+               abs(bitfieldExtract(int(w), 16, 8)) + abs(bitfieldExtract(int(w), 24, 8)));
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= p.N) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint K16 = p.K >> 4u; // number of q2 uint32s per row (also pairs of q4 uint32s)
+  uint K8 = K16 << 1u;
+  uint64_t r4 = p.wq4 + uint64_t(row) * uint64_t(K8) * 4ul;
+  uint64_t r2 = p.wq2 + uint64_t(row) * uint64_t(K16) * 4ul;
+
+  // 1. Initial alpha estimate from mean(|w|)
+  float sAbs = 0.0;
+  for (uint i = tid; i < K8; i += 64u) {
+    uint w = U32(r4).v[i];
+    sAbs += abs_sum4(unpack_lo(w)) + abs_sum4(unpack_hi(w));
+  }
+  float totAbs = blk_sum(sAbs, sg, lane, false);
+  float alpha = max((totAbs / float(p.K)) * 0.625, 1e-4);
+
+  // 2. Two Lloyd-Max refinement iterations for {-3,-1,+1,+3} * alpha
+  for (uint it = 0u; it < 2u; ++it) {
+    float thresh = 2.0 * alpha;
+    float num = 0.0, den = 0.0;
+    for (uint i = tid; i < K8; i += 64u) {
+      uint w = U32(r4).v[i];
+      acc_lloyd(unpack_lo(w), thresh, num, den);
+      acc_lloyd(unpack_hi(w), thresh, num, den);
+    }
+    float gNum = blk_sum(num, sg, lane, false);
+    float gDen = blk_sum(den, sg, lane, true);
+    alpha = max(gNum / max(gDen, 1e-6), 1e-4);
+  }
+
+  if (tid == 0u) F32(p.ws2).v[row] = F32(p.ws4).v[row] * alpha;
+
+  // 3. Pack 16 consecutive weights (2 q4 uint32s -> 1 q2 uint32)
+  float thresh = 2.0 * alpha;
+  for (uint i = tid; i < K16; i += 64u) {
+    uint w0 = U32(r4).v[i * 2u + 0u];
+    uint w1 = U32(r4).v[i * 2u + 1u];
+    uint packed = 0u;
+    pack_iter(unpack_lo(w0), thresh, packed, 0u);
+    pack_iter(unpack_hi(w0), thresh, packed, 2u);
+    pack_iter(unpack_lo(w1), thresh, packed, 4u);
+    pack_iter(unpack_hi(w1), thresh, packed, 6u);
+    U32(r2).v[i] = packed;
+  }
+}

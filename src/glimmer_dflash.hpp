@@ -88,6 +88,12 @@ private:
   vk::Buffer q4Head_;
   uint64_t q4WAddr_ = 0, q4SAddr_ = 0;
   uint32_t q4N_ = 0;
+  vk::Buffer q2Head_, q2BlkMax_, q2SurvBlk_, q2SurvCnt_;
+  uint64_t q2WAddr_ = 0, q2SAddr_ = 0;
+  bool q2Ready_ = false;
+  bool q2Rescore_ = true;
+  uint32_t q2MaxBlks_ = 384u;
+  float q2Delta_ = 10.0f;
   uint64_t frWqAddr_ = 0, frWsAddr_ = 0;
   uint32_t frN_ = 0;
   std::vector<uint32_t> frIds_;

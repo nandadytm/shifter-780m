@@ -35,6 +35,10 @@ struct XQuantI8Push {
   uint64_t x, xq, xScale;
   uint32_t K, pad_;
 };
+struct Q4ToQ2Push { uint64_t wq4, ws4, wq2, ws2; uint32_t N, K, pad0, pad1; };
+struct Q2GemmPush { uint64_t a_rec, wq2, wScale, y, blkMax; uint32_t M, N, K, yStride, nBlocks, pad0; };
+struct Q2SelectPush { uint64_t blkMax, survBlocks, survCount; uint32_t M, nBlocks, maxBlks; float delta; };
+struct Q4RescorePush { uint64_t a_rec, wq4, wScale, y, survBlocks, survCount; uint32_t M, N, K, yStride; };
 struct Q4GemmPush {
   uint64_t a_rec, wq4, wScale, y;
   uint32_t M, N, K, yStride;
@@ -87,6 +91,10 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
   pipe_["i8gemm"]       = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush), {0u});
   pipe_["i8gemm_rec"]   = mk("glimmer_dflash_i8gemm", sizeof(I8GemmPush), {1u});
   pipe_["q4gemm"]       = mk("glimmer_dflash_q4gemm", sizeof(Q4GemmPush));
+  pipe_["q4_to_q2"]     = mk("glimmer_dflash_q4_to_q2", sizeof(Q4ToQ2Push));
+  pipe_["q2gemm"]       = mk("glimmer_dflash_q2gemm", sizeof(Q2GemmPush));
+  pipe_["q2_select"]    = mk("glimmer_dflash_q2_select", sizeof(Q2SelectPush));
+  pipe_["q4_rescore"]   = mk("glimmer_dflash_q4_rescore", sizeof(Q4RescorePush));
   pipe_["conv"]         = mk("glimmer_dflash_conv", sizeof(ConvPush));
   pipe_["rope"]         = mk("glimmer_dflash_rope", sizeof(RopePush));
   pipe_["swa"]          = mk("glimmer_dflash_swa", sizeof(SwaPush));
@@ -299,6 +307,45 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
           gpu_.upload_flush();
           q4SAddr_ = q4Head_.address;
           q4WAddr_ = q4Head_.address + wOff;
+          const char *envQ2 = std::getenv("ENGINE_DFLASH_Q2HEAD");
+          bool wantQ2 = (!envQ2 || envQ2[0] != '0') && (q4N_ % 64u == 0u) && (q4N_ / 64u <= 4096u);
+          if (wantQ2) {
+            const char *envRes = std::getenv("ENGINE_DFLASH_Q2_RESCORE");
+            q2Rescore_ = (!envRes || envRes[0] != '0');
+            if (const char *ed = std::getenv("ENGINE_DFLASH_Q2_DELTA"); ed && *ed)
+              q2Delta_ = std::max(0.5f, std::strtof(ed, nullptr));
+            if (const char *em = std::getenv("ENGINE_DFLASH_Q2_MAXBLKS"); em && *em)
+              q2MaxBlks_ = std::max(16u, std::min(1024u, uint32_t(std::strtoul(em, nullptr, 10))));
+            uint64_t ws2Bytes = uint64_t(q4N_) * 4ull;
+            uint64_t w2Off = align256(ws2Bytes);
+            uint64_t w2Bytes = uint64_t(q4N_) * uint64_t(kH / 16u) * 4ull;
+            uint64_t tot2 = align256(w2Off + w2Bytes);
+            q2Head_ = gpu_.alloc(tot2, "dflash_q2_head");
+            weightBytes += tot2;
+            q2SAddr_ = q2Head_.address;
+            q2WAddr_ = q2Head_.address + w2Off;
+            uint32_t nBlks = q4N_ / 64u;
+            q2BlkMax_ = gpu_.alloc(uint64_t(kM) * nBlks * 4ull, "dflash_q2_blkmax");
+            q2SurvBlk_ = gpu_.alloc(uint64_t(q2MaxBlks_) * 4ull, "dflash_q2_survblk");
+            q2SurvCnt_ = gpu_.alloc(16ull, "dflash_q2_survcnt");
+            auto tq0 = std::chrono::steady_clock::now();
+            constexpr uint32_t kRowChunk = 65536u;
+            for (uint32_t r0 = 0u; r0 < q4N_; r0 += kRowChunk) {
+              uint32_t nr = std::min(kRowChunk, q4N_ - r0);
+              gpu_.begin();
+              Q4ToQ2Push cp{q4WAddr_ + uint64_t(r0) * uint64_t(kH / 8u) * 4ull,
+                            q4SAddr_ + uint64_t(r0) * 4ull,
+                            q2WAddr_ + uint64_t(r0) * uint64_t(kH / 16u) * 4ull,
+                            q2SAddr_ + uint64_t(r0) * 4ull,
+                            nr, kH, 0u, 0u};
+              gpu_.dispatch(pipe_.at("q4_to_q2"), cp, nr, 1u, 1u);
+              gpu_.submit_wait();
+            }
+            double q2Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq0).count();
+            q2Ready_ = true;
+            std::fprintf(stderr, "dflash2: built 2-bit head proxy (%ux%u, %.1f MiB, rescore=%d, delta=%.1f, maxBlks=%u) in %.1f ms\n",
+                         q4N_, kH, double(tot2) / (1024.0 * 1024.0), int(q2Rescore_), q2Delta_, q2MaxBlks_, q2Ms);
+          }
         }
         ::close(qfd);
       }
@@ -368,6 +415,10 @@ GlimmerDFlash::GlimmerDFlash(vk::Gpu &gpu, const sq::Checkpoint &targetCk,
 GlimmerDFlash::~GlimmerDFlash() {
   for (auto &b : arenas_) gpu_.free(b);
   if (q4Head_.buffer) gpu_.free(q4Head_);
+  if (q2Head_.buffer) gpu_.free(q2Head_);
+  if (q2BlkMax_.buffer) gpu_.free(q2BlkMax_);
+  if (q2SurvBlk_.buffer) gpu_.free(q2SurvBlk_);
+  if (q2SurvCnt_.buffer) gpu_.free(q2SurvCnt_);
   if (frHead_.buffer) gpu_.free(frHead_);
   if (kpI8_.buffer) gpu_.free(kpI8_);
   gpu_.free(kv_);
@@ -645,8 +696,26 @@ void GlimmerDFlash::run_draft_gpu(uint32_t anchorTok, uint32_t pos, uint32_t K,
       gpu_.dispatch(pipe_.at("f16gemm"), gp, selRank_ / 64u, 1u, 1u);
     }
     gpu_.barrier();
-    Q4GemmPush qp{S + off_["a_rec0"], q4WAddr_, q4SAddr_, S + off_["draft_logits"], K, q4N_, kH, q4N_};
-    gpu_.dispatch(pipe_.at("q4gemm"), qp, q4N_ / 64u, 1u, 1u);
+    if (q2Ready_) {
+      uint32_t nBlks = q4N_ / 64u;
+      Q2GemmPush q2p{S + off_["a_rec0"], q2WAddr_, q2SAddr_, S + off_["draft_logits"],
+                     q2Rescore_ ? q2BlkMax_.address : 0ull,
+                     K, q4N_, kH, q4N_, nBlks, 0u};
+      gpu_.dispatch(pipe_.at("q2gemm"), q2p, q4N_ / 64u, 1u, 1u);
+      if (q2Rescore_) {
+        gpu_.barrier();
+        Q2SelectPush sp{q2BlkMax_.address, q2SurvBlk_.address, q2SurvCnt_.address,
+                        K, nBlks, q2MaxBlks_, q2Delta_};
+        gpu_.dispatch(pipe_.at("q2_select"), sp, 1u, 1u, 1u);
+        gpu_.barrier();
+        Q4RescorePush rp{S + off_["a_rec0"], q4WAddr_, q4SAddr_, S + off_["draft_logits"],
+                         q2SurvBlk_.address, q2SurvCnt_.address, K, q4N_, kH, q4N_};
+        gpu_.dispatch(pipe_.at("q4_rescore"), rp, q2MaxBlks_, 1u, 1u);
+      }
+    } else {
+      Q4GemmPush qp{S + off_["a_rec0"], q4WAddr_, q4SAddr_, S + off_["draft_logits"], K, q4N_, kH, q4N_};
+      gpu_.dispatch(pipe_.at("q4gemm"), qp, q4N_ / 64u, 1u, 1u);
+    }
     gpu_.barrier();
     Topk16Push tp{S + off_["draft_logits"], io_.address + scoresOff, io_.address + idsOff, draftVocab, q4N_};
     gpu_.dispatch(pipe_.at("topk16"), tp, K, 1, 1);

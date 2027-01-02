@@ -129,7 +129,7 @@ public:
   // Covers FA split-K (fa_splits is bounded by this), dense verify, and
   // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
   static constexpr uint32_t PartMaxTokens = 1280;
-  uint32_t max_verify() const { return isGlimmer_ ? 16u : ((isInkling_ || qwen4Dflash_) ? 8u : 5u); }
+  uint32_t max_verify() const { return isGlimmer_ ? 32u : ((isInkling_ || qwen4Dflash_) ? 8u : 5u); }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
   bool is_glimmer() const { return isGlimmer_; }

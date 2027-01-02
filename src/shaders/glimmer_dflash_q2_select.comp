@@ -1,0 +1,100 @@
+#version 460
+// Stage 1.5 for DFlash 2-bit head proxy:
+// Given per-row per-64-row-block max blkMax[M, nBlocks], finds each row's max,
+// scores each block by min_r(rowMax[r] - blkMax[r, b]), and emits up to maxBlks
+// blocks whose best margin <= delta (binary-search tightened if > maxBlks).
+// Grid: (1, 1, 1), local_size_x = 512 (16 waves).
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+layout(local_size_x = 512) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t blkMax, survBlocks, survCount;
+  uint M, nBlocks, maxBlks;
+  float delta;
+} p;
+
+shared float sMinMargin[4096]; // supports N <= 262,144 (4096 x 64-row blocks)
+shared float sRowMax[16];
+shared float sWMax[16];
+shared uint sCnt;
+shared float sLo, sHi;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  // 1. Compute rowMax[r] for each row r in [0, M)
+  for (uint r = 0u; r < p.M; ++r) {
+    float lm = -3.4e38;
+    uint64_t base = p.blkMax + uint64_t(r) * uint64_t(p.nBlocks) * 4ul;
+    for (uint b = tid; b < p.nBlocks; b += 512u) {
+      lm = max(lm, F32(base).v[b]);
+    }
+    lm = subgroupMax(lm);
+    if (lane == 0u) sWMax[sg] = lm;
+    barrier();
+    if (sg == 0u) {
+      float gm = subgroupMax(lane < 16u ? sWMax[lane] : -3.4e38);
+      if (lane == 0u) sRowMax[r] = gm;
+    }
+    barrier();
+  }
+
+  // 2. For each block b, compute smallest margin across all rows M
+  for (uint b = tid; b < p.nBlocks; b += 512u) {
+    float bestMargin = 1e30;
+    for (uint r = 0u; r < p.M; ++r) {
+      float bm = F32(p.blkMax).v[r * p.nBlocks + b];
+      bestMargin = min(bestMargin, sRowMax[r] - bm);
+    }
+    sMinMargin[b] = bestMargin;
+  }
+  if (tid == 0u) sCnt = 0u;
+  barrier();
+
+  // 3. Emit blocks with margin <= delta
+  for (uint b = tid; b < p.nBlocks; b += 512u) {
+    if (sMinMargin[b] <= p.delta) {
+      uint idx = atomicAdd(sCnt, 1u);
+      if (idx < p.maxBlks) U32(p.survBlocks).v[idx] = b;
+    }
+  }
+  barrier();
+
+  if (sCnt <= p.maxBlks) {
+    if (tid == 0u) U32(p.survCount).v[0] = sCnt;
+    return;
+  }
+
+  // 4. Tighten delta via binary search so <= maxBlks survive
+  if (tid == 0u) { sLo = 0.0; sHi = p.delta; }
+  barrier();
+  for (uint it = 0u; it < 16u; ++it) {
+    if (tid == 0u) sCnt = 0u;
+    barrier();
+    float mid = 0.5 * (sLo + sHi);
+    for (uint b = tid; b < p.nBlocks; b += 512u) {
+      if (sMinMargin[b] <= mid) atomicAdd(sCnt, 1u);
+    }
+    barrier();
+    if (tid == 0u) {
+      if (sCnt > p.maxBlks) sHi = mid;
+      else sLo = mid;
+    }
+    barrier();
+  }
+  if (tid == 0u) sCnt = 0u;
+  barrier();
+  float thr = sLo;
+  for (uint b = tid; b < p.nBlocks; b += 512u) {
+    if (sMinMargin[b] <= thr) {
+      uint idx = atomicAdd(sCnt, 1u);
+      if (idx < p.maxBlks) U32(p.survBlocks).v[idx] = b;
+    }
+  }
+  barrier();
+  if (tid == 0u) U32(p.survCount).v[0] = min(sCnt, p.maxBlks);
+}
